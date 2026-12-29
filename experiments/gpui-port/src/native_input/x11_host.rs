@@ -53,11 +53,13 @@ pub enum Stop {
     OpenFailed,
     Backend(Unavailable),
     DeliveryLost,
+    /// A focus cancellation left delayed core work for the original owner.
+    PendingDeadline,
 }
 
 impl Stop {
     fn barrier(self) -> bool {
-        matches!(self, Self::Close | Self::Resize | Self::Replaced | Self::DeliveryLost)
+        matches!(self, Self::Close | Self::Resize | Self::Replaced | Self::DeliveryLost | Self::PendingDeadline)
     }
 }
 
@@ -132,6 +134,8 @@ struct Transfer {
     sent: Option<Receipt>,
     #[cfg(feature = "core-adapter")]
     worker: Option<crate::document_worker::Ticket>,
+    #[cfg(feature = "core-adapter")]
+    timing: timing::Timing,
     accepted: usize,
     stopping: Option<Stop>,
 }
@@ -145,6 +149,8 @@ impl Transfer {
             sent: None,
             #[cfg(feature = "core-adapter")]
             worker: None,
+            #[cfg(feature = "core-adapter")]
+            timing: timing::Timing::default(),
             accepted: 0,
             stopping: None,
         }
@@ -160,6 +166,15 @@ impl Transfer {
         if self.stopping.is_none() || (reason.barrier() && self.stopping != Some(Stop::DeliveryLost)) {
             self.stopping = Some(reason);
         }
+        #[cfg(feature = "core-adapter")]
+        if self.worker.is_none() {
+            if self.stopping.is_some_and(Stop::barrier) {
+                self.timing.reset();
+            } else if self.accepted == 0 && self.timing.reading() && self.timing.pending_deadline() {
+                self.stopping = Some(Stop::PendingDeadline);
+                self.timing.reset();
+            }
+        }
         if self.sent.is_none() {
             self.command = None;
         }
@@ -167,6 +182,10 @@ impl Transfer {
 
     fn finished(&self) -> Result<Option<SessionToken>, Reject> {
         let reason = self.stopping.ok_or(Reject::Transition)?;
+        #[cfg(feature = "core-adapter")]
+        if self.worker.is_some() || !self.timing.reading() {
+            return Err(Reject::Busy);
+        }
         if self.sent.is_some() || (!reason.barrier() && self.accepted != 0) {
             return Err(Reject::Busy);
         }
@@ -174,6 +193,10 @@ impl Transfer {
     }
 
     fn offer(&mut self) -> Option<Poll> {
+        #[cfg(feature = "core-adapter")]
+        if self.worker.is_some() || !self.timing.reading() {
+            return Some(Poll::Idle);
+        }
         if self.sent.is_some() {
             return Some(Poll::Idle);
         }
@@ -357,6 +380,335 @@ mod worker {
             }
             self.lost(receipt)?;
             Err(Reject::Faulted)
+        }
+    }
+}
+
+/// Foreground scheduling for the existing Studio driver. One outstanding
+/// ticket, one deferred contact in Transfer, no thread and no private queue.
+#[cfg(feature = "core-adapter")]
+pub use timing::Turn;
+
+#[cfg(feature = "core-adapter")]
+mod timing {
+    use super::{Attachment, Command, Poll, Reject, Request, Stop, Transfer, WorkerStep};
+    use crate::{
+        app_actions::{Blocked, Stop as DrainStop},
+        dispatch::Progress,
+        document_worker::{Command as Work, DocumentWorker, Event, Outcome, Refusal, Reply, Ticket},
+    };
+    use std::time::Duration;
+
+    const CHECK: Duration = Duration::from_millis(4);
+    const BUDGET: usize = 16;
+
+    #[derive(Debug, PartialEq)]
+    #[must_use = "Studio must schedule the wake, retain the ticket or finish retirement"]
+    pub enum Turn {
+        /// Schedule one later foreground turn, yielding even for zero delay.
+        Wake {
+            after: Duration,
+            redraw: bool,
+        },
+        Waiting(Ticket),
+        /// Report this exact action. Never auto-retry a blocked effect.
+        Blocked(Blocked),
+        Stopped {
+            reason: Stop,
+            barrier: bool,
+        },
+    }
+
+    #[derive(Default, Clone, Copy, Debug, PartialEq)]
+    enum Phase {
+        #[default]
+        Read,
+        Advance,
+        Drain,
+        Deadline,
+        Tick(f64),
+    }
+
+    #[derive(Default)]
+    pub(super) struct Timing {
+        phase: Phase,
+        due: Option<f64>,
+        last: Duration,
+        tick_after: Duration,
+        redraw: bool,
+    }
+
+    impl Timing {
+        pub(super) fn reading(&self) -> bool {
+            self.phase == Phase::Read
+        }
+
+        pub(super) fn pending_deadline(&self) -> bool {
+            self.due.is_some()
+        }
+
+        pub(super) fn reset(&mut self) {
+            self.phase = Phase::Read;
+            self.redraw = false;
+            self.due = None;
+        }
+
+        fn wake(&mut self, delay: Duration) -> Turn {
+            Turn::Wake { after: delay, redraw: self.reading() && std::mem::take(&mut self.redraw) }
+        }
+
+        // Only a later timestamp permits a due tick ahead of a newly read
+        // sample. An earlier lift, exact tie or cancellation always wins.
+        fn tick(&self, cmd: Option<Command>) -> Option<f64> {
+            let due = self.due?;
+            let now = self.last.as_secs_f64() * 1000.;
+            if self.last < self.tick_after || now < due {
+                return None;
+            }
+            match cmd {
+                None => Some(now),
+                Some(
+                    Command::Down { sample, .. }
+                    | Command::Move { sample, .. }
+                    | Command::Up { sample: Some(sample), .. },
+                ) if sample.time_ms > due => Some(now.min(sample.time_ms)),
+                _ => None,
+            }
+        }
+
+        fn wait(&mut self) -> Turn {
+            let delay = self
+                .due
+                .and_then(|ms| Duration::try_from_secs_f64(ms / 1000.).ok())
+                .map(|due| due.max(self.tick_after).saturating_sub(self.last).min(CHECK))
+                .unwrap_or(CHECK);
+            // A positive sub-nanosecond remainder can round down to zero.
+            self.wake(delay.max(Duration::from_nanos(1)))
+        }
+    }
+
+    impl Transfer {
+        pub(super) fn begin(&mut self, key: Attachment, elapsed: Duration, busy: bool) -> Result<bool, Reject> {
+            self.check(key)?;
+            if busy || self.worker.is_some() || self.sent.is_some() {
+                return Err(Reject::Busy);
+            }
+            if elapsed < self.timing.last {
+                return Err(Reject::Stale);
+            }
+            self.timing.last = elapsed;
+            Ok(self.command.is_some())
+        }
+
+        pub(super) fn failed(&mut self, key: Attachment, ticket: Ticket) -> Result<(), Reject> {
+            self.check(key)?;
+            if self.worker != Some(ticket) {
+                return Err(Reject::Stale);
+            }
+            self.worker = None;
+            self.sent = None;
+            self.stop(Stop::DeliveryLost);
+            Ok(())
+        }
+
+        fn fault(&mut self, error: Reject) -> Result<Turn, Reject> {
+            self.stop(Stop::DeliveryLost);
+            Err(error)
+        }
+
+        fn contact(&mut self, step: WorkerStep) -> Turn {
+            if let WorkerStep::Waiting { ticket, .. } = step {
+                return Turn::Waiting(ticket);
+            }
+            if !self.stopping.is_some_and(Stop::barrier) && (step != WorkerStep::Retiring || self.accepted != 0) {
+                // Busy can also mean that the dispatcher's ordinary queue
+                // needs draining. Keep the unchanged offer ahead of any tick.
+                self.timing.phase = Phase::Advance;
+                self.timing.due = None;
+            }
+            if step == WorkerStep::Retiring
+                && self.accepted == 0
+                && self.timing.pending_deadline()
+                && !self.stopping.is_some_and(Stop::barrier)
+            {
+                self.stop(Stop::PendingDeadline);
+            }
+            self.timing.wake(if matches!(step, WorkerStep::Retry | WorkerStep::Retiring) {
+                CHECK
+            } else {
+                Duration::ZERO
+            })
+        }
+
+        pub(super) fn turn<J: Send + 'static, D: Send + 'static>(
+            &mut self,
+            poll: Poll,
+            retained: bool,
+            worker: &mut DocumentWorker<J, D>,
+        ) -> Result<Turn, Reject> {
+            if let Poll::Stopped { reason, barrier, .. } = poll {
+                return Ok(Turn::Stopped { reason, barrier });
+            }
+            if matches!(poll, Poll::More) {
+                // Unread earlier events may include a release.
+                return Ok(self.timing.wake(CHECK));
+            }
+            if self.timing.reading() {
+                let tick = self.timing.tick(self.command);
+                if let Some(at) = tick
+                    && !retained
+                    && self.stopping.is_none()
+                {
+                    // Withdraw this unsubmitted offer. Transfer retains the
+                    // exact sample and issues a fresh receipt after the tick.
+                    self.sent = None;
+                    self.timing.phase = Phase::Tick(at);
+                } else if let Poll::Submit(item) = poll {
+                    let step = self.issue(item, worker)?;
+                    return Ok(self.contact(step));
+                } else {
+                    return Ok(self.timing.wait());
+                }
+            }
+            let ticket = worker.ticket();
+            if ticket.generation() != Some(self.binding.token) {
+                self.stop(Stop::Replaced);
+                return Err(Reject::Stale);
+            }
+            let work = match self.timing.phase {
+                Phase::Read => return self.fault(Reject::Faulted),
+                Phase::Advance => Work::Advance,
+                Phase::Drain => Work::Drain { budget: BUDGET },
+                Phase::Deadline => Work::Deadline,
+                Phase::Tick(at) => Work::Input(Request::Tick(at)),
+            };
+            match worker.submit(ticket, work) {
+                Ok(()) => {
+                    self.worker = Some(ticket);
+                    Ok(Turn::Waiting(ticket))
+                }
+                Err((Refusal::Full | Refusal::Busy, _)) => {
+                    if matches!(self.timing.phase, Phase::Tick(_)) {
+                        self.timing.phase = Phase::Read;
+                    }
+                    Ok(self.timing.wake(CHECK))
+                }
+                Err(_) => self.fault(Reject::Faulted),
+            }
+        }
+
+        pub(super) fn receive<J, D>(&mut self, key: Attachment, reply: &Reply<J, D>) -> Result<Turn, Reject> {
+            self.check(key)?;
+            if self.worker != Some(reply.ticket) {
+                return Err(Reject::Stale);
+            }
+            if let Some(receipt) = self.sent {
+                let step = self.complete(receipt, reply)?;
+                return Ok(self.contact(step));
+            }
+            if reply.current != Some(key.token) {
+                self.failed(key, reply.ticket)?;
+                return Err(Reject::Faulted);
+            }
+            self.worker = None;
+            let Outcome::Ran(Ok(event)) = &reply.outcome else {
+                return self.fault(Reject::Faulted);
+            };
+            let mut delay = Duration::ZERO;
+            let phase =
+                match (self.timing.phase, event) {
+                    (Phase::Advance, Event::Progress(Progress::Executed | Progress::ActionsPending)) => {
+                        self.timing.redraw = true;
+                        Phase::Drain
+                    }
+                    (Phase::Advance, Event::Progress(Progress::Idle)) => {
+                        if self.stopping.is_some() && self.accepted != 0 { Phase::Read } else { Phase::Deadline }
+                    }
+                    (Phase::Drain, Event::Drained { blocked: Some(reason), .. }) => {
+                        self.stop(Stop::DeliveryLost);
+                        return Ok(Turn::Blocked(*reason));
+                    }
+                    (Phase::Drain, Event::Drained { drain, blocked: None }) => match drain.stop {
+                        DrainStop::Budget if drain.applied == BUDGET => Phase::Drain,
+                        DrainStop::Empty if drain.applied < BUDGET => Phase::Advance,
+                        _ => return self.fault(Reject::Faulted),
+                    },
+                    (Phase::Deadline, Event::Deadline(due)) => {
+                        if due.is_some_and(|v| v < 0. || Duration::try_from_secs_f64(v / 1000.).is_err()) {
+                            return self.fault(Reject::Invalid);
+                        }
+                        self.timing.due = *due;
+                        if self.stopping.is_some_and(|reason| !reason.barrier()) && self.accepted == 0 && due.is_some()
+                        {
+                            self.stop(Stop::PendingDeadline);
+                        }
+                        Phase::Read
+                    }
+                    (Phase::Tick(at), Event::Input(result)) => {
+                        if let Err(refused) = result {
+                            if refused.reason != Reject::Busy || refused.request != Request::Tick(at) {
+                                return self.fault(Reject::Faulted);
+                            }
+                            delay = CHECK;
+                        }
+                        self.timing.due = None;
+                        self.timing.tick_after = self.timing.last.saturating_add(CHECK);
+                        Phase::Advance
+                    }
+                    _ => return self.fault(Reject::Faulted),
+                };
+            if self.stopping.is_some_and(Stop::barrier) {
+                self.timing.reset();
+            } else {
+                self.timing.phase = phase;
+            }
+            Ok(self.timing.wake(delay))
+        }
+    }
+
+    #[cfg(test)]
+    mod clock_checks {
+        use super::*;
+        use crate::input_bridge::{Pressure, Sample};
+
+        #[test]
+        fn due_tick_never_passes_an_earlier_or_untimed_release() {
+            let timing = Timing { last: Duration::from_millis(300), due: Some(110.), ..Timing::default() };
+            let release = |time_ms| {
+                Some(Command::Up {
+                    id: 7,
+                    sample: Some(Sample {
+                        x: 0.,
+                        y: 0.,
+                        time_ms,
+                        pressure: Pressure::Measured(0.1),
+                        lean: None,
+                        roll: None,
+                    }),
+                })
+            };
+            assert_eq!(timing.tick(release(109.)), None);
+            assert_eq!(timing.tick(release(110.)), None);
+            assert_eq!(timing.tick(release(111.)), Some(111.));
+            assert_eq!(timing.tick(Some(Command::Up { id: 7, sample: None })), None);
+            assert_eq!(timing.tick(Some(Command::CancelAll)), None);
+            assert_eq!(timing.tick(None), Some(300.));
+        }
+
+        #[test]
+        fn wait_uses_a_real_deadline_and_bounds_both_idle_and_repeat() {
+            let mut timing = Timing { last: Duration::from_millis(200), ..Timing::default() };
+            let wait = |after| Turn::Wake { after, redraw: false };
+            assert_eq!(timing.tick(None), None);
+            assert_eq!(timing.wait(), wait(CHECK));
+            timing.due = Some(202.5);
+            assert_eq!(timing.tick(None), None);
+            assert_eq!(timing.wait(), wait(Duration::from_micros(2500)));
+            timing.last = Duration::from_millis(204);
+            assert_eq!(timing.tick(None), Some(204.));
+            timing.tick_after = timing.last + CHECK;
+            assert_eq!(timing.tick(None), None);
+            assert_eq!(timing.wait(), wait(CHECK));
         }
     }
 }
@@ -698,6 +1050,48 @@ mod window {
             Ok(result)
         }
 
+        /// Opt-in connected path. This replaces manual pump / issue_input /
+        /// complete_input calls. Call at most once per foreground turn, with
+        /// Driver's monotonic elapsed clock. After retire pass None for live.
+        #[cfg(feature = "core-adapter")]
+        pub fn input_turn<J: Send + 'static, D: Send + 'static>(
+            &mut self,
+            key: Attachment,
+            elapsed: Duration,
+            live: Option<(&Window, &App, Current<'_>)>,
+            worker: &mut crate::document_worker::DocumentWorker<J, D>,
+        ) -> Result<super::Turn, Reject> {
+            let t = self.transfer.as_mut().ok_or(Reject::Detached)?;
+            let retained = t.begin(key, elapsed, worker.pending() != 0)?;
+            if worker.ticket().generation() != Some(key.token) && !t.stopping.is_some_and(Stop::barrier) {
+                self.retire(key, Stop::Replaced)?;
+            }
+            let poll = if self.transfer.as_ref().is_some_and(|t| t.stopping.is_some()) {
+                self.retiring(key)?
+            } else {
+                let (window, cx, current) = live.ok_or(Reject::Transition)?;
+                self.pump(key, window, cx, current, elapsed)?
+            };
+            self.dispatch_step(|t| t.turn(poll, retained, worker))
+        }
+
+        /// The sole Studio driver polls and returns the raw reply before
+        /// flattening. A foreign ticket does not release the in-flight credit.
+        #[cfg(feature = "core-adapter")]
+        pub fn input_reply<J, D>(
+            &mut self,
+            key: Attachment,
+            reply: &crate::document_worker::Reply<J, D>,
+        ) -> Result<super::Turn, Reject> {
+            self.dispatch_step(|t| t.receive(key, reply))
+        }
+
+        /// Unknown outcome. Report the fault and keep the old owner's barrier.
+        #[cfg(feature = "core-adapter")]
+        pub fn input_lost(&mut self, key: Attachment, ticket: crate::document_worker::Ticket) -> Result<(), Reject> {
+            self.dispatch_step(|t| t.failed(key, ticket))
+        }
+
         /// Submit immediately from the existing Studio driver. Do not await
         /// while borrowing the bridge. The driver polls its own worker.
         #[cfg(feature = "core-adapter")]
@@ -728,10 +1122,7 @@ mod window {
         }
 
         #[cfg(feature = "core-adapter")]
-        fn dispatch_step(
-            &mut self,
-            f: impl FnOnce(&mut Transfer) -> Result<super::WorkerStep, Reject>,
-        ) -> Result<super::WorkerStep, Reject> {
+        fn dispatch_step<T>(&mut self, f: impl FnOnce(&mut Transfer) -> Result<T, Reject>) -> Result<T, Reject> {
             let t = self.transfer.as_mut().ok_or(Reject::Detached)?;
             let key = t.binding;
             let previous = t.stopping;
