@@ -218,11 +218,11 @@ fn layer_pixel_witness(files: &BTreeMap<PathBuf, Vec<u8>>, layer: u64) -> Check<
     let rgba = image.as_rgba8().ok_or("Native saved PNG must be RGBA8")?;
     let full = top_left_layer_pixels(rgba.as_raw(), rgba.width(), rgba.height())?;
     assert!(
-        full.chunks_exact(4).any(|p| p.get(3).is_some_and(|a| *a > 0)),
+        full.as_chunks::<4>().0.iter().any(|p| p.get(3).is_some_and(|a| *a > 0)),
         "The independent native source layer must contain actual nonblank paint"
     );
     assert!(
-        full.chunks_exact(4).any(|p| p.get(3) == Some(&0)),
+        full.as_chunks::<4>().0.iter().any(|p| p.get(3) == Some(&0)),
         "The synthetic painted source must also contain actual transparent space"
     );
     Ok(full)
@@ -236,7 +236,7 @@ fn composite_witness(session: &CanvasSession) -> Check<ThumbnailImage> {
     assert_eq!(picture.rgba.len(), SIDE as usize * SIDE as usize * 4);
     let first = picture.rgba.get(..4).ok_or("No actual first pixel")?;
     assert!(
-        picture.rgba.chunks_exact(4).any(|p| p != first),
+        picture.rgba.as_chunks::<4>().0.iter().any(|p| p != first),
         "A uniformly blank composite cannot qualify paint fidelity"
     );
     Ok(picture)
