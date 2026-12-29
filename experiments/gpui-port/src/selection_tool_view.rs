@@ -2,7 +2,9 @@
 //! All display state comes from the document owner. A click cannot change
 //! a mask, threshold, layer, or option until the worker accepts one request.
 
-use crate::focus_accessibility::{Control, FocusId, Origin, OwnerEpoch, Role as FocusRole, Scope};
+#[cfg(test)]
+use crate::focus_accessibility::Origin;
+use crate::focus_accessibility::{Control, FocusId, OwnerEpoch, Role as FocusRole, Scope};
 use std::num::NonZeroU64;
 
 pub const MAX_GAP: u32 = 8;
@@ -150,6 +152,15 @@ impl Widget {
             Self::GapUp => 5,
         }
     }
+    const fn tab_order(self) -> u32 {
+        match self {
+            Self::GapDown => 1,
+            Self::GapUp => 2,
+            Self::Automatic => 3,
+            Self::Active => 4,
+            Self::Reference => 5,
+        }
+    }
     const fn label_key(self) -> &'static str {
         match self {
             Self::Automatic => "wand-source-automatic",
@@ -189,6 +200,7 @@ impl Widget {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Event {
     Activate,
@@ -197,6 +209,7 @@ enum Event {
 
 /// Cloneable only for native callbacks. It is not executable: Gate admits
 /// at most one of all callbacks from the current publication.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Request<Owner> {
     publication: NonZeroU64,
@@ -206,6 +219,7 @@ pub struct Request<Owner> {
     event: Event,
     origin: Origin,
 }
+#[cfg(test)]
 impl<Owner: Copy> Request<Owner> {
     pub fn control(self) -> FocusId {
         self.focus
@@ -215,6 +229,25 @@ impl<Owner: Copy> Request<Owner> {
     }
     pub fn is_focus(self) -> bool {
         self.event == Event::Focus
+    }
+}
+
+/// Original domain action sealed at presentation time, independent of
+/// input method. Only the central NativeFocus activation owner may transfer
+/// it. Unlike Request it does not invent a keyboard/pointer origin.
+#[must_use]
+pub struct Captured<Owner> {
+    publication: NonZeroU64,
+    observation: Observation<Owner>,
+    focus: FocusId,
+    widget: Widget,
+}
+impl<Owner> Captured<Owner> {
+    pub fn control(&self) -> FocusId {
+        self.focus
+    }
+    pub fn publication(&self) -> NonZeroU64 {
+        self.publication
     }
 }
 
@@ -258,6 +291,18 @@ pub struct View<Owner> {
     rows: [Row; 5],
 }
 impl<Owner: Copy> View<Owner> {
+    pub fn publication(&self) -> NonZeroU64 {
+        self.publication
+    }
+    pub fn scope(&self) -> Scope {
+        self.scope
+    }
+    pub(crate) fn capture(&self, id: FocusId) -> Result<Captured<Owner>, Refusal> {
+        let row = self.rows.iter().find(|row| row.id == id).ok_or(Refusal::Stale)?;
+        row.availability?;
+        let observation = self.observed.ok_or(Refusal::NoObservation)?;
+        Ok(Captured { publication: self.publication, observation, focus: id, widget: row.widget })
+    }
     pub fn focus_owner(&self) -> OwnerEpoch {
         self.focus
     }
@@ -276,12 +321,13 @@ impl<Owner: Copy> View<Owner> {
                 role: if row.widget.source().is_some() { FocusRole::Toggle } else { FocusRole::Button },
                 label_key: row.widget.label_key(),
                 label: row.widget.label().to_owned(),
-                tab_order: row.widget.id() as u32,
+                tab_order: row.widget.tab_order(),
                 visible: true,
                 enabled: row.availability.is_ok(),
             })
             .collect()
     }
+    #[cfg(test)]
     fn event(&self, id: FocusId, origin: Origin, event: Event) -> Result<Request<Owner>, Refusal> {
         if origin == Origin::Programmatic {
             return Err(Refusal::WrongOrigin);
@@ -291,9 +337,11 @@ impl<Owner: Copy> View<Owner> {
         let observation = self.observed.ok_or(Refusal::NoObservation)?;
         Ok(Request { publication: self.publication, observation, focus: id, widget: row.widget, event, origin })
     }
+    #[cfg(test)]
     pub fn activate(&self, id: FocusId, origin: Origin) -> Result<Request<Owner>, Refusal> {
         self.event(id, origin, Event::Activate)
     }
+    #[cfg(test)]
     pub fn request_focus(&self, id: FocusId, origin: Origin) -> Result<Request<Owner>, Refusal> {
         self.event(id, origin, Event::Focus)
     }
@@ -346,6 +394,7 @@ impl<Owner: Copy + Eq> Gate<Owner> {
     /// Shell first redeems the shared native focus activation ticket, then
     /// supplies its exact redeemed FocusId. No synthesized keyboard click is
     /// accepted as a second activation.
+    #[cfg(test)]
     pub fn admit(
         &mut self,
         request: Request<Owner>,
@@ -355,11 +404,33 @@ impl<Owner: Copy + Eq> Gate<Owner> {
         if request.event != Event::Activate {
             return Err(Refusal::NoAction);
         }
+        if request.origin == Origin::Programmatic {
+            return Err(Refusal::Stale);
+        }
+        self.admit_captured(
+            Captured {
+                publication: request.publication,
+                observation: request.observation,
+                focus: request.focus,
+                widget: request.widget,
+            },
+            redeemed,
+            current,
+        )
+    }
+
+    /// Called only by the central panel controller after NativeFocus has
+    /// redeemed its original activation and transferred this captured value.
+    pub(crate) fn admit_captured(
+        &mut self,
+        request: Captured<Owner>,
+        redeemed: FocusId,
+        current: Observation<Owner>,
+    ) -> Result<Accepted<Owner>, Refusal> {
         if self.pending.is_some() {
             return Err(Refusal::Busy);
         }
         if request.focus != redeemed
-            || request.origin == Origin::Programmatic
             || self.current != Some((request.publication, current, redeemed.owner))
             || request.observation != current
             || request.focus.control != request.widget.id()
@@ -446,169 +517,9 @@ pub mod core_adapter {
     }
 }
 
-/// Native presentation of the same detached rows. The shell owns focus and
-/// dispatch, and supplies the real registry handles; there is no keymap.
-pub mod native {
-    use super::*;
-    use crate::panel_chrome::PanelTokens;
-    use gpui::{
-        AccessibleAction, ClickEvent, Context as GpuiContext, Div, FocusHandle, Role, Stateful, Toggled, Window, div,
-        prelude::*, px, rgb,
-    };
-    use std::rc::Rc;
-
-    pub type Dispatch<T, Owner> = Rc<dyn Fn(&mut T, Request<Owner>, &mut Window, &mut GpuiContext<T>)>;
-    pub struct Parts<'a, Owner> {
-        pub view: &'a View<Owner>,
-        pub handles: &'a [(FocusId, FocusHandle)],
-        pub focused: Option<FocusId>,
-        pub tokens: PanelTokens,
-        pub width: u32,
-    }
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum RenderError {
-        BodyTooSmall,
-        MissingFocus(FocusId),
-        DuplicateFocus(FocusId),
-        InvalidRequest,
-    }
-
-    fn handle(handles: &[(FocusId, FocusHandle)], id: FocusId) -> Result<&FocusHandle, RenderError> {
-        let mut matching = handles.iter().filter(|(other, _)| *other == id);
-        let (_, handle) = matching.next().ok_or(RenderError::MissingFocus(id))?;
-        if matching.next().is_some() || handles.iter().any(|(other, h)| *other != id && h == handle) {
-            return Err(RenderError::DuplicateFocus(id));
-        }
-        Ok(handle)
-    }
-
-    fn row<T: 'static, Owner: Copy + 'static>(
-        parts: &Parts<'_, Owner>,
-        row: Row,
-        dispatch: Dispatch<T, Owner>,
-        cx: &GpuiContext<T>,
-    ) -> Result<Stateful<Div>, RenderError> {
-        let c = parts.tokens;
-        let stable = format!("selection-wand-{}-{}", row.id.owner.0.get(), row.id.control);
-        let mut element = div()
-            .id(stable.clone())
-            .accessibility_id(stable)
-            .role(Role::Button)
-            .aria_label(row.widget.label())
-            .min_h(px(44.))
-            .min_w(px(44.))
-            .w_full()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .justify_center()
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .border_2()
-            .border_color(rgb(if parts.focused == Some(row.id) { c.focus } else { c.divider }))
-            .bg(rgb(c.recessed))
-            .text_sm()
-            .text_color(rgb(if row.availability.is_ok() || row.selected { c.text } else { c.secondary }))
-            .child(if row.selected {
-                format!("{} · selected", row.widget.label())
-            } else {
-                row.widget.label().to_owned()
-            });
-        if row.widget.source().is_some() {
-            element = element.aria_toggled(if row.selected { Toggled::True } else { Toggled::False });
-        }
-        if let Err(reason) = row.availability {
-            // No click, keyboard bind or accessibility action on disabled rows.
-            return Ok(element
-                .aria_description(reason.reason())
-                .child(div().text_xs().text_color(rgb(c.secondary)).child(reason.reason())));
-        }
-        let pointer = parts.view.activate(row.id, Origin::Pointer).map_err(|_| RenderError::InvalidRequest)?;
-        let assistive = parts.view.activate(row.id, Origin::Assistive).map_err(|_| RenderError::InvalidRequest)?;
-        let focus = parts.view.request_focus(row.id, Origin::Assistive).map_err(|_| RenderError::InvalidRequest)?;
-        let weak = cx.weak_entity();
-        let weak_focus = cx.weak_entity();
-        let pointer_dispatch = Rc::clone(&dispatch);
-        let focus_dispatch = Rc::clone(&dispatch);
-        Ok(element
-            .track_focus(handle(parts.handles, row.id)?)
-            .cursor_pointer()
-            .focus_visible(move |style| style.border_color(rgb(c.focus)))
-            .on_click(cx.listener(move |shell, event: &ClickEvent, window, cx| {
-                if matches!(event, ClickEvent::Mouse(_) | ClickEvent::Touch(_)) {
-                    pointer_dispatch(shell, pointer, window, cx);
-                }
-                cx.stop_propagation(); // shared native focus owns keyboard activation
-            }))
-            .on_a11y_action(AccessibleAction::Click, move |_, window, app| {
-                let _ = weak.update(app, |shell, cx| dispatch(shell, assistive, window, cx));
-            })
-            .on_a11y_action(AccessibleAction::Focus, move |_, window, app| {
-                let _ = weak_focus.update(app, |shell, cx| focus_dispatch(shell, focus, window, cx));
-            }))
-    }
-
-    /// Mount as a narrow vertical, scrollable inspector body. At small sizes
-    /// the shell retains its existing overflow/dock navigation.
-    pub fn render<T: 'static, Owner: Copy + 'static>(
-        parts: Parts<'_, Owner>,
-        dispatch: Dispatch<T, Owner>,
-        cx: &GpuiContext<T>,
-    ) -> Result<Stateful<Div>, RenderError> {
-        if parts.width < 180 {
-            return Err(RenderError::BodyTooSmall);
-        }
-        let v = parts.view;
-        let c = parts.tokens;
-        let stable = format!("selection-wand-{}", v.focus_owner().0.get());
-        let mut root = div()
-            .id(stable.clone())
-            .accessibility_id(stable)
-            .role(Role::Group)
-            .aria_label("Automatic selection options")
-            .w(px(parts.width as f32))
-            .min_w_0()
-            .min_h_0()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_2()
-            .bg(rgb(c.surface))
-            .text_color(rgb(c.text))
-            .child(div().text_sm().child("Automatic selection"))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(c.secondary))
-                    .child("Gap closure is measured in canvas pixels; it does not paint or close ColorDrop gaps."),
-            );
-        let gap = v.observation().map_or_else(
-            || "Awaiting artwork options".into(),
-            |o| {
-                if o.options.gap() == 0 {
-                    "Close gaps: None".into()
-                } else {
-                    format!("Close gaps: {} px", o.options.gap())
-                }
-            },
-        );
-        root = root.child(div().text_sm().child(gap));
-        for item in v.rows().iter().copied().filter(|r| r.widget.source().is_none()) {
-            root = root.child(row(&parts, item, Rc::clone(&dispatch), cx)?);
-        }
-        root = root.child(div().text_sm().child("Sample layer"));
-        for item in v.rows().iter().copied().filter(|r| r.widget.source().is_some()) {
-            root = root.child(row(&parts, item, Rc::clone(&dispatch), cx)?);
-        }
-        Ok(root.child(div().text_xs().text_color(rgb(c.secondary)).child(
-            "Automatic uses the reference layer when designated; otherwise it uses the active layer."
-        )).child(div().text_xs().text_color(rgb(c.secondary)).child(
-            "Threshold and Continue Fill controls require the separate selection gesture owner and are not available here."
-        )))
-    }
-}
+/// The one native renderer uses the window's central contribution registry,
+/// not a separate local click, keyboard, or accessibility action path.
+pub use crate::selection_tool_focus::native;
 
 #[cfg(test)]
 mod tests {
