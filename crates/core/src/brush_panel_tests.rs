@@ -811,10 +811,17 @@ const PAD_FRAMES: f64 = 40.0;
 /// How many pixels of the picture `pad` shows are inked (not as its corner is) in each of
 /// [`PAD_BANDS`]; none while it has no picture. What its last frame showed: nothing is laid here.
 fn pad_ink(pad: &CanvasSession) -> Option<[usize; 5]> {
-    let (pixels, w, h) = {
+    // Queue the same whole-picture copy under the lock. Waiting for it there would
+    // block the pen and the frame whose first ink we are timing. These test pads
+    // fit in one readback strip. The wait and every pixel still count.
+    let (read, w, h) = {
         let st = pad.shared.lock();
-        (st.canvas.as_ref()?.read_composite(st.gpu.as_ref()?).ok()?, st.doc.width() as usize, st.doc.height() as f32)
+        let canvas = st.canvas.as_ref()?;
+        let (width, height) = canvas.size();
+        let read = menrva_gpu::start_reading(st.gpu.as_ref()?, canvas.composite_texture(), width, height);
+        (read, st.doc.width() as usize, st.doc.height() as f32)
     };
+    let pixels = read.pixels().ok()?;
     let paper: [u8; 4] = pixels.get(..4)?.try_into().ok()?;
     let mut ink = [0; 5];
     for (row, line) in pixels.chunks_exact(w * 4).enumerate() {
