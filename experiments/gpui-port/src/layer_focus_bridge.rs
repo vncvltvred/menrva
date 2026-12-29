@@ -1,0 +1,981 @@
+//! Layer controls contributed to the shell's one native focus registry.
+//! The publication is presentation data; only original layer tickets can
+//! cross the actual serialized document owner. No second focus universe.
+
+use crate::{
+    focus_accessibility::{Control, FocusId, OwnerEpoch, Role, Scope},
+    layer_inspector_view::{self as view, Ticket},
+    layer_property_editor::{self as property, EditHandle, PropertyPlan},
+    layout::Panel,
+    panel_focus_contribution::{self as contribution, Contribution, Entry, PanelStamp},
+};
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroU64,
+    rc::{Rc, Weak},
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Domain {
+    Artwork,
+    Material,
+}
+impl Domain {
+    fn matches(self, ticket: &Ticket) -> bool {
+        matches!((self, ticket), (Self::Artwork, Ticket::Artwork(_)) | (Self::Material, Ticket::Material(_)))
+    }
+    fn target(self, target: property::Target) -> bool {
+        matches!(
+            (self, target),
+            (Self::Artwork, property::Target::Artwork { .. }) | (Self::Material, property::Target::Material { .. })
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    Stale,
+    ForeignDomain,
+    DuplicateIdentity,
+    MissingTarget,
+    Exhausted,
+    NotMounted,
+    Spent,
+    NoAction,
+    Property(property::Refusal),
+    Contribution(contribution::Error),
+}
+
+/// Exact visual mount supplied by the shell, not a second focus state.
+pub struct Surface<'a> {
+    pub namespace: &'a str,
+    pub geometry: view::Geometry,
+    pub scope: Scope,
+    pub tab_base: u32,
+    pub visible: bool,
+    pub blend_expanded: bool,
+}
+
+/// Stable, collision-free IDs for this shell-allocated panel owner, never
+/// hashed from a translated name or calculated from a row's visual position.
+/// Create a different owner for a different document/pane/material role.
+pub struct LayerFocusIds {
+    owner: OwnerEpoch,
+    domain: Domain,
+    keys: BTreeMap<String, u64>,
+    next: u64,
+    publication: Rc<Cell<Option<NonZeroU64>>>,
+    last: Option<NonZeroU64>,
+    active_gate: Option<Weak<Gate>>,
+    retired: bool,
+    material_scope: Option<crate::model_layers_panel::Scope>,
+}
+
+impl LayerFocusIds {
+    pub fn new(owner: OwnerEpoch, domain: Domain) -> Self {
+        Self {
+            owner,
+            domain,
+            keys: BTreeMap::new(),
+            next: 1,
+            publication: Rc::new(Cell::new(None)),
+            last: None,
+            active_gate: None,
+            retired: false,
+            material_scope: None,
+        }
+    }
+    fn id(&mut self, key: &str) -> Result<FocusId, Error> {
+        let control = if let Some(id) = self.keys.get(key) {
+            *id
+        } else {
+            let id = self.next;
+            self.next = self.next.checked_add(1).ok_or(Error::Exhausted)?;
+            self.keys.insert(key.to_owned(), id);
+            id
+        };
+        Ok(FocusId { owner: self.owner, control })
+    }
+    /// Hidden/detached/retiring panel. Old callbacks, including a locally
+    /// held opacity gesture, cannot spend an original ticket afterwards.
+    pub fn retire(&mut self) {
+        self.invalidate_previous();
+        self.retired = true;
+    }
+    fn invalidate_previous(&mut self) {
+        self.publication.set(None);
+        if let Some(gate) = self.active_gate.take().and_then(|gate| gate.upgrade())
+            && let Some(handle) = gate.property.as_ref()
+        {
+            handle.cancel();
+        }
+    }
+    fn check_publication(&self, stamp: PanelStamp) -> Result<(), Error> {
+        if self.retired || stamp.owner != self.owner || self.last.is_some_and(|last| stamp.publication <= last) {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+
+    /// A publication represents an actual new layer-view receipt, not an
+    /// animation frame or mouse move. Keep its mounted contribution on
+    /// ordinary rerenders; never regenerate an already-issued bank.
+    pub fn artwork(
+        &mut self,
+        stamp: PanelStamp,
+        surface: Surface<'_>,
+        snapshot: &crate::layers_panel::Snapshot,
+        detached: Option<property::DetachedPropertyPlan>,
+    ) -> Result<Prepared, Error> {
+        self.check_publication(stamp)?;
+        if self.domain != Domain::Artwork || snapshot.model_unsupported() {
+            self.retire();
+            return Err(Error::ForeignDomain);
+        }
+        let properties = detached.map(property::DetachedPropertyPlan::attach);
+        if properties.as_ref().is_some_and(|p| !p.follow_artwork(snapshot)) {
+            self.retire();
+            return Err(Error::Stale);
+        }
+        let rows = view::artwork_view(surface.namespace, surface.geometry, snapshot);
+        self.prepare(stamp, surface, rows, properties)
+    }
+    /// Build the material property bank from this exact original model
+    /// snapshot. Its private role/part stamp is never reconstructed.
+    pub fn material(
+        &mut self,
+        stamp: PanelStamp,
+        surface: Surface<'_>,
+        snapshot: &crate::model_layers_panel::Snapshot,
+        include_properties: bool,
+    ) -> Result<Prepared, Error> {
+        self.check_publication(stamp)?;
+        if self.domain != Domain::Material || self.material_scope.is_some_and(|scope| scope != snapshot.scope()) {
+            self.retire();
+            return Err(Error::ForeignDomain);
+        }
+        self.material_scope = Some(snapshot.scope());
+        let properties = if include_properties {
+            match property::material(surface.namespace, snapshot) {
+                Ok(plan) => Some(plan),
+                Err(reason) => {
+                    self.invalidate_previous();
+                    return Err(Error::Property(reason));
+                }
+            }
+        } else {
+            None
+        };
+        let rows = view::model_view(surface.namespace, surface.geometry, snapshot);
+        self.prepare(stamp, surface, rows, properties)
+    }
+    fn prepare(
+        &mut self,
+        stamp: PanelStamp,
+        surface: Surface<'_>,
+        mut rows: view::ViewPlan,
+        properties: Option<PropertyPlan>,
+    ) -> Result<Prepared, Error> {
+        let Surface { scope, tab_base, visible, blend_expanded, .. } = surface;
+        self.check_publication(stamp)?;
+        // Fail closed on malformed replacement; the old bank cannot remain live.
+        self.invalidate_previous();
+        self.last = Some(stamp.publication);
+        let expected_suffix = match self.domain {
+            Domain::Artwork => "-artwork-layer-inspector",
+            Domain::Material => "-model-layer-inspector",
+        };
+        if !rows.id.ends_with(expected_suffix) {
+            return Err(Error::ForeignDomain);
+        }
+        if let Some(plan) = properties.as_ref() {
+            if !self.domain.target(plan.target) {
+                return Err(Error::ForeignDomain);
+            }
+            let target = format!("-{}", plan.target.element_id());
+            if !has_target(&rows.blocks, &target) {
+                return Err(Error::MissingTarget);
+            }
+            property::suppress_inline_properties(&mut rows, plan.target);
+        }
+        let interactive = visible && rows.geometry.interactive;
+        let gate = Rc::new(Gate {
+            current: Rc::clone(&self.publication),
+            publication: stamp.publication,
+            domain: self.domain,
+            spent: Cell::new(false),
+            property: properties.as_ref().map(|p| p.handle.clone()),
+        });
+        if !interactive {
+            self.retired = true;
+            if let Some(plan) = properties.as_ref() {
+                plan.handle.cancel();
+            }
+            // No hidden or narrow controls in the actual native tree.
+            return Ok(Prepared {
+                mount: LayerMount {
+                    stamp,
+                    rows: rows.mounted_visual(),
+                    properties,
+                    blend_expanded,
+                    visible,
+                    interactive,
+                    elements: BTreeMap::new(),
+                    track: None,
+                    gate,
+                },
+                contribution: None,
+            });
+        }
+        let mut build = Build {
+            ids: self,
+            scope,
+            gate: Rc::clone(&gate),
+            interactive,
+            entries: Vec::new(),
+            elements: BTreeMap::new(),
+            seen: BTreeSet::new(),
+        };
+        for section in &mut rows.blocks {
+            build.rows(section)?;
+        }
+        let track = if let Some(plan) = properties.as_ref() { build.properties(plan, blend_expanded)? } else { None };
+        let Build { entries, elements, .. } = build;
+        let contribution =
+            Contribution::new(Panel::Layers, stamp, scope, tab_base, entries).map_err(Error::Contribution)?;
+        self.active_gate = Some(Rc::downgrade(&gate));
+        self.publication.set(Some(stamp.publication));
+        Ok(Prepared {
+            mount: LayerMount { stamp, rows, properties, blend_expanded, visible, interactive, elements, track, gate },
+            contribution: Some(contribution),
+        })
+    }
+}
+
+fn has_target(blocks: &[view::Block], target: &str) -> bool {
+    blocks.iter().any(|b| b.id.ends_with(target) || has_target(&b.children, target))
+}
+
+struct Gate {
+    current: Rc<Cell<Option<NonZeroU64>>>,
+    publication: NonZeroU64,
+    domain: Domain,
+    spent: Cell<bool>,
+    property: Option<EditHandle>,
+}
+impl Gate {
+    fn check(&self) -> Result<(), Error> {
+        if self.current.get() != Some(self.publication) {
+            return Err(Error::Stale);
+        }
+        if self.spent.get() {
+            return Err(Error::Spent);
+        }
+        Ok(())
+    }
+    fn finish(&self, ticket: Ticket) -> Result<Ticket, Error> {
+        self.check()?;
+        if !self.domain.matches(&ticket) {
+            return Err(Error::ForeignDomain);
+        }
+        self.spent.set(true);
+        if let Some(handle) = self.property.as_ref() {
+            handle.cancel();
+        }
+        Ok(ticket)
+    }
+}
+
+/// Stored only in the root contribution. `activate` is called after the
+/// shell redeems a current native activation. No input handler mints a new
+/// row ticket or resolves a new/current snapshot by its numeric layer ID.
+pub struct LayerActivation {
+    action: Action,
+    gate: Rc<Gate>,
+}
+enum Action {
+    Ticket(Ticket),
+    Step(EditHandle, i8),
+    Blend(EditHandle, u32),
+}
+impl LayerActivation {
+    pub fn activate(self) -> Result<Ticket, Error> {
+        self.gate.check()?;
+        let ticket = match self.action {
+            Action::Ticket(ticket) => ticket,
+            Action::Step(handle, by) => handle.step(by).map_err(Error::Property)?,
+            Action::Blend(handle, id) => handle.choose_blend(id).map_err(Error::Property)?,
+        };
+        self.gate.finish(ticket)
+    }
+}
+
+struct Build<'a> {
+    ids: &'a mut LayerFocusIds,
+    scope: Scope,
+    gate: Rc<Gate>,
+    interactive: bool,
+    entries: Vec<Entry<LayerActivation>>,
+    elements: BTreeMap<String, FocusId>,
+    seen: BTreeSet<String>,
+}
+impl Build<'_> {
+    fn entry(
+        &mut self,
+        key: &str,
+        role: Role,
+        label_key: &'static str,
+        label: String,
+        available: bool,
+        action: Option<Action>,
+    ) -> Result<FocusId, Error> {
+        if !self.seen.insert(key.to_owned()) {
+            return Err(Error::DuplicateIdentity);
+        }
+        let id = self.ids.id(key)?;
+        let enabled = self.interactive && available;
+        let activation =
+            enabled.then_some(action).flatten().map(|action| LayerActivation { action, gate: Rc::clone(&self.gate) });
+        self.entries.push(Entry {
+            control: Control {
+                id,
+                scope: self.scope,
+                role,
+                label_key,
+                label,
+                tab_order: u32::try_from(self.entries.len()).map_err(|_| Error::Exhausted)?,
+                visible: self.interactive,
+                enabled,
+            },
+            activation,
+        });
+        self.elements.insert(key.to_owned(), id);
+        Ok(id)
+    }
+    fn rows(&mut self, block: &mut view::Block) -> Result<(), Error> {
+        for control in &mut block.controls {
+            let ticket = control.take();
+            if ticket.as_ref().is_some_and(|t| !self.gate.domain.matches(t)) {
+                return Err(Error::ForeignDomain);
+            }
+            let available = control.disabled.is_none() && ticket.is_some();
+            self.entry(
+                &control.id,
+                if control.toggled.is_some() { Role::Toggle } else { Role::Button },
+                "layers.control",
+                control.accessible.clone(),
+                available,
+                ticket.map(Action::Ticket),
+            )?;
+        }
+        for child in &mut block.children {
+            self.rows(child)?;
+        }
+        Ok(())
+    }
+    fn properties(&mut self, plan: &PropertyPlan, expanded: bool) -> Result<Option<FocusId>, Error> {
+        let id = self.entry(
+            &format!("{}-opacity-track", plan.id),
+            Role::Composite,
+            "layers.opacity",
+            "Layer opacity".into(),
+            plan.opacity_disabled.is_none(),
+            None,
+        )?;
+        // Exactly the two mounted step controls from the existing property
+        // surface. A boundary has no ticket even though its label remains.
+        if plan.opacity_disabled.is_none() {
+            for (by, suffix, label) in [(-1, "decrease", "Opacity −1%"), (1, "increase", "Opacity +1%")] {
+                self.entry(
+                    &format!("{}-opacity-{suffix}", plan.id),
+                    Role::Button,
+                    "layers.opacity.step",
+                    label.into(),
+                    plan.step_disabled(by).is_none(),
+                    Some(Action::Step(plan.handle.clone(), by)),
+                )?;
+            }
+        }
+        // The text editor has its own mounted contribution, not a duplicate
+        // rename button. Collapsed blend lists have no focus registrations.
+        if expanded {
+            for choice in &plan.blend_choices {
+                self.entry(
+                    &format!("{}-blend-{}", plan.id, choice.id),
+                    Role::Button,
+                    "layers.blend",
+                    choice.label.clone(),
+                    choice.disabled.is_none(),
+                    Some(Action::Blend(plan.handle.clone(), choice.id)),
+                )?;
+            }
+        }
+        Ok((self.interactive && plan.opacity_disabled.is_none()).then_some(id))
+    }
+}
+
+pub struct Prepared {
+    pub mount: LayerMount,
+    pub contribution: Option<Contribution<LayerActivation>>,
+}
+
+/// Owns original visual plans with their row tickets removed, and the local
+/// property editor for the one current publication. The contribution owns
+/// the button actions. No alternative click path remains on mounted rows.
+pub struct LayerMount {
+    stamp: PanelStamp,
+    rows: view::ViewPlan,
+    properties: Option<PropertyPlan>,
+    blend_expanded: bool,
+    visible: bool,
+    interactive: bool,
+    elements: BTreeMap<String, FocusId>,
+    track: Option<FocusId>,
+    gate: Rc<Gate>,
+}
+impl LayerMount {
+    pub fn stamp(&self) -> PanelStamp {
+        self.stamp
+    }
+    pub fn id(&self, element: &str) -> Option<FocusId> {
+        self.elements.get(element).copied()
+    }
+    pub fn opacity_id(&self) -> Option<FocusId> {
+        self.track
+    }
+    pub fn retire(&self) {
+        if self.gate.current.get() == Some(self.stamp.publication) {
+            self.gate.current.set(None);
+        }
+        if let Some(plan) = self.properties.as_ref() {
+            plan.handle.cancel();
+        }
+    }
+    /// Caller supplies a native local-owner receipt from the shell registry,
+    /// never a translated key/action string as proof of focus.
+    fn track_handle(&self, id: FocusId) -> Result<&EditHandle, Error> {
+        self.gate.check()?;
+        if !self.interactive || self.track != Some(id) {
+            return Err(Error::NotMounted);
+        }
+        self.properties.as_ref().map(|p| &p.handle).ok_or(Error::NotMounted)
+    }
+    pub fn opacity_key(&self, admission: &contribution::LocalAdmission, key: OpacityKey) -> Result<Ticket, Error> {
+        let id = self.qualify(admission)?;
+        let handle = self.track_handle(id)?;
+        let ticket = match key {
+            OpacityKey::Decrease => handle.step(-1),
+            OpacityKey::Increase => handle.step(1),
+            OpacityKey::Minimum => handle.set_percent(property::Percent::new(0).map_err(Error::Property)?),
+            OpacityKey::Maximum => handle.set_percent(property::Percent::new(100).map_err(Error::Property)?),
+        }
+        .map_err(Error::Property)?;
+        self.gate.finish(ticket)
+    }
+    pub fn begin_opacity(
+        &self,
+        admission: &contribution::LocalAdmission,
+        bounds: property::TrackBounds,
+        x: f32,
+        y: f32,
+    ) -> Result<(), Error> {
+        self.track_handle(self.qualify(admission)?)?.begin_opacity(bounds, x, y).map_err(Error::Property)
+    }
+    pub fn release_opacity(
+        &self,
+        admission: &contribution::LocalAdmission,
+        bounds: property::TrackBounds,
+        x: f32,
+        y: f32,
+    ) -> Result<Ticket, Error> {
+        let ticket =
+            self.track_handle(self.qualify(admission)?)?.release_opacity(bounds, x, y).map_err(Error::Property)?;
+        self.gate.finish(ticket)
+    }
+    pub fn cancel_gesture(&self) {
+        if let Some(plan) = self.properties.as_ref() {
+            plan.handle.cancel_gesture();
+        }
+    }
+    fn qualify(&self, admission: &contribution::LocalAdmission) -> Result<FocusId, Error> {
+        // Exact panel/publication and local owner, not an inferred selected layer.
+        let id = admission.control();
+        if admission.panel() != Panel::Layers || admission.stamp() != self.stamp || self.track != Some(id) {
+            return Err(Error::Stale);
+        }
+        Ok(id)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OpacityKey {
+    Decrease,
+    Increase,
+    Minimum,
+    Maximum,
+}
+
+/// Actual native widget mounting. The root retains the admitted BoundPanel and
+/// calls `LayerActivation::activate` only on its redeemed button receipt.
+pub mod native {
+    use super::*;
+    use crate::{
+        focus_accessibility::Origin,
+        native_focus::{Access, Dispatch, FocusColours, Presentation},
+        panel_focus_contribution::{BoundPanel, LocalAdmission, native as mounted},
+    };
+    use gpui::{AnyElement, Context, Div, FocusHandle, Role as NativeRole, Stateful, Window, prelude::*};
+
+    /// Revalidate the central Frame (current scope/event/focus) after native
+    /// focus_local has notified the host. This callback is not layer authority.
+    pub type ValidateLocal<T> = Rc<dyn Fn(&mut T, LocalAdmission, &mut Window, &mut Context<T>) -> bool>;
+    /// The shell routes this exact original ticket together with the worker
+    /// stamp retained from this publication; it must not reissue a request.
+    pub type Deliver<T> = Rc<dyn Fn(&mut T, Ticket, &mut Window, &mut Context<T>)>;
+
+    fn decoration<'a, T: 'static>(
+        mount: &'a LayerMount,
+        bound: Option<&'a BoundPanel<FocusHandle>>,
+        tokens: view::Tokens,
+        access: Access<T>,
+        dispatch: &'a Dispatch<T>,
+        cx: &'a Context<T>,
+    ) -> impl Fn(Div, &str, NativeRole, &str, Option<bool>, Option<&str>) -> Stateful<Div> + 'a {
+        move |base, key, role, label, selected, disabled| {
+            let matching = bound.filter(|b| b.panel() == Panel::Layers && b.stamp() == mount.stamp);
+            if let Some((bound, id)) = matching.zip(mount.id(key))
+                && bound.binding(id).is_some()
+            {
+                // The base is the original visual element BEFORE .id().
+                // We use the real shell handle/registry callbacks, not an
+                // independent focus handle or synthetic coordinate click.
+                return match mounted::decorate(
+                    base,
+                    bound,
+                    id,
+                    Presentation {
+                        role,
+                        selected,
+                        disabled_description: disabled,
+                        colours: FocusColours { normal_edge: tokens.edge, focused_edge: tokens.focus },
+                    },
+                    access,
+                    Rc::clone(dispatch),
+                    cx,
+                ) {
+                    Ok(element) => element,
+                    Err(_) => gpui::div()
+                        .id(key.to_owned())
+                        .role(NativeRole::Group)
+                        .aria_label(label.to_owned())
+                        .aria_description("Layer focus unavailable"),
+                };
+            }
+            // A covered/stale/unmounted control remains noninteractive. No
+            // native fallback tab stop, mouse activation, or action receipt.
+            base.id(key.to_owned())
+                .accessibility_id(key.to_owned())
+                .role(NativeRole::Group)
+                .aria_label(label.to_owned())
+                .aria_description(disabled.unwrap_or("Layer focus unavailable").to_owned())
+        }
+    }
+
+    pub fn rows<T: 'static>(
+        mount: &LayerMount,
+        bound: Option<&BoundPanel<FocusHandle>>,
+        tokens: view::Tokens,
+        access: Access<T>,
+        dispatch: &Dispatch<T>,
+        cx: &Context<T>,
+    ) -> Option<Stateful<Div>> {
+        if !mount.visible || (mount.interactive && mount.gate.current.get() != Some(mount.stamp.publication)) {
+            return None;
+        }
+        let decorate = decoration(mount, bound, tokens, access, dispatch, cx);
+        Some(view::native::render_mounted(mount.rows.mounted_visual(), tokens, &decorate))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn properties<T: 'static>(
+        mount: &Rc<LayerMount>,
+        bound: &BoundPanel<FocusHandle>,
+        tokens: view::Tokens,
+        rename_editor: Option<AnyElement>,
+        access: Access<T>,
+        dispatch: Dispatch<T>,
+        validate: ValidateLocal<T>,
+        deliver: Deliver<T>,
+        cx: &Context<T>,
+    ) -> Option<Stateful<Div>> {
+        if !mount.interactive
+            || mount.gate.current.get() != Some(mount.stamp.publication)
+            || bound.panel() != Panel::Layers
+            || bound.stamp() != mount.stamp
+        {
+            return None;
+        }
+        let plan = mount.properties.as_ref()?;
+        let decorate = decoration(mount, Some(bound), tokens, access, &dispatch, cx);
+        // All pointer/AT events are stamped by NativeFocus, and validated by
+        // the central Frame BEFORE the original property bank sees them.
+        let local_mount = Rc::clone(mount);
+        let local_bound = bound.clone();
+        let local_dispatch = Rc::clone(&dispatch);
+        let weak = cx.weak_entity();
+        let local: property::native::LocalOpacity = Rc::new(move |event, window, app| {
+            use property::native::OpacityEvent;
+            if matches!(event, OpacityEvent::Cancel) {
+                local_mount.cancel_gesture();
+                return;
+            }
+            let Some(id) = local_mount.opacity_id() else {
+                return;
+            };
+            let _ = weak.update(app, |entity, cx| {
+                let origin = match event {
+                    OpacityEvent::Step(_) => Origin::Assistive,
+                    _ => Origin::Pointer,
+                };
+                let Ok(admission) = mounted::focus_local(
+                    entity,
+                    &local_bound,
+                    id,
+                    origin,
+                    mounted::LocalRoute { access, dispatch: &local_dispatch },
+                    window,
+                    cx,
+                ) else {
+                    local_mount.cancel_gesture();
+                    return;
+                };
+                if !validate(entity, admission, window, cx) {
+                    local_mount.cancel_gesture();
+                    return;
+                }
+                let ticket = match event {
+                    OpacityEvent::Begin(bounds, x, y) => {
+                        let _ = local_mount.begin_opacity(&admission, bounds, x, y);
+                        return;
+                    }
+                    OpacityEvent::Release(bounds, x, y) => local_mount.release_opacity(&admission, bounds, x, y),
+                    OpacityEvent::Step(-1) => local_mount.opacity_key(&admission, OpacityKey::Decrease),
+                    OpacityEvent::Step(1) => local_mount.opacity_key(&admission, OpacityKey::Increase),
+                    _ => return,
+                };
+                if let Ok(ticket) = ticket {
+                    deliver(entity, ticket, window, cx);
+                }
+            });
+        });
+        Some(property::native::render_mounted(
+            plan,
+            tokens,
+            rename_editor,
+            mount.blend_expanded,
+            &property::native::Mounted { decorate: &decorate, local },
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+    use super::*;
+    use crate::{layers_panel as flat, model_layers_panel as model};
+    use std::sync::{Arc, Mutex};
+
+    fn row(id: u64, current: bool) -> flat::LayerRow {
+        flat::LayerRow {
+            id,
+            name: "Same name".into(),
+            kind: flat::Kind::Paint,
+            parent: None,
+            depth: 0,
+            collapsed: false,
+            current,
+            picked: false,
+            visible: true,
+            soloed_out: false,
+            locked: false,
+            opacity: 0.75,
+            blend: 3,
+            alpha_lock: false,
+            clipped: false,
+            can_clip: true,
+            reference: false,
+            assisted: false,
+            private: false,
+            text: false,
+            plugin_kind: None,
+            filter: None,
+            label: None,
+        }
+    }
+    fn modes() -> Vec<flat::BlendChoice> {
+        vec![flat::BlendChoice { id: 3, label: "Normal".into() }, flat::BlendChoice { id: 17, label: "Screen".into() }]
+    }
+    struct Flat(Mutex<flat::ReadState>, Mutex<Vec<flat::CoreCall>>);
+    impl flat::LayerSource for Flat {
+        fn read_layers(&self) -> Result<flat::ReadState, flat::Disabled> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        fn apply(&self, c: flat::CoreCall) -> Result<(), flat::Disabled> {
+            self.1.lock().unwrap().push(c);
+            Ok(())
+        }
+    }
+    fn flat_source() -> Arc<Flat> {
+        Arc::new(Flat(
+            Mutex::new(flat::ReadState {
+                revision: 1,
+                model: false,
+                rows: vec![row(2, false), row(1, true)],
+                modes: modes(),
+                solo: None,
+                background_visible: true,
+                can_add: true,
+                can_undo: true,
+                can_redo: false,
+            }),
+            Mutex::new(Vec::new()),
+        ))
+    }
+    fn owner(raw: u64) -> OwnerEpoch {
+        OwnerEpoch(NonZeroU64::new(raw).unwrap())
+    }
+    fn stamp(owner: OwnerEpoch, pubn: u64) -> PanelStamp {
+        PanelStamp { owner, publication: NonZeroU64::new(pubn).unwrap() }
+    }
+    fn surface(width: f32, visible: bool, expanded: bool) -> Surface<'static> {
+        Surface {
+            namespace: "layers",
+            geometry: view::Geometry::new(width),
+            scope: Scope::Workspace,
+            tab_base: 20,
+            visible,
+            blend_expanded: expanded,
+        }
+    }
+    fn find<'a>(blocks: &'a [view::Block], key: &str, suffix: &str) -> Option<&'a view::Control> {
+        blocks.iter().find_map(|b| {
+            if b.id.ends_with(key) {
+                b.controls.iter().find(|c| c.id.ends_with(suffix))
+            } else {
+                find(&b.children, key, suffix)
+            }
+        })
+    }
+    fn current_opacity_id(mount: &LayerMount) -> String {
+        format!("{}-opacity-track", mount.properties.as_ref().unwrap().id)
+    }
+
+    #[test]
+    fn stable_row_ids_and_only_real_present_controls_contribute() {
+        let source = flat_source();
+        let mut inspector = flat::Inspector::new(&source).unwrap();
+        inspector.refresh(flat::Context::Ready).unwrap();
+        let first = inspector.shared_snapshot().unwrap();
+        let owner = owner(70);
+        let mut ids = LayerFocusIds::new(owner, Domain::Artwork);
+        let prep = ids
+            .artwork(
+                stamp(owner, 1),
+                surface(320.0, true, true),
+                &first,
+                Some(property::artwork_detached("layers", &first).unwrap()),
+            )
+            .unwrap();
+        let other = first.rows().find(|r| r.key.layer() == 2).unwrap().key.element_id();
+        let key = find(&prep.mount.rows.blocks, &other, "-select").unwrap().id.clone();
+        let control = prep.mount.id(&key).unwrap();
+        let old_track = prep.mount.opacity_id().unwrap();
+        let contribution = prep.contribution.unwrap();
+        // Actual central combined registration, not a second tab model.
+        let frame = contribution::Frame::assemble(Scope::Workspace, Vec::new(), vec![contribution]).unwrap();
+        let controls = frame.controls().unwrap();
+        assert!(controls.iter().any(|c| c.id == control && c.enabled && c.role == Role::Toggle));
+        assert!(controls.iter().any(|c| c.id == old_track && c.enabled && c.role == Role::Composite));
+        assert!(!prep.mount.elements.keys().any(|k| k.ends_with("-reorder-status")));
+        assert!(!prep.mount.elements.keys().any(|k| k.ends_with("-opacity-down") || k.ends_with("-opacity-up")));
+        // No visual publication can recreate an extracted row ticket.
+        let mut visuals = prep.mount.rows.mounted_visual();
+        let select = visuals.blocks[0]
+            .children
+            .iter_mut()
+            .find(|b| b.id.ends_with(&other))
+            .unwrap()
+            .controls
+            .iter_mut()
+            .find(|c| c.id.ends_with("-select"))
+            .unwrap();
+        assert!(select.take().is_none());
+        source.0.lock().unwrap().rows[0].name = "Renamed externally".into();
+        inspector.refresh(flat::Context::Ready).unwrap();
+        let second = inspector.shared_snapshot().unwrap();
+        // A different layout and renamed row retain the exact semantic ID,
+        // not the ordinal occupied by that row on the new layout.
+        let next = ids
+            .artwork(
+                stamp(owner, 2),
+                surface(190.0, true, false),
+                &second,
+                Some(property::artwork_detached("layers", &second).unwrap()),
+            )
+            .unwrap();
+        assert_eq!(next.mount.id(&key), Some(control));
+        assert_eq!(next.mount.id(&current_opacity_id(&next.mount)), Some(old_track));
+        assert!(next.mount.elements.keys().all(|k| !k.contains("-blend-17")));
+        assert!(matches!(prep.mount.track_handle(old_track), Err(Error::Stale)));
+        // Unmounted and narrow paths omit the entire native contribution.
+        let hidden = ids.artwork(stamp(owner, 3), surface(320.0, false, false), &second, None).unwrap();
+        assert!(hidden.contribution.is_none());
+        assert!(hidden.mount.opacity_id().is_none());
+        assert!(matches!(next.mount.track_handle(old_track), Err(Error::Stale)));
+        assert!(matches!(ids.artwork(stamp(owner, 4), surface(90.0, true, false), &second, None), Err(Error::Stale)));
+        let another = super::tests::owner(79);
+        let mut remounted = LayerFocusIds::new(another, Domain::Artwork);
+        let narrow = remounted.artwork(stamp(another, 1), surface(90.0, true, false), &second, None).unwrap();
+        assert!(narrow.contribution.is_none());
+        assert!(source.1.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn one_publication_cannot_activate_two_original_layer_tickets() {
+        let source = flat_source();
+        let mut inspector = flat::Inspector::new(&source).unwrap();
+        inspector.refresh(flat::Context::Ready).unwrap();
+        let snapshot = inspector.shared_snapshot().unwrap();
+        let owner = owner(71);
+        let mut ids = LayerFocusIds::new(owner, Domain::Artwork);
+        let prep = ids
+            .artwork(
+                stamp(owner, 1),
+                surface(300.0, true, true),
+                &snapshot,
+                Some(property::artwork_detached("layers", &snapshot).unwrap()),
+            )
+            .unwrap();
+        // These are the same exact bank values as the central contribution;
+        // real Frame redemption is separately exercised by its own tests.
+        let current = snapshot.rows().find(|r| r.data.current).unwrap().key;
+        let original = snapshot.row_request(current, flat::RowAction::Opacity(0.37)).unwrap();
+        let extra = snapshot.panel_request(flat::PanelAction::AddPaint).unwrap();
+        let activation =
+            LayerActivation { action: Action::Ticket(Ticket::Artwork(original)), gate: Rc::clone(&prep.mount.gate) };
+        let duplicate =
+            LayerActivation { action: Action::Ticket(Ticket::Artwork(extra)), gate: Rc::clone(&prep.mount.gate) };
+        let Ticket::Artwork(request) = activation.activate().unwrap() else { panic!("wrong domain") };
+        assert_eq!(inspector.execute(request, flat::Context::Ready), flat::Outcome::Applied);
+        assert!(matches!(duplicate.activate(), Err(Error::Spent)));
+        assert_eq!(*source.1.lock().unwrap(), vec![flat::CoreCall::Opacity(1, 0.37)]);
+        assert!(matches!(prep.mount.track_handle(prep.mount.opacity_id().unwrap()), Err(Error::Spent)));
+        assert!(matches!(ids.artwork(stamp(owner, 1), surface(300.0, true, true), &snapshot, None), Err(Error::Stale)));
+    }
+
+    #[test]
+    fn original_property_step_and_row_selection_share_one_gate() {
+        let source = flat_source();
+        let mut inspector = flat::Inspector::new(&source).unwrap();
+        inspector.refresh(flat::Context::Ready).unwrap();
+        let snapshot = inspector.shared_snapshot().unwrap();
+        let panel_owner = owner(75);
+        let mut ids = LayerFocusIds::new(panel_owner, Domain::Artwork);
+        let prep = ids
+            .artwork(
+                stamp(panel_owner, 1),
+                surface(300.0, true, true),
+                &snapshot,
+                Some(property::artwork_detached("layers", &snapshot).unwrap()),
+            )
+            .unwrap();
+        let on_track = prep.mount.track_handle(prep.mount.opacity_id().unwrap()).unwrap().clone();
+        let step = LayerActivation { action: Action::Step(on_track, 1), gate: Rc::clone(&prep.mount.gate) };
+        let other = snapshot.rows().find(|r| r.key.layer() == 2).unwrap().key;
+        let row = LayerActivation {
+            action: Action::Ticket(Ticket::Artwork(snapshot.row_request(other, flat::RowAction::Select).unwrap())),
+            gate: Rc::clone(&prep.mount.gate),
+        };
+        let Ticket::Artwork(request) = step.activate().unwrap() else { panic!("wrong domain") };
+        assert_eq!(inspector.execute(request, flat::Context::Ready), flat::Outcome::Applied);
+        assert!(matches!(row.activate(), Err(Error::Spent)));
+        assert_eq!(*source.1.lock().unwrap(), vec![flat::CoreCall::Opacity(1, 0.76)]);
+    }
+
+    #[test]
+    fn old_property_selection_cannot_mount_against_new_worker_snapshot() {
+        let source = flat_source();
+        let mut inspector = flat::Inspector::new(&source).unwrap();
+        inspector.refresh(flat::Context::Ready).unwrap();
+        let before = inspector.shared_snapshot().unwrap();
+        let stale = property::artwork_detached("layers", &before).unwrap();
+        {
+            let mut state = source.0.lock().unwrap();
+            state.rows[0].current = true;
+            state.rows[1].current = false;
+        }
+        inspector.refresh(flat::Context::Ready).unwrap();
+        let after = inspector.shared_snapshot().unwrap();
+        let owner = owner(72);
+        let mut ids = LayerFocusIds::new(owner, Domain::Artwork);
+        assert!(matches!(
+            ids.artwork(stamp(owner, 1), surface(300.0, true, true), &after, Some(stale)),
+            Err(Error::Stale)
+        ));
+        assert!(source.1.lock().unwrap().is_empty());
+    }
+
+    struct Model(Mutex<model::ReadModel>);
+    impl model::ModelSource for Model {
+        fn read_model(&self) -> Result<model::ReadModel, model::Refusal> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        fn apply_model(&self, _: model::ModelCall) -> Result<(), model::Refusal> {
+            panic!("model focus witness never applies core work")
+        }
+    }
+    #[test]
+    fn role_and_material_identity_cannot_alias_flat_or_another_channel() {
+        let source = Arc::new(Model(Mutex::new(model::ReadModel {
+            revision: 1,
+            scope: model::Scope { part: 0, channel: model::Channel::Color },
+            parts: vec![model::Part { name: "Same".into(), hidden: false, locked: false }],
+            meshes: vec![model::Mesh { name: "Same".into(), part: 0, hidden: false, locked: false }],
+            active_meshes: vec![0],
+            layers: vec![row(1, true)],
+            blends: modes(),
+            solo: None,
+            tile_chosen: false,
+            flat: false,
+            placing: false,
+            can_add: true,
+            can_undo: true,
+            can_redo: false,
+        })));
+        let mut inspector = model::Inspector::new(&source).unwrap();
+        inspector.refresh(flat::Context::Ready).unwrap();
+        let before = inspector.snapshot().unwrap();
+        let owner = owner(73);
+        let mut ids = LayerFocusIds::new(owner, Domain::Material);
+        let prep = ids.material(stamp(owner, 1), surface(300.0, true, true), before, true).unwrap();
+        let color = prep.mount.opacity_id().unwrap();
+        source.0.lock().unwrap().scope.channel = model::Channel::Roughness;
+        inspector.refresh(flat::Context::Ready).unwrap();
+        let after = inspector.snapshot().unwrap();
+        assert!(matches!(
+            ids.material(stamp(owner, 2), surface(300.0, true, true), after, true),
+            Err(Error::ForeignDomain)
+        ));
+        let next_owner = super::tests::owner(74);
+        let mut remounted = LayerFocusIds::new(next_owner, Domain::Material);
+        let next = remounted.material(stamp(next_owner, 1), surface(300.0, true, true), after, true).unwrap();
+        assert_ne!(color, next.mount.opacity_id().unwrap());
+        assert!(matches!(prep.mount.track_handle(color), Err(Error::Stale)));
+        let mut wrong = LayerFocusIds::new(owner, Domain::Artwork);
+        assert!(matches!(
+            wrong.material(stamp(owner, 1), surface(300.0, true, true), after, true),
+            Err(Error::ForeignDomain)
+        ));
+    }
+}

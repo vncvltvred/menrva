@@ -350,6 +350,17 @@ pub struct PropertyPlan {
 }
 
 impl PropertyPlan {
+    /// The exact step-control admission used by both standalone and mounted focus views.
+    pub fn step_disabled(&self, delta: i8) -> Option<Refusal> {
+        if let Some(reason) = self.opacity_disabled {
+            return Some(reason);
+        }
+        match Percent::from_opacity(self.opacity).and_then(|value| value.shifted(delta)) {
+            Ok(value) if value.opacity() == self.opacity => Some(Refusal::NoChange),
+            Ok(_) => None,
+            Err(reason) => Some(reason),
+        }
+    }
     /// Exact 2D generation/selection check on owner publications. A change
     /// permanently retires the bank; the caller must build a new plan.
     pub fn follow_artwork(&self, snap: &flat::Snapshot) -> bool {
@@ -637,24 +648,31 @@ pub mod native {
         }
     }
 
-    fn opacity_track(plan: &PropertyPlan, tokens: Tokens, dispatch: Dispatch) -> Stateful<Div> {
+    /// Local composite events from the actual measured opacity track.
+    /// Mounted hosts must obtain a current focus admission for these.
+    #[derive(Clone, Copy, Debug)]
+    pub enum OpacityEvent {
+        Begin(TrackBounds, f32, f32),
+        Release(TrackBounds, f32, f32),
+        Cancel,
+        Step(i8),
+    }
+    pub type LocalOpacity = Rc<dyn Fn(OpacityEvent, &mut Window, &mut App)>;
+    pub struct Mounted<'a> {
+        pub decorate: &'a crate::layer_inspector_view::native::Decoration<'a>,
+        pub local: LocalOpacity,
+    }
+    fn opacity_track(
+        plan: &PropertyPlan,
+        tokens: Tokens,
+        dispatch: Option<&Dispatch>,
+        mounted: Option<&Mounted<'_>>,
+    ) -> Stateful<Div> {
         let id = format!("{}-opacity-track", plan.id);
         let enabled = plan.opacity_disabled.is_none();
+        let role = if enabled { Role::Slider } else { Role::Group };
         let value = if plan.opacity.is_finite() { plan.opacity.clamp(0.0, 1.0) } else { 0.0 };
-        let mut element = div()
-            .id(id.clone())
-            .accessibility_id(id)
-            .role(if enabled { Role::Slider } else { Role::Group })
-            .aria_label("Layer opacity")
-            .aria_numeric_value(f64::from(value) * 100.0)
-            .aria_min_numeric_value(0.0)
-            .aria_max_numeric_value(100.0)
-            .aria_numeric_value_step(1.0)
-            .min_h(px(44.0))
-            .w_full()
-            .border_1()
-            .border_color(rgb(tokens.edge))
-            .bg(rgb(tokens.button));
+        let mut base = div().min_h(px(44.0)).w_full().border_1().border_color(rgb(tokens.edge)).bg(rgb(tokens.button));
         let bounds = Rc::new(RefCell::new(None));
         let painted = Rc::clone(&bounds);
         // Actual measured layout bounds; paint only the committed value,
@@ -678,10 +696,78 @@ pub mod native {
         )
         .w_full()
         .h(px(44.0));
-        element = element.child(bar);
+        base = base.child(bar);
+        if let Some(mount) = mounted {
+            let disabled = plan.opacity_disabled.map(Refusal::reason);
+            let element = (mount.decorate)(base, &id, role, "Layer opacity", None, disabled)
+                .aria_numeric_value(f64::from(value) * 100.0)
+                .aria_min_numeric_value(0.0)
+                .aria_max_numeric_value(100.0)
+                .aria_numeric_value_step(1.0);
+            if disabled.is_some() {
+                return element;
+            }
+            let down = Rc::clone(&mount.local);
+            let up = Rc::clone(&mount.local);
+            let out = Rc::clone(&mount.local);
+            let increment = Rc::clone(&mount.local);
+            let decrement = Rc::clone(&mount.local);
+            let down_bounds = Rc::clone(&bounds);
+            let up_bounds = Rc::clone(&bounds);
+            return element
+                .cursor_pointer()
+                .aria_description("Release on track or use arrows for one percentage point; Home and End set limits.")
+                .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                    cx.stop_propagation();
+                    let event = if !event.modifiers.modified() {
+                        (*down_bounds.borrow())
+                            .map(|bounds| {
+                                OpacityEvent::Begin(bounds, event.position.x.as_f32(), event.position.y.as_f32())
+                            })
+                            .unwrap_or(OpacityEvent::Cancel)
+                    } else {
+                        OpacityEvent::Cancel
+                    };
+                    down(event, window, cx);
+                })
+                .on_mouse_up(MouseButton::Left, move |event, window, cx| {
+                    cx.stop_propagation();
+                    let event = if !event.modifiers.modified() {
+                        (*up_bounds.borrow())
+                            .map(|bounds| {
+                                OpacityEvent::Release(bounds, event.position.x.as_f32(), event.position.y.as_f32())
+                            })
+                            .unwrap_or(OpacityEvent::Cancel)
+                    } else {
+                        OpacityEvent::Cancel
+                    };
+                    up(event, window, cx);
+                })
+                .on_mouse_up_out(MouseButton::Left, move |_, window, cx| out(OpacityEvent::Cancel, window, cx))
+                // Root capture owns keyboard; only explicit numeric AT events here.
+                .on_a11y_action(AccessibleAction::Increment, move |_, window, cx| {
+                    increment(OpacityEvent::Step(1), window, cx)
+                })
+                .on_a11y_action(AccessibleAction::Decrement, move |_, window, cx| {
+                    decrement(OpacityEvent::Step(-1), window, cx)
+                });
+        }
+        let element = base
+            .id(id.clone())
+            .accessibility_id(id)
+            .role(role)
+            .aria_label("Layer opacity")
+            .aria_numeric_value(f64::from(value) * 100.0)
+            .aria_min_numeric_value(0.0)
+            .aria_max_numeric_value(100.0)
+            .aria_numeric_value_step(1.0);
         if let Some(refused) = plan.opacity_disabled {
             return element.aria_description(refused.reason());
         }
+        let Some(dispatch) = dispatch else {
+            return element;
+        };
+        let dispatch = Rc::clone(dispatch);
         let on_down = plan.handle.clone();
         let down_bounds = Rc::clone(&bounds);
         let on_up = plan.handle.clone();
@@ -766,14 +852,11 @@ pub mod native {
         selected: bool,
         tokens: Tokens,
         action: impl Fn() -> Result<Ticket, Refusal> + 'static,
-        dispatch: Dispatch,
+        routes: (Option<&Dispatch>, Option<&Mounted<'_>>),
     ) -> Stateful<Div> {
-        let mut element = div()
-            .id(id.clone())
-            .accessibility_id(id)
-            .role(if disabled.is_none() { Role::Button } else { Role::Group })
-            .aria_label(title.clone())
-            .aria_selected(selected)
+        let (dispatch, mounted) = routes;
+        let role = if disabled.is_none() { Role::Button } else { Role::Group };
+        let mut base = div()
             .min_h(px(44.0))
             .min_w(px(44.0))
             .px_2()
@@ -784,13 +867,26 @@ pub mod native {
             .bg(rgb(if selected { tokens.selected } else { tokens.button }))
             .text_sm()
             .text_color(rgb(if disabled.is_none() { tokens.ink } else { tokens.muted }))
-            .child(title);
+            .child(title.clone());
         if let Some(reason) = disabled {
-            element = element.aria_description(reason.reason()).child(div().text_xs().child(reason.reason()));
+            base = base.child(div().text_xs().child(reason.reason()));
+        }
+        let mut element = if let Some(mount) = mounted {
+            (mount.decorate)(base, &id, role, &title, Some(selected), disabled.map(Refusal::reason))
         } else {
+            base.id(id.clone()).accessibility_id(id).role(role).aria_label(title).aria_selected(selected)
+        };
+        if let Some(reason) = disabled {
+            element = element.aria_description(reason.reason());
+        }
+        if mounted.is_some() {
+            return element;
+        }
+        if let (None, Some(dispatch)) = (disabled, dispatch) {
             let action = Rc::new(action);
             let click = Rc::clone(&action);
-            let click_dispatch = Rc::clone(&dispatch);
+            let click_dispatch = Rc::clone(dispatch);
+            let dispatch = Rc::clone(dispatch);
             let focus = tokens.focus;
             element = element
                 .tab_index(0)
@@ -818,6 +914,27 @@ pub mod native {
         rename_editor: Option<AnyElement>,
         blend_expanded: bool,
         dispatch: Dispatch,
+    ) -> Stateful<Div> {
+        render_inner(plan, tokens, rename_editor, blend_expanded, Some(&dispatch), None)
+    }
+    /// Render the same property controls through the shell's contributed
+    /// focus handles, without duplicate button callbacks or local keys.
+    pub fn render_mounted(
+        plan: &PropertyPlan,
+        tokens: Tokens,
+        rename_editor: Option<AnyElement>,
+        blend_expanded: bool,
+        mounted: &Mounted<'_>,
+    ) -> Stateful<Div> {
+        render_inner(plan, tokens, rename_editor, blend_expanded, None, Some(mounted))
+    }
+    fn render_inner(
+        plan: &PropertyPlan,
+        tokens: Tokens,
+        rename_editor: Option<AnyElement>,
+        blend_expanded: bool,
+        dispatch: Option<&Dispatch>,
+        mounted: Option<&Mounted<'_>>,
     ) -> Stateful<Div> {
         let mut body = div()
             .id(plan.id.clone())
@@ -849,18 +966,14 @@ pub mod native {
             }
         }
         body = body.child(div().text_sm().child(format!("Opacity {:.0}%", plan.opacity * 100.0)));
-        body = body.child(opacity_track(plan, tokens, Rc::clone(&dispatch)));
+        body = body.child(opacity_track(plan, tokens, dispatch, mounted));
         if let Some(reason) = plan.opacity_disabled {
             body = body.child(div().text_xs().text_color(rgb(tokens.muted)).child(reason.reason()));
         } else {
             let mut steps = div().flex().flex_wrap().gap_1();
             for (delta, suffix, title) in [(-1, "decrease", "Opacity −1%"), (1, "increase", "Opacity +1%")] {
                 let handle = plan.handle.clone();
-                let disabled = match Percent::from_opacity(plan.opacity).and_then(|value| value.shifted(delta)) {
-                    Ok(value) if value.opacity() == plan.opacity => Some(Refusal::NoChange),
-                    Ok(_) => None,
-                    Err(reason) => Some(reason),
-                };
+                let disabled = plan.step_disabled(delta);
                 steps = steps.child(button(
                     format!("{}-opacity-{suffix}", plan.id),
                     title.into(),
@@ -868,7 +981,7 @@ pub mod native {
                     false,
                     tokens,
                     move || handle.step(delta),
-                    Rc::clone(&dispatch),
+                    (dispatch, mounted),
                 ));
             }
             body = body.child(steps);
@@ -897,7 +1010,7 @@ pub mod native {
                     choice.selected,
                     tokens,
                     move || handle.choose_blend(id),
-                    Rc::clone(&dispatch),
+                    (dispatch, mounted),
                 ));
             }
             body = body.child(choices);

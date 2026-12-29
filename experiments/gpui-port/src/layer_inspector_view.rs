@@ -214,6 +214,41 @@ pub struct ViewPlan {
     pub blocks: Vec<Block>,
 }
 
+impl ViewPlan {
+    /// Presentation-only copy for mounted rerenders. Never copy or rebuild
+    /// a request: the original contribution already owns those tickets.
+    pub fn mounted_visual(&self) -> Self {
+        fn copy(block: &Block) -> Block {
+            Block {
+                id: block.id.clone(),
+                title: block.title.clone(),
+                accessible: block.accessible.clone(),
+                details: block.details.clone(),
+                badges: block.badges.clone(),
+                indent: block.indent,
+                emphasis: block.emphasis,
+                expanded: block.expanded,
+                kind: block.kind,
+                controls: block
+                    .controls
+                    .iter()
+                    .map(|control| Control {
+                        id: control.id.clone(),
+                        title: control.title.clone(),
+                        accessible: control.accessible.clone(),
+                        disabled: control.disabled,
+                        expanded: control.expanded,
+                        toggled: control.toggled,
+                        ticket: None,
+                    })
+                    .collect(),
+                children: block.children.iter().map(copy).collect(),
+            }
+        }
+        Self { id: self.id.clone(), geometry: self.geometry, blocks: self.blocks.iter().map(copy).collect() }
+    }
+}
+
 fn row_title(kind: flat::Kind, data: &flat::LayerRow) -> &'static str {
     match kind {
         flat::Kind::Group => "Group",
@@ -715,14 +750,20 @@ pub mod native {
     /// a new ticket from a later document or reinterpret its ID.
     pub type Dispatch = Rc<dyn Fn(Ticket, &mut Window, &mut App)>;
 
-    fn button(mut control: Control, geometry: Geometry, tokens: Tokens, dispatch: Dispatch) -> Stateful<Div> {
+    /// The shell decorates this exact existing visual control with its
+    /// admitted binding. It owns activation; no standalone action is added.
+    pub type Decoration<'a> = dyn Fn(Div, &str, Role, &str, Option<bool>, Option<&str>) -> Stateful<Div> + 'a;
+
+    fn button(
+        mut control: Control,
+        geometry: Geometry,
+        tokens: Tokens,
+        dispatch: Option<&Dispatch>,
+        mounted: Option<&Decoration<'_>>,
+    ) -> Stateful<Div> {
         let ticket = control.take();
-        let enabled = ticket.is_some();
-        let mut element = div()
-            .id(control.id.clone())
-            .accessibility_id(control.id.clone())
-            .role(if enabled { Role::Button } else { Role::Group })
-            .aria_label(control.accessible)
+        let enabled = if mounted.is_some() { control.disabled.is_none() } else { ticket.is_some() };
+        let mut base = div()
             .min_h(px(f32::from(Geometry::TARGET)))
             .min_w(px(f32::from(Geometry::TARGET)))
             .max_w_full()
@@ -739,24 +780,40 @@ pub mod native {
             .text_sm()
             .child(control.title);
         if geometry.compact {
-            element = element.w_full();
+            base = base.w_full();
         } else {
-            element = element.min_w(px(f32::from(Geometry::TARGET)));
+            base = base.min_w(px(f32::from(Geometry::TARGET)));
         }
+        let disabled = control.disabled.map(Disabled::reason);
+        if let Some(reason) = disabled {
+            base = base.child(div().text_xs().child(format!("Unavailable: {reason}")));
+        }
+        let role = if enabled { Role::Button } else { Role::Group };
+        let mut element = if let Some(mount) = mounted {
+            // The original ticket was transferred into the contribution.
+            // No direct handler is installed on the mounted visual.
+            mount(base, &control.id, role, &control.accessible, None, disabled)
+        } else {
+            base.id(control.id.clone()).accessibility_id(control.id).role(role).aria_label(control.accessible)
+        };
+        // GPUI's ARIA methods require a Stateful element (AFTER .id/decoration).
         if let Some(expanded) = control.expanded {
             element = element.aria_expanded(expanded);
         }
         if let Some(toggled) = control.toggled {
             element = element.aria_toggled(if toggled { Toggled::True } else { Toggled::False });
         }
-        if let Some(reason) = control.disabled {
-            let reason = format!("Unavailable: {}", reason.reason());
-            element = element.aria_description(reason.clone()).child(div().text_xs().child(reason));
+        if let Some(reason) = disabled {
+            element = element.aria_description(format!("Unavailable: {reason}"));
         }
-        if enabled {
+        if mounted.is_some() {
+            return element;
+        }
+        if let (true, Some(dispatch)) = (enabled, dispatch) {
             let slot = Rc::new(RefCell::new(ticket));
             let click_slot = Rc::clone(&slot);
-            let click_dispatch = Rc::clone(&dispatch);
+            let click_dispatch = Rc::clone(dispatch);
+            let dispatch = Rc::clone(dispatch);
             let focus = tokens.focus;
             element = element
                 .tab_index(0)
@@ -782,7 +839,13 @@ pub mod native {
         element
     }
 
-    fn block(block: Block, geometry: Geometry, tokens: Tokens, dispatch: Dispatch) -> Stateful<Div> {
+    fn block(
+        block: Block,
+        geometry: Geometry,
+        tokens: Tokens,
+        dispatch: Option<&Dispatch>,
+        mounted: Option<&Decoration<'_>>,
+    ) -> Stateful<Div> {
         let mut row = div()
             .id(block.id.clone())
             .accessibility_id(block.id)
@@ -822,12 +885,12 @@ pub mod native {
             let mut controls = div().min_w_0().flex().gap_1();
             controls = if geometry.compact { controls.flex_col() } else { controls.flex_wrap() };
             for control in block.controls {
-                controls = controls.child(button(control, geometry, tokens, Rc::clone(&dispatch)));
+                controls = controls.child(button(control, geometry, tokens, dispatch, mounted));
             }
             row = row.child(controls);
         }
         for child in block.children {
-            row = row.child(self::block(child, geometry, tokens, Rc::clone(&dispatch)));
+            row = row.child(self::block(child, geometry, tokens, dispatch, mounted));
         }
         row
     }
@@ -835,6 +898,21 @@ pub mod native {
     /// Place in a bounded flex region owned by the shell. No thumbnails;
     /// the rendered names, badges and descriptions are genuine metadata.
     pub fn render(plan: ViewPlan, tokens: Tokens, dispatch: Dispatch) -> Stateful<Div> {
+        render_inner(plan, tokens, Some(&dispatch), None)
+    }
+
+    /// Mount the same row elements using the shell's exact shared focus
+    /// contributions. No independent tab stop, mouse or AT activation.
+    pub fn render_mounted(plan: ViewPlan, tokens: Tokens, decoration: &Decoration<'_>) -> Stateful<Div> {
+        render_inner(plan, tokens, None, Some(decoration))
+    }
+
+    fn render_inner(
+        plan: ViewPlan,
+        tokens: Tokens,
+        dispatch: Option<&Dispatch>,
+        mounted: Option<&Decoration<'_>>,
+    ) -> Stateful<Div> {
         let geometry = plan.geometry;
         let mut content = div()
             .id(plan.id.clone())
@@ -855,7 +933,7 @@ pub mod native {
             );
         }
         for section in plan.blocks {
-            content = content.child(block(section, geometry, tokens, Rc::clone(&dispatch)));
+            content = content.child(block(section, geometry, tokens, dispatch, mounted));
         }
         content
     }

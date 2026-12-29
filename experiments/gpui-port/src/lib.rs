@@ -120,3 +120,5 @@ pub mod gallery_open_bridge;
 pub mod panel_focus_contribution;
 
 pub mod selection_tool_focus;
+
+pub mod layer_focus_bridge;
