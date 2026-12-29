@@ -833,6 +833,95 @@ mod reference {
     }
 }
 
+/// A spatial comparison of the staged source chip, independent of both
+/// source-over compositing and the detached View Study reference pair.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContextGrounds {
+    Split,
+    SameA,
+    Neutral,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ContextField {
+    center: u32,
+    ground: u32,
+    notation: &'static str,
+}
+
+impl ContextGrounds {
+    const OPTIONS: [(Self, &'static str, &'static str); 3] = [
+        (Self::Split, "context-split", "Split grounds"),
+        (Self::SameA, "context-common", "Same ground A"),
+        (Self::Neutral, "context-isolate", "Isolate N 5/"),
+    ];
+
+    fn fields(self, index: usize) -> Option<[ContextField; 2]> {
+        use menrva_core::munsell;
+        let center = munsell::chips().get(index)?.rgb;
+        let field = |notation: &'static str| {
+            let id = munsell::lookup_notation(notation)?;
+            let chip = munsell::chips().get(id)?;
+            (chip.in_gamut && chip.hue.is_none() && chip.chroma == 0 && munsell::notation(chip) == notation)
+                .then_some(ContextField { center, ground: chip.rgb, notation })
+        };
+        match self {
+            Self::Split => Some([field("N 3/")?, field("N 8/")?]),
+            Self::SameA => Some([field("N 3/")?; 2]),
+            Self::Neutral => Some([field("N 5/")?; 2]),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContextSize {
+    Small,
+    Medium,
+    Large,
+}
+impl ContextSize {
+    const OPTIONS: [(Self, &'static str, &'static str); 3] = [
+        (Self::Small, "context-small", "Small center"),
+        (Self::Medium, "context-medium", "Medium center"),
+        (Self::Large, "context-large", "Large center"),
+    ];
+
+    fn ratio(self) -> f32 {
+        match self {
+            Self::Small => 0.25,
+            Self::Medium => 0.44,
+            Self::Large => 0.65,
+        }
+    }
+}
+
+#[cfg(test)]
+mod context_tests {
+    use super::{ContextGrounds, ContextSize};
+    use menrva_core::munsell;
+
+    #[test]
+    fn exact_neutral_grounds_preserve_even_a_clipped_candidate() -> Result<(), &'static str> {
+        let rows = munsell::chips();
+        let clipped = rows.iter().position(|chip| !chip.in_gamut).ok_or("missing clipped target")?;
+        let neutral = munsell::lookup_notation("N 5/").ok_or("missing N5")?;
+        for (grounds, expected) in [
+            (ContextGrounds::Split, [("N 3/", 0x484848), ("N 8/", 0xc8c8c8)]),
+            (ContextGrounds::SameA, [("N 3/", 0x484848); 2]),
+            (ContextGrounds::Neutral, [("N 5/", 0x797979); 2]),
+        ] {
+            assert_eq!(grounds.fields(usize::MAX), None);
+            for index in [clipped, neutral] {
+                let pair = grounds.fields(index).ok_or("missing grounds")?;
+                assert_eq!(pair.map(|f| f.center), [rows.get(index).ok_or("missing chip")?.rgb; 2]);
+                assert_eq!(pair.map(|f| (f.notation, f.ground)), expected);
+            }
+        }
+        assert_eq!(ContextSize::OPTIONS.map(|(size, _, _)| size.ratio()), [0.25, 0.44, 0.65]);
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Section {
     Value,
@@ -854,6 +943,8 @@ impl Section {
 pub(crate) enum Action {
     Fold(Section),
     ReferenceMode(ViewStudy),
+    ContextGrounds(ContextGrounds),
+    ContextSize(ContextSize),
     Areas(Areas),
     Ground(Ground),
     Read(Study),
@@ -870,6 +961,8 @@ pub struct ScienceStudio {
     port: Port,
     section: Option<Section>,
     reference: ReferenceStudy,
+    context_grounds: ContextGrounds,
+    context_size: ContextSize,
     areas: Areas,
     ground: Ground,
     notice: Option<&'static str>,
@@ -928,6 +1021,8 @@ impl ScienceStudio {
             port,
             section: Some(Section::Value),
             reference: ReferenceStudy::new(ViewStudy::Off),
+            context_grounds: ContextGrounds::Split,
+            context_size: ContextSize::Medium,
             areas: Areas::Full,
             ground: Ground::Coverage,
             notice: None,
@@ -955,6 +1050,8 @@ impl ScienceStudio {
         match a {
             Action::Fold(section) => self.section = (self.section != Some(section)).then_some(section),
             Action::ReferenceMode(mode) => self.reference.select(mode),
+            Action::ContextGrounds(grounds) => self.context_grounds = grounds,
+            Action::ContextSize(size) => self.context_size = size,
             Action::Areas(areas) => self.areas = areas,
             Action::Ground(ground) => self.ground = ground,
             Action::Read(study) => {
@@ -1166,7 +1263,58 @@ impl ScienceStudio {
         pane
     }
 
-    fn atlas(&self, v: &Available) -> Div {
+    fn context_pair(&self, a: &Atlas, cx: &Buttons<'_, '_, Self>) -> Div {
+        let mut pane = column().child("Same candidate · surrounding contrast");
+        let Some(fields) = self.context_grounds.fields(a.index) else {
+            return pane.child(self.note("Atlas context references unavailable."));
+        };
+        let mut grounds = row();
+        for (choice, key, label) in ContextGrounds::OPTIONS {
+            grounds = grounds.child(self.button(
+                key,
+                label,
+                Action::ContextGrounds(choice),
+                self.context_grounds == choice,
+                cx,
+            ));
+        }
+        let mut sizes = row();
+        for (choice, key, label) in ContextSize::OPTIONS {
+            sizes = sizes.child(self.button(key, label, Action::ContextSize(choice), self.context_size == choice, cx));
+        }
+        let disc = |diameter: f32, code| {
+            div()
+                .flex_shrink_0()
+                .w(gpui::px(diameter))
+                .h(gpui::px(diameter))
+                .rounded(gpui::px(diameter * 0.5))
+                .bg(rgb(code))
+        };
+        let diameter = 100.;
+        let mut pair = row();
+        for (side, field) in ["A", "B"].into_iter().zip(fields) {
+            let center = disc(diameter * self.context_size.ratio(), field.center);
+            let ground = disc(diameter, field.ground).flex().items_center().justify_center().child(center);
+            pair = pair.child(
+                column()
+                    .gap_1()
+                    .child(ground)
+                    .child(self.note(format!("{side} · {}\n#{:06X}", field.notation, field.ground))),
+            );
+        }
+        let [first, _] = fields;
+        pane = pane
+            .child(grounds)
+            .child(sizes)
+            .child(pair)
+            .child(self.note(format!("Identical opaque centers · nominal sRGB #{:06X}", first.center)));
+        if !a.in_gamut {
+            pane = pane.child(self.note("Both centers use the clipped sRGB preview."));
+        }
+        pane.child(self.note("Compare the surrounds by eye. No CAM16 prediction or measured effect."))
+    }
+
+    fn atlas(&self, v: &Available, cx: &Buttons<'_, '_, Self>) -> Div {
         let Some(a) = &v.atlas else {
             return self.note("Stage a Munsell row in Colour to inspect its source here.");
         };
@@ -1206,7 +1354,7 @@ impl ScienceStudio {
                 c.foreground, c.background, c.encoded, c.linear
             )));
         }
-        pane
+        pane.child(self.context_pair(a, cx))
     }
 
     fn identifier(&self, text: &str) -> Div {
@@ -1371,7 +1519,7 @@ impl ScienceStudio {
                 body = body.child(match section {
                     Section::Value => self.regions(v, cx),
                     Section::Reference => self.reference_pair(cx),
-                    Section::Atlas => self.atlas(v),
+                    Section::Atlas => self.atlas(v, cx),
                     Section::Material => self.material(v, cx),
                 });
             }
@@ -1427,6 +1575,42 @@ mod session_tests {
         assert!(!studio.pending());
         assert!(host.poll(input, true).map_err(|e| format!("{e:?}"))?.is_none());
         assert_eq!(before, (s.color(), s.edits(), s.current_brush()));
+        Ok(())
+    }
+
+    #[cfg(feature = "native-viewport")]
+    #[test]
+    fn context_choices_need_a_local_staged_chip_and_never_request_samples() -> Result<(), String> {
+        use crate::colour_panel::ColourIntent;
+        let s = CanvasSession::new(8, 8);
+        let other = CanvasSession::new(8, 8);
+        let (_owner, token) = CanvasInputOwner::new(s.clone(), 8, 16).map_err(|e| format!("{e:?}"))?;
+        let before = (s.color(), s.edits(), s.current_brush());
+        let mut local = ColourPanel::read(&s, None).map_err(|e| e.to_string())?;
+        let mut foreign = ColourPanel::read(&other, None).map_err(|e| e.to_string())?;
+        let index = menrva_core::munsell::lookup_notation("N 5/").ok_or("missing N5")?;
+        local.apply(&s, ColourIntent::Atlas(index)).map_err(|e| e.to_string())?;
+        foreign.apply(&other, ColourIntent::Atlas(index)).map_err(|e| e.to_string())?;
+        for (colour, count) in [(None, 0), (Some(&foreign), 0), (Some(&local), 6)] {
+            let input = Inputs { session: &s, token, colour, reference_index: 0, chosen_pixel: None };
+            let (mut host, port) = Host::open(input);
+            let mut studio = ScienceStudio::new(port, PanelTokens::DARK);
+            studio.section = Some(Section::Atlas);
+            let keys = std::cell::RefCell::new(std::collections::BTreeSet::new());
+            let _ = studio.content(
+                div().id("science-studio"),
+                &Buttons::Shared(&|base, key, _, _| {
+                    if key.starts_with("context-") {
+                        assert!(keys.borrow_mut().insert(key.clone()));
+                    }
+                    base.id(key)
+                }),
+            );
+            assert_eq!(keys.into_inner().len(), count);
+            assert!(!studio.pending());
+            assert!(host.poll(input, true).map_err(|e| format!("{e:?}"))?.is_none());
+            assert_eq!(before, (s.color(), s.edits(), s.current_brush()));
+        }
         Ok(())
     }
 

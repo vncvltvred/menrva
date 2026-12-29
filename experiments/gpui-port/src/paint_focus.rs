@@ -64,6 +64,8 @@ impl Choice {
             Payload::Science(StudyAction::Areas(_)) => "study.area",
             Payload::Science(StudyAction::Ground(_)) => "study.ground",
             Payload::Science(StudyAction::ReferenceMode(_)) => "study.reference_mode",
+            Payload::Science(StudyAction::ContextGrounds(_)) => "study.context_grounds",
+            Payload::Science(StudyAction::ContextSize(_)) => "study.context_size",
             Payload::Science(StudyAction::Read(_)) => "study.sample",
         };
         // For focus continuity only. A duplicate key/hash rejects the
