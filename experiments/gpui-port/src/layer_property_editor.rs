@@ -287,6 +287,56 @@ pub fn suppress_inline_properties(view: &mut crate::layer_inspector_view::ViewPl
     view.blocks.iter_mut().map(|block| visit(block, &owner)).sum()
 }
 
+/// Immutable, owned transport from the serialized inspector worker to
+/// the GPUI thread. The private bank already contains the original
+/// snapshot's sealed tickets. It contains no session, live edit handle,
+/// shared pointer, pending gesture or callback, and is intentionally not
+/// Clone. The worker can discard a refused or stale delivery without
+/// performing any core operation.
+#[must_use]
+pub struct DetachedPropertyPlan {
+    id: String,
+    target: Target,
+    name: String,
+    opacity: f32,
+    opacity_disabled: Option<Refusal>,
+    blend: Option<String>,
+    blend_choices: Vec<BlendChoice>,
+    rename_disabled: Option<Refusal>,
+    bank: Bank,
+}
+
+impl DetachedPropertyPlan {
+    /// Presentation identity, not an additional authorization credential.
+    /// The worker reply's existing session/sequence envelope must also
+    /// still be current before the UI mounts this payload.
+    pub fn target(&self) -> Target {
+        self.target
+    }
+
+    /// Consume exactly once on the receiving UI owner. No ticket is copied
+    /// or recreated and no source is reread; the original sealed epochs
+    /// remain inside the moved bank. Only now is the UI-local Rc created.
+    pub fn attach(self) -> PropertyPlan {
+        let Self { id, target, name, opacity, opacity_disabled, blend, blend_choices, rename_disabled, bank } = self;
+        PropertyPlan {
+            id,
+            target,
+            name,
+            opacity,
+            opacity_disabled,
+            blend,
+            blend_choices,
+            rename_disabled,
+            handle: EditHandle(Rc::new(RefCell::new(bank))),
+        }
+    }
+
+    /// Drop the exact unmounted bank, e.g. a stale worker reply rejected
+    /// before mounting. No command, gesture or document commit exists yet.
+    pub fn discard(self) {}
+}
+
 pub struct PropertyPlan {
     pub id: String,
     pub target: Target,
@@ -350,7 +400,7 @@ fn plan(
     modes: &[flat::BlendChoice],
     rename_disabled: Option<Refusal>,
     mut request: impl FnMut(PropertyAction) -> Result<Ticket, Refusal>,
-) -> PropertyPlan {
+) -> DetachedPropertyPlan {
     let mut opacity: Vec<Option<Ticket>> = std::iter::repeat_with(|| None).take(101).collect();
     let mut opacity_error = Percent::from_opacity(data.opacity).err();
     if opacity_error.is_none() {
@@ -397,7 +447,7 @@ fn plan(
         blend_choices.push(BlendChoice { id: mode.id, label: mode.label.clone(), selected, disabled });
     }
     let blend = modes.iter().find(|mode| mode.id == data.blend).map(|mode| mode.label.clone());
-    let handle = EditHandle(Rc::new(RefCell::new(Bank {
+    let bank = Bank {
         opacity,
         blends,
         current_opacity: data.opacity,
@@ -406,8 +456,8 @@ fn plan(
         blend_errors,
         gesture: None,
         state: BankState::Ready,
-    })));
-    PropertyPlan {
+    };
+    DetachedPropertyPlan {
         id: format!("{namespace}-properties-{}", target.element_id()),
         target,
         name: data.name.clone(),
@@ -416,11 +466,12 @@ fn plan(
         blend,
         blend_choices,
         rename_disabled,
-        handle,
+        bank,
     }
 }
 
-pub fn artwork(namespace: &str, snap: &flat::Snapshot) -> Result<PropertyPlan, Refusal> {
+/// Build on the serialized document owner without a GPUI-local Rc.
+pub fn artwork_detached(namespace: &str, snap: &flat::Snapshot) -> Result<DetachedPropertyPlan, Refusal> {
     let row = snap.rows().find(|row| row.data.current).ok_or(Refusal::NoCurrentRow)?;
     let target = Target::Artwork { key: row.key, generation: snap.key() };
     let rename_disabled = snap
@@ -438,7 +489,9 @@ pub fn artwork(namespace: &str, snap: &flat::Snapshot) -> Result<PropertyPlan, R
     }))
 }
 
-pub fn material(namespace: &str, snap: &model::Snapshot) -> Result<PropertyPlan, Refusal> {
+/// Build on the serialized document owner; sealed role/part stamps
+/// remain in the original bank during cross-thread transport.
+pub fn material_detached(namespace: &str, snap: &model::Snapshot) -> Result<DetachedPropertyPlan, Refusal> {
     let owner = snap.materials().find(|part| part.active).ok_or(Refusal::NoCurrentRow)?.key;
     let row = snap
         .rows(owner)
@@ -459,6 +512,16 @@ pub fn material(namespace: &str, snap: &model::Snapshot) -> Result<PropertyPlan,
             .map(Ticket::Material)
             .map_err(|reason| Refusal::Admission(Disabled::Material(reason)))
     }))
+}
+
+/// Same-owner convenience. Worker/UI split hosts must use the detached
+/// constructors instead of attempting to ferry a local edit handle.
+pub fn artwork(namespace: &str, snap: &flat::Snapshot) -> Result<PropertyPlan, Refusal> {
+    artwork_detached(namespace, snap).map(DetachedPropertyPlan::attach)
+}
+
+pub fn material(namespace: &str, snap: &model::Snapshot) -> Result<PropertyPlan, Refusal> {
+    material_detached(namespace, snap).map(DetachedPropertyPlan::attach)
 }
 
 fn checked_name(value: &str, before: &str) -> Result<String, Refusal> {
@@ -960,6 +1023,93 @@ mod tests {
     }
     fn bounds() -> TrackBounds {
         TrackBounds { left: 10.0, top: 20.0, width: 200.0, height: 44.0 }
+    }
+
+    #[test]
+    fn detached_worker_artwork_tickets_cross_thread_once_without_rebuilding() {
+        fn send<T: Send>() {}
+        send::<DetachedPropertyPlan>();
+        use std::{sync::mpsc, thread, time::Duration};
+        let timeout = Duration::from_secs(5);
+        let (published, ui) = mpsc::sync_channel(1);
+        let (actions, worker) = mpsc::sync_channel(1);
+        let run = thread::spawn(move || {
+            // Construct the non-Send actual inspector on the final worker.
+            let source = Artwork::new();
+            let mut owner = flat::Inspector::new(&source).unwrap();
+            let snap = owner.refresh(flat::Context::Ready).unwrap();
+            // Two deliveries from the exact same scope/epoch exercise the
+            // underlying owner's duplicate guard as well as local sharing.
+            let one = artwork_detached("dock", snap).unwrap();
+            let two = artwork_detached("drawer", snap).unwrap();
+            published.send((one, two)).unwrap();
+            let mut outcomes = Vec::new();
+            for _ in 0..2 {
+                let Ticket::Artwork(ticket) = worker.recv_timeout(timeout).unwrap() else { panic!("wrong route") };
+                outcomes.push(owner.execute(ticket, flat::Context::Ready));
+            }
+            let calls = source.calls.borrow().clone();
+            (outcomes, calls)
+        });
+        let (one, two) = ui.recv_timeout(timeout).unwrap();
+        assert_eq!(one.target(), two.target());
+        // Only now construct the UI-thread-local one-use Rc bank.
+        let plan = one.attach();
+        assert_eq!(plan.opacity, 0.5);
+        let alias = plan.handle.clone();
+        actions.send(plan.handle.step(1).unwrap()).unwrap();
+        assert_eq!(alias.choose_blend(91).err(), Some(Refusal::AlreadySubmitted));
+        actions.send(two.attach().handle.choose_blend(91).unwrap()).unwrap();
+        let (outcomes, calls) = run.join().unwrap();
+        assert_eq!(outcomes, [flat::Outcome::Applied, flat::Outcome::Refused(flat::Disabled::Stale)]);
+        assert_eq!(calls, [flat::CoreCall::Opacity(1, 0.51)]);
+    }
+
+    #[test]
+    fn detached_model_role_stamp_stays_original_and_unmounted_reply_discard_is_inert() {
+        use std::{sync::mpsc, thread, time::Duration};
+        let timeout = Duration::from_secs(5);
+        let (published, ui) = mpsc::sync_channel(1);
+        let (actions, worker) = mpsc::sync_channel(1);
+        let run = thread::spawn(move || {
+            let source = Model::new();
+            let mut owner = model::Inspector::new(&source).unwrap();
+            let snap = owner.refresh(flat::Context::Ready).unwrap();
+            let old = material_detached("dock", snap).unwrap();
+            let discard = material_detached("drawer", snap).unwrap();
+            published.send((old, discard)).unwrap();
+            // Actual owner read changes role with the same numerical row
+            // ID/revision; transport must not reconstruct a new stamp.
+            source.state.borrow_mut().scope.channel = model::Channel::Roughness;
+            let Ticket::Material(ticket) = worker.recv_timeout(timeout).unwrap() else { panic!("wrong route") };
+            let outcome = owner.execute(ticket, flat::Context::Ready);
+            let calls = source.calls.borrow().clone();
+            (outcome, calls)
+        });
+        let (old, discard) = ui.recv_timeout(timeout).unwrap();
+        discard.discard();
+        let plan = old.attach();
+        let target = plan.target;
+        assert!(matches!(target, Target::Material { scope: model::Scope { channel: model::Channel::Color, .. }, .. }));
+        actions.send(plan.handle.choose_blend(91).unwrap()).unwrap();
+        assert_eq!(plan.handle.step(-1).err(), Some(Refusal::AlreadySubmitted));
+        let (outcome, calls) = run.join().unwrap();
+        assert_eq!(outcome, model::Outcome::Refused(model::Refusal::Stale));
+        assert!(calls.is_empty());
+    }
+
+    #[test]
+    fn transported_ui_cancel_retires_entire_original_bank() {
+        let source = Artwork::new();
+        let mut owner = flat::Inspector::new(&source).unwrap();
+        let snap = owner.refresh(flat::Context::Ready).unwrap();
+        let plan = artwork_detached("dock", snap).unwrap().attach();
+        plan.handle.begin_opacity(bounds(), 110.0, 42.0).unwrap();
+        let alias = plan.handle.clone();
+        alias.cancel();
+        assert_eq!(plan.handle.release_opacity(bounds(), 160.0, 42.0).err(), Some(Refusal::Cancelled));
+        assert_eq!(alias.choose_blend(91).err(), Some(Refusal::Cancelled));
+        assert!(source.calls.borrow().is_empty());
     }
 
     #[test]
