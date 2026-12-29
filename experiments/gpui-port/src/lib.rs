@@ -70,3 +70,5 @@ pub mod brush_panel;
 pub mod paint_controls;
 
 pub mod layer_property_editor;
+
+pub mod studio_menu;
