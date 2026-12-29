@@ -2866,6 +2866,7 @@ pub mod native {
             active: panels::MountedPanels<SessionToken, SessionToken>,
             bound: Option<BoundFrame<gpui::FocusHandle>>,
             study: Option<Study>,
+            mounted_study: Option<StudyKey>,
             refused: Option<StudySite>,
             rows: RefCell<Vec<(Panel, gpui::Div)>>,
         }
@@ -3021,12 +3022,18 @@ pub mod native {
                     if presentation.element(panel).is_some() {
                         continue;
                     }
-                    if self.inspector.active.paint(panel).is_some_and(|v| v.current(presentation)) {
+                    // A fold or page change replaces the contribution, but not
+                    // the semantic controls still visible in this exact study.
+                    // Removed panels and different incarnations start afresh.
+                    let previous =
+                        self.inspector.active.paint(panel).filter(|_| self.inspector.mounted_study == Some(key));
+                    if previous.as_ref().is_some_and(|v| v.current(presentation)) {
                         updates.push(panels::Update::Retain(panel));
                         continue;
                     }
                     self.epoch = self.epoch.checked_add(1).ok_or(FocusError::Stale)?;
-                    let stamp = PanelStamp { owner: OwnerEpoch(self.epoch), publication: self.epoch };
+                    let owner = previous.map_or(OwnerEpoch(self.epoch), |v| v.stamp().owner);
+                    let stamp = PanelStamp { owner, publication: self.epoch };
                     let tab = if panel == Panel::ScientificStudy { 100_000 } else { 200 };
                     let mounted = presentation.prepare(reading.host(&mut link.view), panel, stamp, tab, cx)?;
                     updates.push(panels::Update::Paint(mounted));
@@ -3159,6 +3166,7 @@ pub mod native {
                         {
                             self.study_error(key, error, cx);
                         } else {
+                            self.inspector.mounted_study = key;
                             return true;
                         }
                     }
@@ -3433,6 +3441,7 @@ pub mod native {
             }
             pub(crate) fn end_study(&mut self, cx: &mut Context<Self>) {
                 self.inspector.rows.get_mut().clear();
+                self.inspector.mounted_study = None;
                 let Some(current) = self.inspector.study.take() else { return };
                 if let Some(LayerPort(port)) = self.canvas.as_ref().and_then(|l| l.host.layer_port()) {
                     let mut p = port.borrow_mut();
