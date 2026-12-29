@@ -27,10 +27,11 @@ For Debian-based private staging use signed distribution metadata matching the h
 
 ## Serial qualification
 
-Start at the repository root on a full disposable source copy. Rustup selects a toolchain from the working directory, even with an explicit manifest path. For these root-level commands, set `RUSTUP_TOOLCHAIN=1.100.0` in a dedicated shell with that toolchain already installed, or put its bin directory first on PATH for this session. Running Cargo from this experiment’s directory selects the local rust-toolchain.toml with Rustup. Python 3.11+ is needed for the optional checks below. Both script modes use frozen Cargo operations. The manifest check is intentionally smaller than a dependency resolution. Keep the host triple, profile, features and build environment in the receipt. Scope formatting to the experiment because Cargo’s all-packages formatting can walk path dependencies.
+Start at the repository root on a full disposable source copy. Rustup selects a toolchain from the working directory, even with an explicit manifest path. For these root-level commands, set `RUSTUP_TOOLCHAIN=1.100.0` in a dedicated shell with that toolchain already installed, or put its bin directory first on PATH for this session. Running Cargo from this experiment’s directory selects the local rust-toolchain.toml with Rustup. Python 3.11+ is needed for the optional checks below. Preflight and graph checks use frozen Cargo operations. The report mode reads a completed test log and queries the host configuration. The manifest check is intentionally smaller than a dependency resolution. Keep the host triple, profile, features and build environment in the receipt. Scope formatting to the experiment because Cargo’s all-packages formatting can walk path dependencies.
 
 ```sh
 python3 experiments/gpui-port/qualify.py preflight
+python3 experiments/gpui-port/test_qualify.py
 ```
 
 Only the assigned native qualification owner should fetch missing sources or build. Check free space on the cache, target and temporary volumes before acquisition and again before compiling. Reserve enough space for each step and the agreed free-space floor. Keep CARGO_HOME and CARGO_TARGET_DIR isolated from the supported application. Run the following Bash commands in order. On Windows use the MSVC developer environment with the corresponding host triple.
@@ -44,12 +45,6 @@ cargo fetch --manifest-path "$manifest" --locked --target "$host"
 python3 experiments/gpui-port/qualify.py graph
 reports=$(mktemp -d)
 printf 'Test reports in %s\n' "$reports"
-shopt -s nullglob
-integration=(experiments/gpui-port/tests/*.rs experiments/gpui-port/tests/*/main.rs)
-core_only=0
-for file in "${integration[@]}"; do
-    if grep -Fxq '#![cfg(feature = "core-adapter")]' "$file"; then core_only=$((core_only + 1)); fi
-done
 for mode in default core-adapter native-viewport gpui-input wayland-tablet \
     native-window-handle x11-tablet native-viewport,gpui-input,wayland-tablet \
     native-viewport,gpui-input,wayland-tablet,x11-tablet
@@ -60,28 +55,25 @@ do
     fi
     cargo check --manifest-path "$manifest" --frozen --jobs 1 --all-targets "${flags[@]}"
     cargo clippy --manifest-path "$manifest" --frozen --jobs 1 --all-targets "${flags[@]}" -- -D warnings
-    cargo test --manifest-path "$manifest" --frozen --jobs 1 --lib --bins --tests "${flags[@]}" \
-        -- --test-threads=1 --format pretty --color never | tee "$reports/$mode.log"
-    empty=$core_only
-    if [[ "$mode" == core-adapter || "$mode" == native-viewport* ]]; then empty=0; fi
-    awk -v expected="$((${#integration[@]} + 2))" -v empty="$empty" '
-        /^test result:/ {
-            suites++
-            if ($3 != "ok." || $6 != 0 || $12 != 0) bad++
-            if ($4 == 0) zero++
-        }
-        END {
-            if (suites != expected || zero + 0 != empty || bad) {
-                print "Unexpected test summaries. Check for missing, empty, filtered or failed suites."
-                exit 1
-            }
-        }
-    ' "$reports/$mode.log"
+    cargo test --manifest-path "$manifest" --frozen --jobs 1 --color never --lib --bins --tests "${flags[@]}" \
+        -- --test-threads=1 --format pretty --color never 2>&1 | tee "$reports/$mode.log"
+    python3 experiments/gpui-port/qualify.py report "$mode" "$reports/$mode.log"
     cargo test --manifest-path "$manifest" --frozen --jobs 1 --doc "${flags[@]}"
 done
 ```
 
-Check the library and binary summaries, then match each integration target printed by `qualify.py` to its own summary. Keep the names and counts for passed, failed, filtered and ignored tests. Core and native viewport modes require a nonempty, unfiltered run for every target. Without the adapter, only targets gated by `#![cfg(feature = "core-adapter")]` may be empty. Check the adapter and action tests explicitly. Record the first failure, command, output, exit status and lock hash. A missing dependency, compile error, link error, failed test and missing display are distinct outcomes.
+Keep the merged log and pipeline exit status. The report checks each target by its Cargo path. The library, binary and ordinary integration suites each require at least one pass and no failed or filtered cases. Seven adapter-only targets are empty when `core-adapter` is disabled. Enabling `native-viewport` also enables the adapter. Check the adapter and action cases by name.
+
+The four native suites below each contain one opt-in case. A closed gate requires a zero-test summary. An open gate requires the exact ignored case in the ordinary run. The gallery also requires an ordinary pass for `native_pixel_witness_pads_only_clear_right_and_bottom`. The other three suites contain only the opt-in case. Each device check remains pending until its separate execution passes. A missing suite fails in every mode.
+
+| Integration target | Gate | Additional prerequisites |
+|---|---|---|
+| `direct_selection_contract` | Native viewport | Editable GPU |
+| `failed_bind_close_contract` | Unix and native viewport | Real GPU with constrained device limits |
+| `native_material_gallery_contract` | Unix and native viewport | Offscreen GPU and original CIE D65 and 1931 data |
+| `paint_study_receipt_contract` | Unix and native viewport | Offscreen GPU and serial worker |
+
+Keep the first failure, command, output, exit status and lock hash. Distinguish missing dependencies, compile errors, link errors, failed tests and unavailable displays.
 
 ### Opt-in fixtures
 
@@ -93,12 +85,31 @@ tests=(cargo test --manifest-path "$manifest" --frozen --jobs 1 --features "$com
 "${tests[@]}" --lib --bins --tests -- --ignored --list
 ```
 
-For example, on a qualified GPU, run the exact pen fixture below. For other cases use the fully qualified name from the list and its matching `--test NAME`, `--lib` or `--bin NAME` selector. Require one pass per invocation. A zero-match filter exits successfully in libtest.
+Run eligible cases separately. Use the full name from the list and the matching target selector. A zero-match filter exits successfully in libtest, so check the named pass and its summary. The following commands cover all four native suites and the pen fixture. Use the same checks for every remaining ignored case, selecting `--lib` or `--bin NAME` for unit tests.
 
 ```bash
-"${tests[@]}" --test pen_history_contract -- --ignored --exact --test-threads=1 --color never \
-    editable_gpu::editable_pen_pressure_tilt_eraser_and_one_undo_per_press | tee "$reports/pen.log"
-grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$reports/pen.log"
+check_gpui_fixture() {
+    local target=$1 name=$2 log="$reports/$1-${2//:/_}.log"
+    "${tests[@]}" --color never --test "$target" -- \
+        --ignored --exact --test-threads=1 --format pretty --color never "$name" | tee "$log"
+    grep -Fx "test $name ... ok" "$log"
+    grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$log"
+}
+check_gpui_fixture direct_selection_contract \
+    closed_tool_deselect_has_one_undo_step_and_preserves_exact_layer_bytes
+check_gpui_fixture pen_history_contract \
+    editable_gpu::editable_pen_pressure_tilt_eraser_and_one_undo_per_press
+```
+
+On a qualified Unix host, run the failed-close fixture with the required device limits. The gallery fixture requires the original CIE files set through `PROCRAFT_PIGMENT_D65_CSV` and `PROCRAFT_PIGMENT_CMF_CSV`. The paint study can run independently of the CIE data.
+
+```bash
+check_gpui_fixture failed_bind_close_contract \
+    failed_canvas_close_refuses_twice_and_retains_the_same_session
+check_gpui_fixture native_material_gallery_contract \
+    native_aged_material_history_survives_gallery_reopen_but_not_compatible_copy
+check_gpui_fixture paint_study_receipt_contract \
+    cross_panel_same_stamp_and_turn_cannot_deliver_a_previous_client_receipt
 ```
 
 ### Launch

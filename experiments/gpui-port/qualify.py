@@ -1,8 +1,10 @@
 """Offline qualification for the independent GPUI experiment. Requires Python 3.11+."""
 import argparse
+from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tomllib
@@ -56,9 +58,14 @@ def get_lock():
     return index
 
 
-def inspect_test_targets(targets):
+def integration_sources():
     sources = {path.resolve() for path in (PORT / "tests").glob("*.rs")}
     sources.update(path.resolve() for path in (PORT / "tests").glob("*/main.rs"))
+    return sources
+
+
+def inspect_test_targets(targets):
+    sources = integration_sources()
     enabled = {Path(t["src_path"]).resolve() for t in targets if t["kind"] == ["test"] and t["test"]}
     require(sources, "no integration test sources")
     missing = sorted(sources - enabled)
@@ -173,10 +180,122 @@ def inspect_graph(data, packages, requested, host, cfg):
           "reachable", len(visited), "wgpu", wgpu)
 
 
+@dataclass(frozen=True)
+class Suite:
+    require_pass: bool
+    deferred: str | None = None
+    named_pass: str | None = None
+
+
+REQUIRED = Suite(True)
+GATED = Suite(False)
+# All other integration targets, the library and the binary are always required.
+CORE_ONLY = {
+    "colour_pipeline_contract", "core_adapter_contract", "document_io_contract",
+    "layer_history_contract", "material_parity_contract", "science_panel_custody_contract",
+    "science_parity_contract",
+}
+# Each native target records its Unix restriction and the open-gate expectations.
+NATIVE_FIXTURES = {
+    "direct_selection_contract": (
+        False, Suite(False, "closed_tool_deselect_has_one_undo_step_and_preserves_exact_layer_bytes")),
+    "failed_bind_close_contract": (
+        True, Suite(False, "failed_canvas_close_refuses_twice_and_retains_the_same_session")),
+    "native_material_gallery_contract": (
+        True, Suite(True, "native_aged_material_history_survives_gallery_reopen_but_not_compatible_copy",
+                    "native_pixel_witness_pads_only_clear_right_and_bottom")),
+    "paint_study_receipt_contract": (
+        True, Suite(False, "cross_panel_same_stamp_and_turn_cannot_deliver_a_previous_client_receipt")),
+}
+
+
+def suite_plan(mode, unix):
+    features = set() if mode == "default" else set(mode.split(","))
+    require(features <= FEATURE_EDGES.keys(), f"unknown features in {mode}")
+    native = "native-viewport" in features
+    core = native or "core-adapter" in features
+    targets = {p.relative_to(PORT).as_posix() for p in integration_sources()}
+    require(targets, "no integration test sources")
+    plan = dict.fromkeys(targets | {"src/lib.rs", "src/main.rs"}, REQUIRED)
+    for name in CORE_ONLY:
+        path = f"tests/{name}.rs"
+        require(path in targets, f"missing adapter target {path}")
+        if not core:
+            plan[path] = GATED
+    for name, (unix_only, fixture) in NATIVE_FIXTURES.items():
+        path = f"tests/{name}.rs"
+        require(path in targets, f"missing opt-in target {path}")
+        plan[path] = fixture if native and (unix or not unix_only) else GATED
+    return plan
+
+
+def verify_report(text, plan):
+    """Check the merged, uncolored Cargo and libtest output for one ordinary run."""
+    pending = dict(plan)
+    current = None
+    total = None
+    passed, ignored = set(), set()
+    for line in text.splitlines():
+        header = re.fullmatch(r"\s*Running (?:unittests )?((?:tests|src)/.+\.rs) \(.+\)", line.replace("\\", "/"))
+        if header:
+            require(current is None, f"missing summary for {current}")
+            current = header[1]
+            require(current in pending, f"unexpected or duplicate target {current}")
+            total = None
+            passed.clear()
+            ignored.clear()
+            continue
+        start = re.fullmatch(r"running (\d+) tests?", line)
+        if start:
+            require(current is not None and total is None, "unexpected test count")
+            total = int(start[1])
+            continue
+        case = re.fullmatch(r"test (\S+)(?: - should panic)? \.\.\. (ok|ignored)(?:, .*)?", line)
+        if case:
+            require(current is not None, "test outside a target")
+            require(case[1] not in passed and case[1] not in ignored, f"duplicate test in {current}: {case[1]}")
+            (passed if case[2] == "ok" else ignored).add(case[1])
+        elif line.startswith("test result:"):
+            require(current is not None, "unexpected test summary")
+            counts = re.fullmatch(
+                r"test result: ok\. (\d+) passed; 0 failed; (\d+) ignored; 0 measured; 0 filtered out;.*", line)
+            require(counts and total == len(passed) + len(ignored)
+                    and (int(counts[1]), int(counts[2])) == (len(passed), len(ignored)),
+                    f"{current}: failed, filtered or inconsistent summary: {line}")
+            expected = pending.pop(current)
+            if expected.require_pass:
+                require(passed, f"{current}: no ordinary tests passed")
+                if expected.named_pass:
+                    require(expected.named_pass in passed, f"{current}: missing pass {expected.named_pass}")
+            else:
+                require(not passed, f"{current}: unexpected ordinary cases")
+            if expected.deferred:
+                require(ignored == {expected.deferred}, f"{current}: expected ignored fixture {expected.deferred}")
+                status = f"opt-in pending: {expected.deferred}"
+            elif expected == GATED:
+                require(not ignored, f"{current}: unexpected ignored cases behind a closed gate")
+                status = "gated"
+            else:
+                status = "required"
+            print(current, f"passed={len(passed)} ignored={len(ignored)}", status)
+            current = None
+    require(not pending, f"missing target results: {sorted(pending)}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("preflight", "graph"))
+    parser.add_argument("mode", choices=("preflight", "graph", "report"))
+    parser.add_argument("report", nargs="*", metavar="ARG")
     args = parser.parse_args()
+    if args.mode == "report":
+        if len(args.report) != 2:
+            parser.error("report requires MODE and a combined Cargo log")
+        mode, log = args.report
+        cfg = run(["rustc", "--print", "cfg"]).splitlines()
+        verify_report(Path(log).read_text(encoding="utf-8"), suite_plan(mode, "unix" in cfg))
+        return
+    if args.report:
+        parser.error("unexpected arguments")
     rust = run(["rustc", "-Vv"])
     print(rust.strip(), run(["cargo", "-V"]).strip(), sep="\n")
     host = next(line.removeprefix("host: ") for line in rust.splitlines() if line.startswith("host: "))
@@ -204,7 +323,9 @@ def main():
         if args.mode == "graph":
             inspect_graph(data, packages, requested, host, cfg)
     if args.mode == "preflight":
-        print(run(["cargo", "fmt", "--manifest-path", manifest, "--package", PACKAGE, "--", "--check"]), end="")
+        fmt = ["cargo", "fmt", "--manifest-path", manifest, "--package", PACKAGE, "--", "--check"]
+        print("+", *fmt, flush=True)
+        subprocess.run(fmt, cwd=PORT, check=True)
         print("Manifest and formatting passed. Dependency closure and native behavior are untested.")
     else:
         print("Offline host graphs resolved. Compile, link and native behavior are untested.")
