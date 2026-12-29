@@ -11730,15 +11730,25 @@ impl Canvas {
     /// Records and submits everything queued, recomposites what changed and draws to `target`.
     /// Undoing a structural step puts the earlier document into `doc`.
     pub fn render(&mut self, gpu: &Gpu, doc: &mut Document, target: Option<Target<'_>>) {
+        self.render_to(gpu, doc, target, false);
+    }
+
+    /// One share of an unpublished studio pad. Keep the target for frame-sized work
+    /// and pacing. The caller must finish all shares before showing this picture.
+    pub fn render_pad_replay(&mut self, gpu: &Gpu, doc: &mut Document, target: Target<'_>) {
+        self.render_to(gpu, doc, Some(target), true);
+    }
+
+    fn render_to(&mut self, gpu: &Gpu, doc: &mut Document, target: Option<Target<'_>>, pad_replay: bool) {
         let shown = target.is_some();
         (self.render_laid, self.render_sent) = ((0, 0), 0);
         let pieces = self.pieces_sent;
         // the work held back from a render goes on in renders of its own after it, one after
         // another: each in the one before, hundreds of a stroke's pieces laid at once (by a read,
         // say) overflowed the thread's stack
-        let mut more = self.render_piece(gpu, doc, target);
+        let mut more = self.render_piece(gpu, doc, target, pad_replay);
         while more {
-            more = self.render_piece(gpu, doc, None);
+            more = self.render_piece(gpu, doc, None, false);
         }
         if shown {
             self.last_render = RenderNote {
@@ -11767,7 +11777,7 @@ impl Canvas {
         // (nothing waited for with the canvas held: whoever lays it waits after)
         let _waits = crate::sent::waits_for_none();
         // (what it held back is the next share's, not a render's of its own after it)
-        let more = self.render_piece(gpu, doc, None);
+        let more = self.render_piece(gpu, doc, None, false);
         self.a_share = false;
         more || self.busy() || self.lays_over_frames()
     }
@@ -11919,7 +11929,7 @@ impl Canvas {
 
     /// [`Canvas::render`] once: whether work it held back is to be laid by a render after it at
     /// once (not a stroke laid again, or catching up, which the renders that show the canvas lay).
-    fn render_piece(&mut self, gpu: &Gpu, doc: &mut Document, target: Option<Target<'_>>) -> bool {
+    fn render_piece(&mut self, gpu: &Gpu, doc: &mut Document, target: Option<Target<'_>>, pad_replay: bool) -> bool {
         let started = std::time::Instant::now();
         // (for the stroke's line in the log: see `counted.rs`)
         self.counting.look();
@@ -13770,7 +13780,11 @@ impl Canvas {
         let dirty = self.reached(doc, self.dirty.intersect(self.full()));
         // while caches are remade, or a stroke laid again over several renders, the composite stays
         // as it was, what changed kept for after
-        if self.remake.is_none() && !self.relaying {
+        // The hidden pad replays one ended stroke at a time. While stamps remain,
+        // retain dirty and parted exactly as for a relay. The last share composites
+        // them before the twin can be swapped. Keep all layer writes and GPU waits.
+        let defer_pad = pad_replay && self.paced && self.active.is_none() && self.catching_up && !self.ops.is_empty();
+        if self.remake.is_none() && !self.relaying && !defer_pad {
             self.pass_is(&mut encoder, crate::pass_times::Pass::Composite);
             let redraws_before = self.composites;
             if !dirty.is_empty() {
@@ -13817,6 +13831,7 @@ impl Canvas {
             }
         }
 
+        let target = target.filter(|_| !defer_pad);
         // the veil's rectangle, the colour round the canvas and its hole, for its shader
         if let (Some(target), Some(veil)) = (target.as_ref(), self.veil.as_ref()) {
             let srgb = target.format.is_srgb();

@@ -1703,6 +1703,49 @@ mod pad_scratch_work_tests {
     }
 
     #[test]
+    fn native_private_pad_defers_only_unfinished_composites() {
+        use menrva_engine::stroke::Stamp;
+        use menrva_gpu::{StrokeStyle, StrokeTool};
+        let gpu = menrva_gpu::Gpu::headless().expect("native GPU required");
+        let replay = |private: bool| {
+            let doc = menrva_engine::document::Document::new(128, 64);
+            let id = doc.current();
+            let mut t = PadTwin::made(&gpu, doc, 0).unwrap();
+            t.canvas.pace(true);
+            t.canvas.set_stamps_at_once(1);
+            t.canvas.begin_stroke(id, StrokeStyle::new(StrokeTool::Paint, [0.0; 3], 1.0));
+            for x in [16.0, 48.0, 80.0, 112.0] {
+                t.canvas.add_stamps(&[Stamp::round(Vec2::new(x, 32.0), 8.0, 1.0)]);
+            }
+            t.canvas.end_stroke();
+            let before = t.canvas.composites();
+            let mut incomplete = 0;
+            let mut shown = false;
+            loop {
+                let more = if private { t.lay_share(&gpu) } else { t.lay_share_at(&gpu, Affine::IDENTITY) };
+                if !more {
+                    break;
+                }
+                incomplete += 1;
+                assert!(incomplete < 100, "replay did not drain");
+                shown |= t.canvas.composites() != before;
+            }
+            assert!(incomplete > 0, "must exercise an unfinished stroke");
+            assert_ne!(shown, private, "only the ordinary control composites intermediate shares");
+            assert!(t.canvas.composites() > before);
+            assert!(t.canvas.waiting_to_composite().is_empty());
+            assert_eq!(t.canvas.undo_steps(), 1);
+            let pixels = t.canvas.read_composite(&gpu).unwrap();
+            let layer = t.canvas.read_layer(&gpu, id).unwrap();
+            assert_eq!(pixels.len(), 128 * 64 * 4);
+            assert!(layer.as_chunks::<4>().0.iter().any(|p| p[3] != 0));
+            (pixels, layer, t.canvas.work_laid())
+        };
+        assert_eq!(replay(false), replay(true));
+        assert_eq!(gpu.errors(), 0);
+    }
+
+    #[test]
     fn native_pad_scratch_wipe_keeps_ink_until_actual_wipe_and_no_new_undo_copy() {
         let pad = crate::tests::session(256, 256).expect("native GPU required");
         pad.keep_strokes();
@@ -1816,32 +1859,38 @@ impl PadTwin {
         // This 16px target is never displayed. A 1:1 crop avoids manufacturing full
         // minified composite copies during each hidden share. The actual whole canvas
         // is still rendered/paced; the visible pad chooses its own display view upon swap.
-        self.lay_share_at(gpu, Affine::IDENTITY)
+        self.lay_for(gpu, Affine::IDENTITY, true)
     }
 
+    #[cfg(test)]
     fn lay_share_at(&mut self, gpu: &menrva_gpu::Gpu, to_screen: Affine) -> bool {
+        self.lay_for(gpu, to_screen, false)
+    }
+
+    fn lay_for(&mut self, gpu: &menrva_gpu::Gpu, to_screen: Affine, private: bool) -> bool {
         let view = self.unseen.create_view(&wgpu::TextureViewDescriptor::default());
         let size = (PAD_UNSEEN_SIDE, PAD_UNSEEN_SIDE);
-        self.canvas.render(
-            gpu,
-            &mut self.doc,
-            Some(menrva_gpu::Target {
-                view: &view,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                size,
-                to_screen,
-                surround: [0.0; 3],
-                grid: None,
-                selection: None,
-                backdrop: None,
-                convert: None,
-                lut: None,
-                crisp_from: f32::INFINITY,
-                look: None,
-                study: menrva_gpu::ViewStudy::Off,
-                traced: false,
-            }),
-        );
+        let target = menrva_gpu::Target {
+            view: &view,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            size,
+            to_screen,
+            surround: [0.0; 3],
+            grid: None,
+            selection: None,
+            backdrop: None,
+            convert: None,
+            lut: None,
+            crisp_from: f32::INFINITY,
+            look: None,
+            study: menrva_gpu::ViewStudy::Off,
+            traced: false,
+        };
+        if private {
+            self.canvas.render_pad_replay(gpu, &mut self.doc, target);
+        } else {
+            self.canvas.render(gpu, &mut self.doc, Some(target));
+        }
         self.canvas.lays_over_frames() || self.canvas.busy()
     }
 }
