@@ -232,10 +232,12 @@ struct MiniGallerySheet<Content: View>: View {
                         .lineLimit(2)
                     Spacer(minLength: 2 * unit)
                     Button(action: onClose) {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 23 * unit))
-                            .foregroundStyle(Pc.panelTitle)
-                            .frame(width: 44 * unit, height: 44 * unit)
+                        GalleryDismissFace(diameter: 44 * unit, symbolSize: 17 * unit) {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 23 * unit))
+                                .foregroundStyle(Pc.panelTitle)
+                                .frame(width: 44 * unit, height: 44 * unit)
+                        }
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(tr("Close"))

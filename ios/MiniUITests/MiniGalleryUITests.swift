@@ -78,6 +78,26 @@ final class MiniGalleryUITests: XCTestCase {
         XCUIDevice.shared.orientation = .portrait
     }
 
+    func testNewCanvasSheetCloseIsOneAccessibleDismissal() {
+        launch()
+        let closeID = "pocket.gallery.sheet.close"
+        let close = app.buttons[closeID]
+        let screen = app.buttons["pocket.gallery.new.screen"]
+        for _ in 0 ..< 2 {
+            reach("pocket.gallery.new", tap: true)
+            reach(closeID)
+            XCTAssertEqual(app.buttons.matching(identifier: closeID).count, 1)
+            XCTAssertEqual(close.label, "Close")
+            XCTAssertTrue(close.isEnabled)
+            XCTAssertTrue(screen.exists)
+            // A point within the existing label's face, not just its center.
+            close.coordinate(withNormalizedOffset: CGVector(dx: 0.26, dy: 0.5)).tap()
+            reach("pocket.gallery.new")
+            XCTAssertFalse(close.exists)
+            XCTAssertFalse(screen.exists)
+        }
+    }
+
     func testShareFormatsScrollToTailAndCloseWithoutExport() {
         launch("gallery-formats")
         reach("pocket.gallery.sheet.close")
@@ -92,8 +112,13 @@ final class MiniGalleryUITests: XCTestCase {
         let tail = app.buttons["pocket.gallery.format.Animated HEVC"]
         for _ in 0 ..< 6 where !tail.isHittable { list.swipeUp() }
         XCTAssertTrue(tail.exists && tail.isHittable)
-        reach("pocket.gallery.sheet.close", tap: true)
+        let closeID = "pocket.gallery.sheet.close"
+        reach(closeID)
+        XCTAssertEqual(app.buttons.matching(identifier: closeID).count, 1)
+        XCTAssertEqual(app.buttons[closeID].label, "Close")
+        reach(closeID, tap: true)
         reach("pocket.gallery.done")
+        XCTAssertFalse(app.buttons[closeID].exists)
         XCUIDevice.shared.orientation = .portrait
     }
 

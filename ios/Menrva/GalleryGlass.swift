@@ -52,6 +52,43 @@ private struct GalleryControlSurface<S: InsettableShape>: ViewModifier {
     }
 }
 
+/// A dismiss control's label only: its owner retains the Button or tap gesture and hit target.
+/// On iOS 26 the glass makes the circle, so use a plain cross rather than a filled-circle glyph.
+/// Keep the caller's original label and opaque surface when glass is unavailable or disabled.
+struct GalleryDismissFace<Legacy: View>: View {
+    let diameter: CGFloat
+    let symbolSize: CGFloat
+    let scheme: ColorScheme?
+    let legacy: Legacy
+
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    init(diameter: CGFloat, symbolSize: CGFloat, scheme: ColorScheme? = nil, @ViewBuilder legacy: () -> Legacy) {
+        self.diameter = diameter
+        self.symbolSize = symbolSize
+        self.scheme = scheme
+        self.legacy = legacy()
+    }
+
+    @ViewBuilder
+    var body: some View {
+#if compiler(>=6.2)
+        if #available(iOS 26.0, *), !reduceTransparency {
+            Image(systemName: "xmark")
+                .font(.system(size: symbolSize, weight: .semibold))
+                .foregroundStyle(.primary)
+                .frame(width: diameter, height: diameter)
+                .glassEffect(.regular.interactive(true), in: Circle())
+                .environment(\.colorScheme, scheme ?? (Look.shared.light ? .light : .dark))
+        } else {
+            legacy
+        }
+#else
+        legacy
+#endif
+    }
+}
+
 /// Render neighbouring navigation controls together without merging their distinct hit targets.
 private struct GalleryControlGroup: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
