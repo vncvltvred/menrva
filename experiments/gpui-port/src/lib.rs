@@ -111,3 +111,5 @@ pub mod plugin_command_admission;
 pub mod studio_action_host;
 
 pub mod selection_tool_view;
+
+pub mod workspace_pointer_owner;
