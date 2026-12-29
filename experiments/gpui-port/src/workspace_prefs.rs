@@ -75,6 +75,8 @@ pub enum SaveOutcome {
 #[derive(Debug)]
 pub struct WorkspacePrefs {
     directory: PathBuf,
+    #[cfg(unix)]
+    directory_receipt: Option<DirectoryReceipt>,
     previous: Option<Vec<u8>>,
     state: ShellLayout,
     selection: SelectionWire,
@@ -298,6 +300,38 @@ fn decode(bytes: &[u8]) -> Result<Decoded, PrefsError> {
     Ok(Decoded { selection, customization })
 }
 
+/// A previously selected Unix directory must still identify the same
+/// filesystem object, owner and permissions at publication. Exact file bytes
+/// alone do not identify a directory (in particular when the preference is
+/// absent). This rejects ordinary directory replacement, not adversarial
+/// path races; callers still supply a trusted application directory.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DirectoryReceipt {
+    device: u64,
+    inode: u64,
+    owner: u32,
+    group: u32,
+    mode: u32,
+}
+
+#[cfg(unix)]
+fn directory_receipt(path: &Path) -> Result<Option<DirectoryReceipt>, PrefsError> {
+    use std::os::unix::fs::MetadataExt;
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => Ok(Some(DirectoryReceipt {
+            device: m.dev(),
+            inode: m.ino(),
+            owner: m.uid(),
+            group: m.gid(),
+            mode: m.mode(),
+        })),
+        Ok(_) => Err(PrefsError::Invalid),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>, PrefsError> {
     // An explicit caller-owned, trusted application directory is required.
     // Reject accidental symlinks/nonregular targets; not an adversarial
@@ -360,7 +394,13 @@ impl WorkspacePrefs {
     /// The caller supplies an existing (for writes), trusted application
     /// config directory. Loading is read-only and never repairs corruption.
     pub fn load(directory: &Path) -> Result<Self, PrefsError> {
+        #[cfg(unix)]
+        let receipt = directory_receipt(directory)?;
         let previous = read_bytes(&directory.join(NAME))?;
+        #[cfg(unix)]
+        if directory_receipt(directory)? != receipt {
+            return Err(PrefsError::Conflict);
+        }
         let (selection, customization, status) = match previous.as_deref() {
             Some(bytes) => {
                 let decoded = decode(bytes)?;
@@ -372,7 +412,16 @@ impl WorkspacePrefs {
             }
         };
         let (state, _) = selection.resolve();
-        Ok(Self { directory: directory.to_owned(), previous, state, selection, customization, status })
+        Ok(Self {
+            directory: directory.to_owned(),
+            #[cfg(unix)]
+            directory_receipt: receipt,
+            previous,
+            state,
+            selection,
+            customization,
+            status,
+        })
     }
 
     pub const fn state(&self) -> ShellLayout {
@@ -429,12 +478,21 @@ impl WorkspacePrefs {
         if selection == self.selection && customization == self.customization {
             // Even no-op UI choices must not claim a stale owner is current.
             let _lock = LOCK.lock().map_err(|_| io::Error::other("Workspace preference lock poisoned"))?;
+            self.check_directory()?;
             if read_bytes(&self.directory.join(NAME))? != self.previous {
                 return Err(PrefsError::Conflict);
             }
             return Ok(None);
         }
         self.commit(selection, customization).map(Some)
+    }
+
+    fn check_directory(&self) -> Result<(), PrefsError> {
+        #[cfg(unix)]
+        if directory_receipt(&self.directory)? != self.directory_receipt {
+            return Err(PrefsError::Conflict);
+        }
+        Ok(())
     }
 
     /// Process-local serialization plus exact previous-byte checks reject
@@ -444,6 +502,7 @@ impl WorkspacePrefs {
         let _lock = LOCK.lock().map_err(|_| io::Error::other("Workspace preference lock poisoned"))?;
         let path = self.directory.join(NAME);
         let matches_previous = || {
+            self.check_directory()?;
             if read_bytes(&path)? == self.previous { Ok(()) } else { Err(PrefsError::Conflict) }
         };
         matches_previous()?;
@@ -634,6 +693,55 @@ mod tests {
         );
         Ok(())
     }
+    #[cfg(unix)]
+    #[test]
+    fn replaced_directory_is_not_a_preference_owner_even_with_identical_bytes() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let fixture = Fixture::make()?;
+        for existing in [false, true] {
+            let chosen = fixture.0.join(if existing { "existing" } else { "missing" });
+            let original = chosen.with_extension("original");
+            fs::create_dir(&chosen)?;
+            let state = ShellLayout::default();
+            if existing {
+                WorkspacePrefs::load(&chosen)?.save(state)?;
+            }
+            let before = read_bytes(&chosen.join(NAME))?;
+            let mut prefs = WorkspacePrefs::load(&chosen)?;
+            fs::rename(&chosen, &original)?;
+            fs::create_dir(&chosen)?;
+            if let Some(bytes) = &before {
+                fs::write(chosen.join(NAME), bytes)?;
+            }
+            fs::write(chosen.join("unrelated"), b"another directory")?;
+            assert!(matches!(prefs.save_if_changed(state), Err(PrefsError::Conflict)));
+            assert!(matches!(prefs.save_theme(Some(Theme::NeutralLight)), Err(PrefsError::Conflict)));
+            assert_eq!(read_bytes(&chosen.join(NAME))?, before);
+            assert_eq!(read_bytes(&original.join(NAME))?, before);
+            assert_eq!(fs::read(chosen.join("unrelated"))?, b"another directory");
+            assert_eq!(fs::read_dir(&chosen)?.count(), 1 + usize::from(existing));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn changed_directory_access_and_newly_created_parent_require_reload() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = Fixture::make()?;
+        let chosen = fixture.0.join("chosen");
+        let mut missing = WorkspacePrefs::load(&chosen)?;
+        fs::create_dir(&chosen)?;
+        assert!(matches!(missing.save_theme(Some(Theme::NeutralLight)), Err(PrefsError::Conflict)));
+        fs::set_permissions(&chosen, fs::Permissions::from_mode(0o700))?;
+        let mut prefs = WorkspacePrefs::load(&chosen)?;
+        fs::set_permissions(&chosen, fs::Permissions::from_mode(0o755))?;
+        assert!(matches!(prefs.save_theme(Some(Theme::NeutralLight)), Err(PrefsError::Conflict)));
+        assert!(!chosen.join(NAME).exists());
+        assert!(WorkspacePrefs::load(&chosen)?.save_theme(Some(Theme::NeutralLight))?.is_some());
+        Ok(())
+    }
+
     fn valid_size_book(layout: Layout) -> SizePreferences {
         let mut sizes = SizePreferences::new(layout);
         for inspector in Inspector::ALL {
