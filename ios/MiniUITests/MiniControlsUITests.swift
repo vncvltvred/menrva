@@ -76,6 +76,27 @@ final class MiniControlsUITests: XCTestCase {
         print("NATIVE MENRVA MINI OUTSIDE TOUCH EXECUTED")
     }
 
+    func testRecentAndNamedBrushSetsReportExclusiveSelection() throws {
+        let app = XCUIApplication()
+        start(app)
+        defer { app.terminate() }
+        app.buttons["pocket.brushes"].tap()
+        let recent = app.buttons["pocket.set.recent"]
+        XCTAssertTrue(recent.waitForExistence(timeout: 10))
+        let sets = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "pocket.set."))
+        let named = try XCTUnwrap(sets.allElementsBoundByIndex.first {
+            $0.isHittable && $0.identifier != recent.identifier
+        })
+        hit(recent)
+        recent.tap()
+        XCTAssertTrue(recent.isSelected)
+        XCTAssertFalse(named.isSelected)
+        hit(named)
+        named.tap()
+        XCTAssertTrue(named.isSelected)
+        XCTAssertFalse(recent.isSelected)
+    }
+
     func testMiniNativeBrushLayerColourAndRotation() throws {
         let app = XCUIApplication()
         start(app)

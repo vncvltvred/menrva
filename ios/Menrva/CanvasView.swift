@@ -729,15 +729,17 @@ final class CanvasView: UIView {
     }
 
     private func coalesced(_ touch: UITouch, in event: UIEvent?) -> [UITouch] {
+        // Predictions and late estimate updates also pass through sample(_:).
+        // Only the current physical touch moves the Pencil gesture location.
+        if touch.type == .pencil {
+            pencilAt = touch.preciseLocation(in: self)
+        }
         let all = event?.coalescedTouches(for: touch) ?? []
         return all.isEmpty ? [touch] : all
     }
 
     private func sample(_ touch: UITouch) -> PenSample {
-        if touch.type == .pencil {
-            pencilAt = touch.preciseLocation(in: self)
-        }
-        return penSample(touch, in: self, scale: scale)
+        penSample(touch, in: self, scale: scale)
     }
 
     /// Hands what the touches asked to the app, and waits for the touches' next deadline.
