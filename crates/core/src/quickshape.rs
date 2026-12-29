@@ -168,14 +168,20 @@ fn turns_round(ellipse: &Shape, drawn: &[Vec2]) -> f32 {
     total.abs() / TAU
 }
 
+/// A broken pair can have the same coordinates as a smooth pair. Keep its mode with the geometry.
+struct ShapeStep {
+    shape: Shape,
+    modes: Vec<Anchor>,
+}
+
 /// A snapped stroke being shown and edited.
 pub(crate) struct ShapeEdit {
     shape: Shape,
     /// As it first snapped; as it was before each drag, the latest last; and what undo took back
     /// of those, for redo.
     first: Shape,
-    earlier: Vec<Shape>,
-    later: Vec<Shape>,
+    earlier: Vec<ShapeStep>,
+    later: Vec<ShapeStep>,
     choices: Vec<ShapeKind>,
     /// The stroke as drawn (canvas points), which other kinds are fitted to.
     drawn: Vec<Vec2>,
@@ -301,6 +307,17 @@ impl ShapeEdit {
             provisional: None,
             provisional_refused: false,
             unlaid: true,
+        }
+    }
+
+    fn snapshot(&self) -> ShapeStep {
+        ShapeStep { shape: self.shape.clone(), modes: self.modes.clone() }
+    }
+
+    fn restore(&mut self, step: ShapeStep) -> ShapeStep {
+        ShapeStep {
+            shape: std::mem::replace(&mut self.shape, step.shape),
+            modes: std::mem::replace(&mut self.modes, step.modes),
         }
     }
 
@@ -634,7 +651,7 @@ impl State {
         // all of a heavy brush's shape still to lay went at once, holding the canvas for seconds)
         let Some(canvas) = self.canvas.as_ref() else { return };
         let laid_as = canvas.strokes_ended();
-        let before_edits = earlier.into_iter().next();
+        let before_edits = earlier.into_iter().next().map(|step| step.shape);
         self.kept_shape = Some(Box::new(KeptShape {
             first,
             choices,
@@ -1474,11 +1491,15 @@ impl CanvasSession {
         // a kind chosen is kept: the pen, if still down, no longer moves it
         edit.held = None;
         let current = edit.shape.kind;
-        let before = edit.shape.clone();
-        // a kind already shown keeps its edits; another is fitted to the stroke as drawn (a curve by
-        // the plugin that offers them)
+        // Choosing the current kind ends the hold without resetting its anchors or losing redo.
         let to: ShapeKind = kind.into();
-        let curve = (to == ShapeKind::Curve && current != to).then(|| edit.drawn.clone());
+        if current == to {
+            st.draw_shape();
+            self.shared.frame(st);
+            return st.shape_info();
+        }
+        let before = edit.snapshot();
+        let curve = (to == ShapeKind::Curve).then(|| edit.drawn.clone());
         edit.shape = edit.shape.as_kind(to, &edit.drawn);
         if let Some(drawn) = curve {
             drop(guard);
@@ -1493,7 +1514,7 @@ impl CanvasSession {
         }
         let st = &mut *guard;
         let edit = st.shape.as_mut()?;
-        if edit.shape.kind == current && ShapeKind::from(kind) != current {
+        if edit.shape.kind == current {
             return st.shape_info();
         }
         edit.earlier.push(before);
@@ -1508,7 +1529,7 @@ impl CanvasSession {
     /// A drag of the snapped shape begins: undo takes it back as a step of its own.
     pub(crate) fn quickshape_step(&self) {
         if let Some(edit) = self.shared.lock().shape.as_mut() {
-            edit.earlier.push(edit.shape.clone());
+            edit.earlier.push(edit.snapshot());
             edit.later.clear();
             edit.dragging = true;
         }
@@ -1536,7 +1557,8 @@ impl CanvasSession {
             if edit.held.is_none()
                 && let Some(before) = edit.earlier.pop()
             {
-                edit.later.push(std::mem::replace(&mut edit.shape, before));
+                let after = edit.restore(before);
+                edit.later.push(after);
                 st.draw_shape();
                 st.revision += 1;
                 self.shared.frame(st);
@@ -1562,7 +1584,8 @@ impl CanvasSession {
         let st = &mut *guard;
         if let Some(edit) = st.shape.as_mut() {
             if let Some(after) = edit.later.pop() {
-                edit.earlier.push(std::mem::replace(&mut edit.shape, after));
+                let before = edit.restore(after);
+                edit.earlier.push(before);
                 st.draw_shape();
                 st.revision += 1;
                 self.shared.frame(st);
@@ -1617,7 +1640,7 @@ impl CanvasSession {
         let k = mode_of(&edit.shape, at / 3);
         let at = 3 * k;
         edit.held = None;
-        edit.earlier.push(edit.shape.clone());
+        edit.earlier.push(edit.snapshot());
         edit.later.clear();
         if edit.modes.len() <= k {
             edit.modes.resize(k + 1, Anchor::Smooth);
@@ -1725,6 +1748,38 @@ mod tests {
     use menrva_engine::quickshape::fit_ellipse;
 
     use super::*;
+
+    #[test]
+    fn curve_undo_restores_anchor_modes_even_when_the_handles_did_not_move() {
+        let s = CanvasSession::new(100, 100);
+        let nodes: Vec<_> = (1..=7).map(|i| Vec2::new(10.0 * i as f32, 40.0)).collect();
+        let curve = Shape { kind: ShapeKind::Curve, nodes: nodes.clone() };
+        let along = StrokeAlong::of(&[], SAMPLE_PACE);
+        {
+            let mut st = s.shared.lock();
+            st.view = Some(menrva_engine::view::View::fit((100, 100), (100, 100)));
+            st.shape = Some(Box::new(ShapeEdit::new(curve, vec![ShapeKind::Curve], nodes, along, None, None)));
+        }
+        let info = || s.shared.lock().shape_info().unwrap();
+        let smooth = info();
+        let broken = s.quickshape_cycle_anchor(3).unwrap();
+        assert_eq!(broken.handles, smooth.handles);
+        assert_eq!(broken.anchors[1], QuickShapeAnchor::Broken);
+        assert!(s.quickshape_undo());
+        assert_eq!(info(), smooth);
+        assert!(s.quickshape_redo());
+        assert_eq!(info(), broken);
+        let corner = s.quickshape_cycle_anchor(3).unwrap();
+        assert_eq!(corner.anchors[1], QuickShapeAnchor::Corner);
+        assert!(s.quickshape_undo());
+        assert_eq!(info(), broken);
+        assert_eq!(s.quickshape_choose(QuickShapeKind::Curve).unwrap(), broken);
+        assert!(s.quickshape_redo());
+        assert_eq!(info(), corner);
+        assert_eq!(s.quickshape_choose(QuickShapeKind::Line).unwrap().kind, QuickShapeKind::Line);
+        assert!(s.quickshape_undo());
+        assert_eq!(info(), corner);
+    }
 
     #[test]
     fn a_shape_move_places_both_stamp_plots_with_their_own_tip_dynamics() {
