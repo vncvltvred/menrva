@@ -19,36 +19,30 @@ import hex.vncvltvred.menrva.core.CanvasSession
 import java.io.File
 
 /**
- * Artworks dragged out of the gallery into other apps. Each is offered in the formats the
- * settings prefer, as a file made only when the other app opens it.
- *
- * Its addresses are `content://<package>.drag/<format>/<the artwork's folder under the gallery>/<file name>`.
+ * Every external drag has a process-owned address, a reviewed saved source
+ * and a private export job. Legacy path-derived addresses are refused; they
+ * cannot acquire a new artwork just because the old URI was retained.
  */
 class DragProvider : ContentProvider() {
     override fun onCreate() = true
 
-    override fun getType(uri: Uri): String? = uri.pathSegments.firstOrNull()?.let(::mime)
+    override fun getType(uri: Uri): String? = offers.resolve(uri.pathSegments)?.let { mime(uri.pathSegments[2]) }
 
-    override fun query(uri: Uri, projection: Array<out String>?, selection: String?, selectionArgs: Array<out String>?, sortOrder: String?): Cursor {
-        val name = uri.lastPathSegment?.let { File(it).name } ?: ""
-        val made = context?.let { made(it, uri) }?.takeIf { it.exists() }
-        return MatrixCursor(arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)).apply { addRow(arrayOf<Any?>(name, made?.length())) }
+    override fun query(uri: Uri, projection: Array<out String>?, selection: String?, selectionArgs: Array<out String>?, sortOrder: String?): Cursor? {
+        val offer = offers.resolve(uri.pathSegments) ?: return null
+        val segments = uri.pathSegments
+        val size = offer.value.size(segments[2])
+        return MatrixCursor(arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)).apply {
+            addRow(arrayOf<Any?>(segments[3], size))
+        }
     }
 
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor? {
+        if (mode != "r") return null
         val ctx = context ?: return null
+        val offer = offers.resolve(uri.pathSegments) ?: return null
         val segments = uri.pathSegments
-        if (segments.size != 3 || mode != "r") return null
-        val root = File(ctx.filesDir, "artworks").canonicalFile
-        val dir = File(root, segments[1]).canonicalFile
-        if (!dir.path.startsWith(root.path + File.separator) || !File(dir, "artwork.json").exists()) return null
-        val out = made(ctx, uri) ?: return null
-        // made again only if the artwork changed since
-        if (out.lastModified() < File(dir, "artwork.json").lastModified() || !out.exists()) {
-            // (why not said in the log)
-            if (exportArtwork(dir, segments[0], out) != null) return null
-        }
-        return ParcelFileDescriptor.open(out, ParcelFileDescriptor.MODE_READ_ONLY)
+        return runCatching { offer.value.open(ctx, segments[2], segments[3]) }.getOrNull()
     }
 
     override fun insert(uri: Uri, values: ContentValues?): Uri? = null
@@ -58,7 +52,8 @@ class DragProvider : ContentProvider() {
     override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?) = 0
 
     companion object {
-        private val Extensions = mapOf(CanvasViewModel.OWN_LABEL to CanvasViewModel.OWN_EXTENSION, "PSD" to "psd", "JPEG" to "jpg", "PNG" to "png", "TIFF" to "tif")
+        private val extensions = mapOf(CanvasViewModel.OWN_LABEL to CanvasViewModel.OWN_EXTENSION, "PSD" to "psd", "JPEG" to "jpg", "PNG" to "png", "TIFF" to "tif")
+        private val offers = DragExportAddresses<DragExportOffer>(onRetire = { it.retire() })
 
         fun mime(format: String): String = when (format) {
             "PSD" -> "image/vnd.adobe.photoshop"
@@ -68,20 +63,30 @@ class DragProvider : ContentProvider() {
             else -> "application/octet-stream"
         }
 
-        /** Where the file for [uri] is made: one folder per format and artwork. */
-        private fun made(ctx: Context, uri: Uri): File? {
-            val segments = uri.pathSegments
-            if (segments.size != 3) return null
-            val folder = (segments[0] + "-" + segments[1]).map { if (it.isLetterOrDigit()) it else '_' }.joinToString("")
-            return File(File(ctx.cacheDir, "drags/$folder").apply { mkdirs() }, File(segments[2]).name)
+        internal fun begin(ctx: Context, store: ArtworkStore, a: Artwork, formats: List<String>): Pair<String, List<Uri>>? {
+            val base = hex.vncvltvred.menrva.core.exportFileName(a.name, false)
+            val names = formats.associateWith { format ->
+                val extension = extensions[format] ?: return null
+                "$base.$extension"
+            }
+            if (names.isEmpty() || names.values.any { File(it).name != it || it.isEmpty() }) return null
+            val review = runCatching { store.captureOpen(a) }.getOrNull() ?: return null
+            val offer = try {
+                offers.issue(names) { token -> DragExportOffer(token, store, review, names.keys) }
+            } catch (_: Exception) {
+                review.destroy()
+                return null
+            }
+            val uris = formats.map { format ->
+                Uri.Builder().scheme("content").authority(ctx.packageName + ".drag")
+                    .appendPath("v2").appendPath(offer.token).appendPath(format)
+                    .appendPath(checkNotNull(names[format])).build()
+            }
+            offer.value.scheduleExpiry { offers.retire(offer.token) }
+            return offer.token to uris
         }
 
-        /** The address of artwork [a] (in the gallery at [root]) as [format]. */
-        fun uri(ctx: Context, format: String, a: Artwork, root: File): Uri {
-            val base = hex.vncvltvred.menrva.core.exportFileName(a.name, false)
-            return Uri.Builder().scheme("content").authority(ctx.packageName + ".drag")
-                .appendPath(format).appendPath(a.dir.relativeTo(root).path).appendPath("$base.${Extensions[format] ?: "bin"}").build()
-        }
+        internal fun retire(token: String) { offers.retire(token) }
     }
 }
 
@@ -152,28 +157,31 @@ fun exportArtwork(
 private const val STOPPED = "stopped by Cancel"
 
 /** What the gallery's own drags carry, so it can tell them from another app's. */
-class GalleryDrag(val entry: GalleryEntry)
+class GalleryDrag(val entry: GalleryEntry, internal val exportToken: String? = null)
 
 /** How opaque a dragged artwork's (or stack's) picture is. */
 private const val DRAG_PICTURE_ALPHA = 204
 
 /**
- * Starts dragging artwork [a] (in the gallery at [root]) from [view]: out to other apps in the
+ * Starts dragging artwork [a] (in the gallery owned by [store]) from [view]: out to other apps in the
  * preferred file format (and the preferred picture format too when that file isn't a picture),
  * and within the gallery. Its picture is the thumbnail at [width] x [height] pixels, a little
  * see-through, held at [touch] (from its top left).
  */
-fun startArtworkDrag(view: View, a: Artwork, root: File, width: Int, height: Int, touch: Point): Boolean {
+fun startArtworkDrag(view: View, a: Artwork, store: ArtworkStore, width: Int, height: Int, touch: Point): Boolean {
     val ctx = view.context
     val prefs = ctx.getSharedPreferences("interface", Context.MODE_PRIVATE)
     val file = CanvasViewModel.DRAG_FORMATS.getOrElse(prefs.getInt(CanvasViewModel.DRAG_FORMAT, 0)) { "ProCraft" }
     val image = CanvasViewModel.DRAG_IMAGE_FORMATS.getOrElse(prefs.getInt(CanvasViewModel.DRAG_IMAGE_FORMAT, 0)) { "JPEG" }
     val formats = if (file in CanvasViewModel.DRAG_IMAGE_FORMATS) listOf(file) else listOf(file, image)
-    val clip = ClipData(ClipDescription(a.name, formats.map(DragProvider::mime).toTypedArray()), ClipData.Item(DragProvider.uri(ctx, formats[0], a, root)))
-    formats.drop(1).forEach { clip.addItem(ClipData.Item(DragProvider.uri(ctx, it, a, root))) }
+    val (token, uris) = DragProvider.begin(ctx, store, a, formats) ?: return false
+    val clip = ClipData(ClipDescription(a.name, formats.map(DragProvider::mime).toTypedArray()), ClipData.Item(uris.first()))
+    uris.drop(1).forEach { clip.addItem(ClipData.Item(it)) }
     // opaque, so the picture keeps its own alpha rather than the system's
     val flags = View.DRAG_FLAG_GLOBAL or View.DRAG_FLAG_GLOBAL_URI_READ or View.DRAG_FLAG_OPAQUE
-    return view.startDragAndDrop(clip, dragPicture(view, a.thumbnail, width, height, touch), GalleryDrag(a), flags)
+    val started = runCatching { view.startDragAndDrop(clip, dragPicture(view, a.thumbnail, width, height, touch), GalleryDrag(a, token), flags) }.getOrDefault(false)
+    if (!started) DragProvider.retire(token)
+    return started
 }
 
 /** Starts dragging stack [s] from [view], within the gallery only; its picture as an artwork's is, its top artwork's. */

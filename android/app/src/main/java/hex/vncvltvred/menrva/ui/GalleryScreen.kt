@@ -612,7 +612,9 @@ private fun GalleryScreenContent(vm: CanvasViewModel) {
                                                         val h = ((shown?.height ?: cell.thumb.toPx()) * scale).toInt()
                                                         val touch = cellAt[0] + c.position - (shown?.topLeft ?: cellAt[0])
                                                         val held = android.graphics.Point((touch.x * scale).toInt(), (touch.y * scale).toInt())
-                                                        if (hex.vncvltvred.menrva.gallery.startArtworkDrag(view, a, vm.store.root, w, h, held)) dragging = a.dir.name
+                                                        if (vm.gallerySelectionListing === listing && listing.owns(a) &&
+                                                            hex.vncvltvred.menrva.gallery.startArtworkDrag(view, a, vm.store, w, h, held)
+                                                        ) dragging = a.dir.name
                                                         break
                                                     }
                                                 }
@@ -1477,6 +1479,11 @@ private fun galleryDrop(
             }
 
             override fun onEnded(event: androidx.compose.ui.draganddrop.DragAndDropEvent) {
+                val android = event.toAndroidDragEvent()
+                if (!android.result) {
+                    (android.localState as? hex.vncvltvred.menrva.gallery.GalleryDrag)?.exportToken
+                        ?.let { hex.vncvltvred.menrva.gallery.DragProvider.retire(it) }
+                }
                 at = null
                 onBackNow = false
                 edge = 0

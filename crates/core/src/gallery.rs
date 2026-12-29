@@ -1729,6 +1729,15 @@ type DuplicateInventory = Vec<(PathBuf, DuplicateStamp)>;
 /// Same exclusions as ordinary Duplicate: no previous versions or unsaved.new note. A marked
 /// nested import/copy is not ours to read. No links are followed, even a link to a regular file.
 fn duplicate_inventory(root: &Path, destination: bool, own_mark: bool) -> std::io::Result<DuplicateInventory> {
+    duplicate_inventory_with_versions(root, destination, own_mark, false)
+}
+
+fn duplicate_inventory_with_versions(
+    root: &Path,
+    destination: bool,
+    own_mark: bool,
+    include_versions: bool,
+) -> std::io::Result<DuplicateInventory> {
     let mut out = Vec::new();
     let mut look = vec![PathBuf::new()];
     while let Some(rel) = look.pop() {
@@ -1737,7 +1746,10 @@ fn duplicate_inventory(root: &Path, destination: bool, own_mark: bool) -> std::i
             let name = entry.file_name();
             let kind = entry.file_type()?;
             if !destination
-                && (name == UNSAVED || (kind.is_dir() && crate::previous::is_version_folder(&name.to_string_lossy())))
+                && (name == UNSAVED
+                    || (!include_versions
+                        && kind.is_dir()
+                        && crate::previous::is_version_folder(&name.to_string_lossy())))
             {
                 continue;
             }
@@ -1762,10 +1774,15 @@ fn duplicate_inventory(root: &Path, destination: bool, own_mark: bool) -> std::i
 struct DuplicateArtwork {
     dir: DuplicateDir,
     files: DuplicateInventory,
+    include_versions: bool,
 }
 
 impl DuplicateArtwork {
     fn capture(path: &Path) -> std::io::Result<Self> {
+        Self::capture_with_versions(path, false)
+    }
+
+    fn capture_with_versions(path: &Path, include_versions: bool) -> std::io::Result<Self> {
         let dir = DuplicateDir::capture(path)?;
         if being_made(path)
             || crate::project::being_saved(path)
@@ -1776,8 +1793,8 @@ impl DuplicateArtwork {
         {
             return Err(duplicate_error("duplicate requires a closed published artwork"));
         }
-        let files = duplicate_inventory(path, false, false)?;
-        let plan = Self { dir, files };
+        let files = duplicate_inventory_with_versions(path, false, false, include_versions)?;
+        let plan = Self { dir, files, include_versions };
         plan.verify()?;
         Ok(plan)
     }
@@ -1788,7 +1805,7 @@ impl DuplicateArtwork {
             || crate::project::being_saved(&self.dir.path)
             || crate::folders::is_open(&self.dir.path)
             || !regular_duplicate_file(&self.dir.path.join(ARTWORK_FILE))
-            || duplicate_inventory(&self.dir.path, false, false)? != self.files
+            || duplicate_inventory_with_versions(&self.dir.path, false, false, self.include_versions)? != self.files
         {
             return Err(duplicate_error("duplicate artwork changed"));
         }
@@ -5961,6 +5978,31 @@ impl GalleryMobileOpen {
     }
 }
 
+/// A private, lazy, read-only-source copy for an external mobile drag.
+/// The outer journal owns cleanup; the inner artwork contains no copy marker.
+#[derive(uniffi::Object)]
+pub struct GalleryDragExportSnapshot {
+    stage: Option<DuplicateStage>,
+    source: DuplicateDir,
+}
+
+#[uniffi::export]
+impl GalleryDragExportSnapshot {
+    pub fn path(&self) -> Option<String> {
+        self.stage.as_ref()?.verify().ok()?;
+        self.source.verify().ok()?;
+        Some(self.source.path.to_string_lossy().into_owned())
+    }
+}
+
+impl Drop for GalleryDragExportSnapshot {
+    fn drop(&mut self) {
+        if let Some(stage) = self.stage.take() {
+            stage.discard();
+        }
+    }
+}
+
 impl GalleryMobileOpen {
     fn current(&self, store: &ArtworkStore) -> bool {
         store.maintain_lists
@@ -7086,6 +7128,59 @@ impl ArtworkStore {
     pub fn mobile_open_current(&self, review: Arc<GalleryMobileOpen>) -> bool {
         let _keeping = keeping();
         review.current(self)
+    }
+
+    /// A retained external drag URI may demand several formats, long after
+    /// Gallery navigation. Copy the exact originally reviewed closed source
+    /// once, only on demand, outside the Gallery. Optional model/history
+    /// resources and time-lapse rendering then touch only this private copy.
+    pub fn stage_mobile_drag_export(
+        &self,
+        review: Arc<GalleryMobileOpen>,
+        destination: String,
+        include_native: bool,
+    ) -> Option<Arc<GalleryDragExportSnapshot>> {
+        let destination = PathBuf::from(destination);
+        let parent = destination.parent()?.canonicalize().ok()?;
+        let gallery = self.root.canonicalize().ok()?;
+        if parent.starts_with(&gallery) || destination != parent.join(destination.file_name()?) {
+            return None;
+        }
+        let parent = DuplicateDir::capture(&parent).ok()?;
+        if !review.current(self) {
+            return None;
+        }
+        // Only a native model archive needs the available previous-version
+        // resources its original exporter includes. Ordinary still-image and
+        // flat package exports use the current saved project, not its backups.
+        // An unreadable kind inventory must not guess flat.
+        let source = Path::new(review.source.path());
+        let include_versions = include_native && crate::scene3d::gallery_share_model_kind(source).ok()?;
+        let plan = DuplicateArtwork::capture_with_versions(source, include_versions).ok()?;
+        if !review.current(self) || parent.verify().is_err() {
+            return None;
+        }
+        let stage = DuplicateStage::reserve(&destination).ok()?;
+        let child = destination.join("source");
+        let copied = (|| -> std::io::Result<DuplicateDir> {
+            stage.verify()?;
+            fs::create_dir(&child)?;
+            plan.copy_to(&child, false)?;
+            stage.verify()?;
+            parent.verify()?;
+            if !review.current(self) {
+                return Err(duplicate_error("drag export source changed")); // i18n: literal — internal custody diagnostic
+            }
+            DuplicateDir::capture(&child)
+        })();
+        match copied {
+            Ok(source) => Some(Arc::new(GalleryDragExportSnapshot { stage: Some(stage), source })),
+            Err(err) => {
+                log::warn!("drag export snapshot refused: {err}"); // i18n: literal — internal custody diagnostic
+                stage.discard();
+                None
+            }
+        }
     }
 
     /// The actual opened document comes from the retained marker under the
@@ -10527,6 +10622,66 @@ mod tests {
     }
 
     use std::collections::HashMap;
+
+    #[test]
+    fn lazy_drag_snapshot_keeps_distinct_same_name_sources_and_refuses_replacement_before_capture() {
+        let base = std::env::temp_dir().join(format!("menrva-mobile-drag-{}", fresh_name()));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(base.clone());
+        let root = base.join("gallery");
+        let cache = base.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let cache = cache.canonicalize().unwrap();
+        let store = ArtworkStore::open_keeping_empty_stacks(root.to_string_lossy().into_owned());
+        let red = root.join("a-b");
+        let blue = root.join("a_b");
+        let doc = br#"{"name":"Same title","document":{"width":16,"height":8}}"#;
+        let time = std::time::SystemTime::now();
+        for (dir, bytes) in [(&red, b"red!".as_slice()), (&blue, b"blue".as_slice())] {
+            fs::create_dir_all(dir.join("layers")).unwrap();
+            fs::write(dir.join(ARTWORK_FILE), doc).unwrap();
+            fs::File::options().write(true).open(dir.join(ARTWORK_FILE)).unwrap().set_modified(time).unwrap();
+            fs::write(dir.join("layers/pixels"), bytes).unwrap();
+            fs::write(dir.join("model.obj"), b"model member").unwrap();
+            fs::create_dir(dir.join("previous")).unwrap();
+            fs::write(dir.join("previous/artwork.json"), doc).unwrap();
+            fs::write(dir.join("previous/keep"), bytes).unwrap();
+        }
+        let red_review = store.capture_mobile_open_at(red.to_string_lossy().into_owned()).unwrap();
+        let blue_review = store.capture_mobile_open_at(blue.to_string_lossy().into_owned()).unwrap();
+        let red_stage = cache.join("red");
+        let blue_stage = cache.join("blue");
+        let red_copy =
+            store.stage_mobile_drag_export(red_review.clone(), red_stage.to_string_lossy().into_owned(), true).unwrap();
+        let blue_copy =
+            store.stage_mobile_drag_export(blue_review, blue_stage.to_string_lossy().into_owned(), false).unwrap();
+        let red_saved = PathBuf::from(red_copy.path().unwrap());
+        let blue_saved = PathBuf::from(blue_copy.path().unwrap());
+        assert_eq!(fs::read(red_saved.join("layers/pixels")).unwrap(), b"red!");
+        assert_eq!(fs::read(blue_saved.join("layers/pixels")).unwrap(), b"blue");
+        assert_eq!(fs::read(red_saved.join("previous/keep")).unwrap(), b"red!");
+        assert!(!blue_saved.join("previous").exists());
+        assert!(!red_saved.join(MAKING).exists());
+        fs::rename(red.join(ARTWORK_FILE), base.join("old-red-document")).unwrap();
+        fs::write(red.join(ARTWORK_FILE), doc).unwrap();
+        fs::write(red.join("layers/pixels"), b"new!").unwrap();
+        let refused = cache.join("refused");
+        assert!(store.stage_mobile_drag_export(red_review, refused.to_string_lossy().into_owned(), true).is_none());
+        assert!(!refused.exists());
+        assert_eq!(fs::read(red_saved.join("layers/pixels")).unwrap(), b"red!");
+        assert_eq!(fs::read(red.join("layers/pixels")).unwrap(), b"new!");
+        // Retiring one exact offer cannot remove the other source's copy.
+        drop(red_copy);
+        assert!(!red_stage.exists());
+        assert_eq!(fs::read(blue_saved.join("layers/pixels")).unwrap(), b"blue");
+        drop(blue_copy);
+        assert!(!blue_stage.exists());
+    }
 
     #[test]
     fn mobile_reviewed_open_reads_the_held_document_and_refuses_replacement_before_and_after_header() {

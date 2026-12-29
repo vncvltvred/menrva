@@ -159,6 +159,8 @@ class ArtworkStore private constructor(val root: File, private val core: CoreArt
     fun reviewedArtwork(review: GalleryMobileOpen): Artwork = artwork(review.artwork())
     fun openReviewed(review: GalleryMobileOpen) = core.openMobileReviewed(review)
     fun reviewedOpenCurrent(review: GalleryMobileOpen) = core.mobileOpenCurrent(review)
+    internal fun stageDragExport(review: GalleryMobileOpen, destination: File, includeNative: Boolean) =
+        core.stageMobileDragExport(review, destination.path, includeNative)
 
     fun newFolder(at: File = root): File = File(core.newFolder(folder(at)))
 
