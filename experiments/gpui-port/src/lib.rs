@@ -13,3 +13,5 @@ pub mod canvas_adapter;
 
 #[cfg(feature = "core-adapter")]
 pub mod app_actions;
+
+pub mod command_palette_model;
