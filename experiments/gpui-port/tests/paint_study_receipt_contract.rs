@@ -160,7 +160,7 @@ fn cross_panel_same_stamp_and_turn_cannot_deliver_a_previous_client_receipt() ->
     let mut view = NativeViewport::new().map_err(detail)?;
     view.attach(Some(*binding)).map_err(detail)?;
     assert!(actions.attach(token, &session, CursorPolicy::Hidden));
-    let witness = view.publication_binding(token, &session).map_err(detail)?;
+    let witness = stage.publication_binding(&mut view).map_err(detail)?;
     let first = snapshot(&mut worker)?;
     assert!(first.canvas_made);
     assert!(!first.private_material);
