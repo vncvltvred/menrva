@@ -548,13 +548,27 @@ impl TimeLapse {
     /// Once this owner observed a failed recovery, reopen to obtain a new
     /// reconciled frame count, even if another object later fixes it.
     fn can_mutate_locked(&self) -> bool {
-        let blocked = self.state.lock().recovery_blocked;
-        if blocked || renumber::journal_pending(&self.dir) {
-            self.block_recovery();
-            false
-        } else {
-            true
+        self.mutation_admitted_locked(false)
+    }
+
+    fn mutation_admitted_locked(&self, recording_frame: bool) -> bool {
+        if self.state.lock().recovery_blocked {
+            return false;
         }
+        if !renumber::journal_pending(&self.dir) {
+            return true;
+        }
+        // A plain file at the recording directory cannot contain a journal.
+        // Report this obstruction as an ordinary failed frame, without writing
+        // anything or irreversibly blocking the active recorder. All other
+        // uncertainty (including inaccessible directories and symlinks) and
+        // all non-recording mutations retain the strict recovery guard.
+        if recording_frame && fs::symlink_metadata(&self.dir).is_ok_and(|m| m.is_file()) {
+            self.failed();
+        } else {
+            self.block_recovery();
+        }
+        false
     }
 }
 
@@ -638,18 +652,22 @@ impl TimeLapse {
         rgba.hash(&mut hasher);
         let hash = hasher.finish();
         let _noting = self.noting.lock();
-        if !self.can_mutate_locked() {
+        if !self.mutation_admitted_locked(true) {
             return false;
         }
         let mut st = self.state.lock();
         if st.last == Some(hash) {
             return false;
         }
-        st.last = Some(hash);
         // Hash the unmodified readback above, then reuse its allocation for premultiplied over white.
         let rgb = compact_owned_rgba::<true>(rgba);
         let Some(picture) = image::RgbImage::from_raw(width, height, rgb) else { return false };
-        self.keep(&mut st, picture)
+        if self.keep(&mut st, picture) {
+            st.last = Some(hash);
+            true
+        } else {
+            false
+        }
     }
 
     /// Takes a package's time-lapse `t` in: its settings and whether it records; then the app
@@ -2182,17 +2200,58 @@ pub(crate) mod tests {
         let blue = [0u8, 0, 255, 255].repeat(16);
         assert!(!t.record(red.clone(), 4, 4));
         assert!(t.take_problem().is_some(), "told");
+        assert!(t.recording(), "ordinary write failure is not unresolved recovery");
+        assert_eq!(t.count(), 0);
         assert!(!t.record(blue.clone(), 4, 4));
+        assert!(!t.record(red.clone(), 4, 4));
         assert_eq!(t.take_problem(), None, "once");
-        // room again: kept, and a later failure is told again
+        assert_eq!(fs::read(&dir).unwrap(), b"in the way");
+        // room again: the last attempted picture must be eligible to be kept,
+        // and a later failure is told again
         fs::remove_file(&dir).unwrap();
-        assert!(t.record(red, 4, 4));
+        assert!(t.record(red.clone(), 4, 4));
+        assert_eq!(t.count(), 1);
+        assert!(!t.record(red, 4, 4), "now the picture is actually kept");
         assert_eq!(t.take_problem(), None);
         fs::remove_dir_all(&dir).unwrap();
         fs::write(&dir, b"in the way").unwrap();
         assert!(!t.record(blue, 4, 4));
         assert!(t.take_problem().is_some(), "told again");
         let _ = fs::remove_file(&dir);
+        let _ = fs::remove_dir_all(&artwork);
+    }
+
+    #[test]
+    fn a_failed_frame_write_can_retry_the_same_picture_but_a_journal_blocks_recording() {
+        let artwork = std::env::temp_dir().join(format!("procraft-frame-retry-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&artwork);
+        let t = TimeLapse::new(artwork.to_string_lossy().into_owned());
+        let dir = artwork.join("timelapse");
+        fs::create_dir_all(&dir).unwrap();
+        let frame = t.frame_path(0);
+        // Refuse atomic publication after the JPEG was encoded; the output
+        // name is an actual directory, not a permissible replacement file.
+        fs::create_dir(&frame).unwrap();
+        let red = [255u8, 0, 0, 255].repeat(16);
+        assert!(!t.record(red.clone(), 4, 4));
+        assert_eq!(t.count(), 0);
+        assert!(t.take_problem().is_some());
+        assert!(frame.is_dir());
+        fs::remove_dir(&frame).unwrap();
+        assert!(t.record(red.clone(), 4, 4));
+        assert!(!t.record(red, 4, 4));
+        let saved = fs::read(&frame).unwrap();
+        let journal = dir.join(RENUMBERING);
+        fs::write(&journal, b"unfinished").unwrap();
+        assert!(!t.record([0u8, 0, 255, 255].repeat(16), 4, 4));
+        assert!(!t.recording());
+        assert_eq!(fs::read(&journal).unwrap(), b"unfinished");
+        assert_eq!(fs::read(&frame).unwrap(), saved);
+        // Even if someone externally removes the journal, the unreconciled
+        // owner must not resume on a stale frame count.
+        fs::remove_file(&journal).unwrap();
+        assert!(!t.record([0u8, 0, 255, 255].repeat(16), 4, 4));
+        assert_eq!(fs::read(&frame).unwrap(), saved);
         let _ = fs::remove_dir_all(&artwork);
     }
 
