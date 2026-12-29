@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Install the selected Menrva icon user-locally, without changing Papirus."""
-import argparse,os
+import argparse,os,tempfile
 from pathlib import Path
 def main():
  p=argparse.ArgumentParser(description=__doc__)
@@ -16,13 +16,25 @@ def main():
    files.append((target,data))
  if a.dry_run:
   print(*(str(f) for f,_ in files),sep="\n");return
- made=[]
- try:
-  for f,data in files:
-   f.parent.mkdir(parents=True,exist_ok=True)
-   with f.open("xb") as out:made.append(f);out.write(data)
- except OSError:
-  for f in made:f.unlink(missing_ok=True)
-  raise
- print(f"Installed {len(made)} Menrva SVGs. Select installed Papirus-Dark or Papirus-Light.")
+ installed=install_files(files)
+ print(f"Installed {installed} Menrva SVGs. Select installed Papirus-Dark or Papirus-Light.")
+
+def install_files(files):
+ # Publish each fully written icon with an atomic create-only hard link
+ # from a private sibling directory. A late failure must not unlink an
+ # earlier public pathname, which might now belong to another writer.
+ installed=0
+ for target,data in files:
+  target.parent.mkdir(parents=True,exist_ok=True)
+  with tempfile.TemporaryDirectory(prefix=".menrva-icon-",dir=target.parent) as private:
+   staged=Path(private)/"icon.svg"
+   with staged.open("xb") as out:
+    out.write(data)
+    out.flush()
+    os.fsync(out.fileno())
+   staged.chmod(0o644)
+   os.link(staged,target)
+  installed+=1
+ return installed
+
 if __name__=="__main__":main()
