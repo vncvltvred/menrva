@@ -325,6 +325,37 @@ fn row_block(geometry: Geometry, id: String, accessible: String, visual: RowVisu
     }
 }
 
+/// The shipped vector plugin's exact stored kind identity (manifest id plus
+/// layer_kinds key). This does not prove the plugin is installed or running,
+/// and a similarly named third-party kind is not that vector layer.
+const VECTOR_LAYER_KIND: &str = "io.github.artcraftandroid.vector-layers.vector";
+
+/// Current flat layer metadata only: no text contents, stroke items, shape
+/// attributes, font, pixels, or plugin calls. QuickShape is not a layer kind.
+/// Ordinary layers (even ones named "Vector" or "Shape") must not inherit
+/// capabilities inferred from their display name.
+fn selected_content_summary(row: &flat::LayerRow) -> Option<String> {
+    if !row.current || row.kind != flat::Kind::Paint {
+        return None;
+    }
+    Some(match (row.text, row.plugin_kind.as_deref(), row.filter.as_deref()) {
+        (false, None, None) => return None,
+        (true, None, None) => "Text data retained; text editor unavailable".into(),
+        (false, Some(kind), None) if kind == VECTOR_LAYER_KIND => {
+            format!("Vector layer (kind: {kind}); vector item editing unavailable")
+        }
+        (false, Some(kind), None) if !kind.is_empty() => {
+            format!("Plugin kind: {kind}; plugin item editing unavailable")
+        }
+        (false, Some(_), None) => "Plugin kind unnamed; plugin item editing unavailable".into(),
+        (false, None, Some(label)) if !label.is_empty() => {
+            format!("Filter: {label}; filter settings unavailable")
+        }
+        (false, None, Some(_)) => "Filter unnamed; filter settings unavailable".into(),
+        _ => "Multiple stored content types; content editing unavailable".into(),
+    })
+}
+
 fn opacity_step(value: f32, direction: i8) -> Option<f32> {
     if !value.is_finite() || !(0.0..=1.0).contains(&value) {
         return None;
@@ -348,6 +379,14 @@ fn flat_row(geometry: Geometry, namespace: &str, snap: &flat::Snapshot, row: fla
         row.label,
         RowVisual { level: row.level, expanded: row.expanded, checked: row.checked, data, blend: row.blend_label },
     );
+    if let Some(summary) = selected_content_summary(data) {
+        // Same original row, same control bank. Both the visual and
+        // accessible metadata survive display-only mounted projections.
+        block.details.push_str(" · ");
+        block.details.push_str(&summary);
+        block.accessible.push_str(", ");
+        block.accessible.push_str(&summary);
+    }
     let action = |suffix, title: &str, label: &str, action| {
         control(
             geometry,
@@ -1205,6 +1244,115 @@ mod tests {
         let again = &mut plan2.blocks[0].children;
         assert_eq!(stack[2].id, again[2].id);
         assert_eq!(control_by(&mut stack[2], "-select").id, control_by(&mut again[2], "-select").id);
+    }
+
+    #[test]
+    fn selected_data_layer_summary_is_detached_read_only_and_exact_kind_not_name() {
+        let source = ArtworkSpy::new();
+        let mut inspector = flat::Inspector::new(&source).unwrap();
+        let cases = [
+            (true, None, None, Some("Text data retained; text editor unavailable")),
+            (
+                false,
+                Some(VECTOR_LAYER_KIND),
+                None,
+                Some(
+                    "Vector layer (kind: io.github.artcraftandroid.vector-layers.vector); vector item editing unavailable",
+                ),
+            ),
+            (
+                false,
+                Some("org.example.vector"),
+                None,
+                Some("Plugin kind: org.example.vector; plugin item editing unavailable"),
+            ),
+            (false, None, Some("Film grain"), Some("Filter: Film grain; filter settings unavailable")),
+            (false, Some(""), None, Some("Plugin kind unnamed; plugin item editing unavailable")),
+            (false, None, Some(""), Some("Filter unnamed; filter settings unavailable")),
+            (true, Some(VECTOR_LAYER_KIND), None, Some("Multiple stored content types; content editing unavailable")),
+            // A display name alone is never evidence for a text, vector or
+            // shape data owner. The kind remains ordinary Paint.
+            (false, None, None, None),
+        ];
+        let mut retained = None;
+        for (text, kind, filter, expected) in cases {
+            let mut current = layer(1, "Text Vector Shape", flat::Kind::Paint, 0, None);
+            current.text = text;
+            current.plugin_kind = kind.map(str::to_owned);
+            current.filter = filter.map(str::to_owned);
+            let mut other = layer(2, "Same", flat::Kind::Paint, 0, None);
+            other.plugin_kind = Some(VECTOR_LAYER_KIND.into());
+            source.state.lock().unwrap().rows = vec![other, current];
+            inspector.refresh(flat::Context::Ready).unwrap();
+            let snapshot = inspector.shared_snapshot().unwrap();
+            assert!(!snapshot.model_unsupported());
+            let plan = artwork_view("dock", Geometry::new(264.0), &snapshot);
+            let visible = &plan.blocks[0].children;
+            let selected = visible.iter().find(|block| block.emphasis == Emphasis::Current).unwrap();
+            let unselected = visible.iter().find(|block| block.emphasis != Emphasis::Current).unwrap();
+            assert!(!unselected.details.contains("item editing"));
+            match expected {
+                Some(summary) => {
+                    assert!(selected.details.ends_with(summary), "{}", selected.details);
+                    assert!(selected.accessible.ends_with(summary));
+                    assert!(!selected.controls.iter().any(|c| {
+                        c.id.ends_with("-text-edit")
+                            || c.id.ends_with("-vector-edit")
+                            || c.id.ends_with("-shape-edit")
+                            || c.id.ends_with("-filter-edit")
+                    }));
+                    assert!(selected.controls.iter().any(|c| c.id.ends_with("-rename") && c.disabled.is_some()));
+                }
+                None => assert_eq!(selected.details, "Paint · 50% · Normal"),
+            }
+            // This is genuinely detached display metadata, not another
+            // control or reconstruction of an original action.
+            let mut passive = plan.mounted_visual();
+            let passive_row =
+                passive.blocks[0].children.iter_mut().find(|block| block.emphasis == Emphasis::Current).unwrap();
+            assert_eq!(passive_row.id, selected.id);
+            assert_eq!(passive_row.details, selected.details);
+            assert_eq!(passive_row.accessible, selected.accessible);
+            assert!(passive_row.controls.iter_mut().all(|control| control.take().is_none()));
+            if text && kind.is_none() {
+                retained = Some((snapshot, plan.mounted_visual()));
+            }
+        }
+        // Later owner publications do not rewrite a retained immutable
+        // snapshot or its projected selected-row summary.
+        let (original, mounted) = retained.unwrap();
+        let selected = original.rows().find(|row| row.data.current).unwrap();
+        assert!(selected.data.text);
+        let retained_row = mounted.blocks[0].children.iter().find(|b| b.emphasis == Emphasis::Current).unwrap();
+        assert!(retained_row.details.ends_with("Text data retained; text editor unavailable"));
+        assert_eq!(*source.calls.lock().unwrap(), 0);
+        assert!(source.requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn current_data_summary_is_absent_for_hidden_current_and_nonartwork() {
+        let source = ArtworkSpy::new();
+        let mut inspector = flat::Inspector::new(&source).unwrap();
+        {
+            let mut state = source.state.lock().unwrap();
+            state.rows[0].collapsed = true;
+            state.rows[1].picked = false;
+            state.rows[1].current = true;
+            state.rows[1].text = true;
+            state.rows[2].current = false;
+        }
+        let hidden = inspector.refresh(flat::Context::Ready).unwrap();
+        let plan = artwork_view("dock", Geometry::new(264.0), hidden);
+        assert!(plan.blocks[0].children.iter().all(|row| !row.details.contains("Text data retained")));
+        {
+            let mut state = source.state.lock().unwrap();
+            state.model = true;
+        }
+        let model = inspector.refresh(flat::Context::Ready).unwrap();
+        let plan = artwork_view("dock", Geometry::new(264.0), model);
+        assert!(plan.blocks[0].children.is_empty());
+        assert!(!plan.blocks[0].details.contains("Text data retained"));
+        assert_eq!(*source.calls.lock().unwrap(), 0);
     }
 
     fn sibling_rows() -> Vec<flat::LayerRow> {
