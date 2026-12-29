@@ -86,3 +86,5 @@ pub mod search_editor;
 
 #[cfg(feature = "core-adapter")]
 pub mod document_worker;
+
+pub mod dock_panel_host;
