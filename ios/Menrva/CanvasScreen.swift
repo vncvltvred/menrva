@@ -3,6 +3,14 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
+/// Background entry suspends the artwork's interactive resources once.
+/// Retrying the save after activation is only a persistence operation.
+enum CanvasBackgroundSaveEntry {
+    static func pauseIfInitial(again: Bool, pause: () -> Void) {
+        if !again { pause() }
+    }
+}
+
 /// The canvas filling the screen with the interface over it: the bar across the top and the side
 /// bar. The artwork is kept saved as it changes, as the app goes into the background, and as it
 /// is left.
@@ -1317,12 +1325,14 @@ final class CanvasViewController: UIViewController, UIPencilInteractionDelegate 
     /// at most. One that failed is tried `again` with the app back in front, and told only then.
     private func saveInBackground(again: Bool = false) {
         saveOnReturn = false
-        // An app that is ended in the background must retain the last accepted reference,
-        // not a late worker result which did not enter this save.
-        if !again { model.reference.cancelPictureImports() }
-        model.noteTime()
-        // away, the strokes' sound stops
-        StrokeSound.shared.follow(nil, on: false)
+        CanvasBackgroundSaveEntry.pauseIfInitial(again: again) {
+            // An app that is ended in the background must retain the last accepted reference,
+            // not a late worker result which did not enter this save.
+            self.model.reference.cancelPictureImports()
+            self.model.noteTime()
+            // away, the strokes' sound stops; a foreground retry must not stop it again
+            StrokeSound.shared.follow(nil, on: false)
+        }
         let model = model
         let session = model.session
         let dir = model.dir
