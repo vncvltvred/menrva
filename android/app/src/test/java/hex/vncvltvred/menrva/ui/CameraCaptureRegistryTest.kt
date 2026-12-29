@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.Application
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import androidx.activity.result.ActivityResultRegistry
 import androidx.activity.result.contract.ActivityResultContract
@@ -15,6 +16,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -80,11 +82,35 @@ class CameraCaptureRegistryTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val capture = CameraTempCapture.reserve(context.cacheDir)
         try {
-            for (suffix in listOf(".files", ".minishare")) {
-                val uri = FileProvider.getUriForFile(context, context.packageName + suffix, capture.file)
-                assertEquals(context.packageName + suffix, uri.authority)
-                assertEquals("camera-captures", uri.pathSegments.first())
-                assertEquals("photo.jpg", uri.lastPathSegment)
+            val outside = Files.createTempFile(context.cacheDir.toPath(), "not-a-capture-", ".jpg").toFile()
+            try {
+                val providers = listOf(
+                    ".files" to FileProvider::class.java.name,
+                    ".minishare" to hex.vncvltvred.menrva.mini.MiniShareProvider::class.java.name,
+                )
+                for ((suffix, expectedClass) in providers) {
+                    val authority = context.packageName + suffix
+                    val info = checkNotNull(context.packageManager.resolveContentProvider(authority, PackageManager.GET_META_DATA))
+                    assertEquals(authority, info.authority)
+                    assertEquals(expectedClass, info.name)
+                    assertTrue(info.enabled)
+                    assertFalse(info.exported)
+                    assertTrue(info.grantUriPermissions)
+                    // Android initializes manifest providers before application code calls getUriForFile.
+                    // Robolectric may reuse FileProvider's static authority cache across test-specific
+                    // cache directories; acquire the real provider so its attachInfo resets that cache.
+                    checkNotNull(context.contentResolver.acquireContentProviderClient(authority)).use {
+                        val uri = FileProvider.getUriForFile(context, authority, capture.file)
+                        assertEquals(authority, uri.authority)
+                        assertEquals("camera-captures", uri.pathSegments.first())
+                        assertEquals("photo.jpg", uri.lastPathSegment)
+                        assertThrows(IllegalArgumentException::class.java) {
+                            FileProvider.getUriForFile(context, authority, outside)
+                        }
+                    }
+                }
+            } finally {
+                outside.delete()
             }
         } finally {
             capture.release()
