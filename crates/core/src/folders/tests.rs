@@ -1033,7 +1033,7 @@ fn checked_app_document_import_never_captures_a_newer_original_revision_as_inten
 
 #[test]
 fn checked_app_document_import_refuses_same_revision_duplicate_gallery_ids() {
-    use craft_plugin_host::documents::{DocumentAccess, DocumentError, Naming};
+    use craft_plugin_host::documents::{DocumentAccess, Naming};
 
     for late in [false, true] {
         let app = App::bare(&format!("checked-duplicate-{late}"));
@@ -1496,14 +1496,22 @@ fn a_plugins_import_with_refused_gallery_order_keeps_both_published_artworks() {
     assert_eq!(folders.take_brought(), FolderBroughtIn { copies: 1, ..FolderBroughtIn::default() });
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ReceiptMode {
+    New,
+    Beside,
+    Replace,
+}
+
 /// An import that already published the artwork isn't a fresh failed import if the user moves it
 /// before its entry is reconstructed. All three placement routes report the actual publication.
 #[test]
 fn a_plugins_import_with_moved_published_artwork_returns_retained_receipt() {
+    use ReceiptMode::{Beside, New, Replace};
     use craft_plugin_host::documents::{DocumentAccess, DocumentError, Placing};
     EDITION.set(Edition::V2);
-    for mode in ["new", "beside", "replace"] {
-        let app = App::new(&format!("import-receipt-{mode}"), &[]);
+    for mode in [New, Beside, Replace] {
+        let app = App::new(&format!("import-receipt-{mode:?}"), &[]);
         let original = app.artwork("Original", [4, 5, 6, 255]);
         let anchor = app.artwork("Stack anchor", [7, 8, 9, 255]);
         let stack = app.store.stack(vec![anchor.to_string_lossy().into_owned()]);
@@ -1513,10 +1521,9 @@ fn a_plugins_import_with_moved_published_artwork_returns_retained_receipt() {
         std::fs::write(&package, &bytes).unwrap();
         let id = folder_name(&original);
         let placing = match mode {
-            "new" => Placing::New,
-            "beside" => Placing::Beside(&id),
-            "replace" => Placing::Replace(&id),
-            _ => unreachable!(),
+            New => Placing::New,
+            Beside => Placing::Beside(&id),
+            Replace => Placing::Replace(&id),
         };
         let folders = app.folders();
         let documents = crate::documents::AppDocuments { folders: &folders, open: None };
@@ -1544,17 +1551,16 @@ fn a_plugins_import_with_moved_published_artwork_returns_retained_receipt() {
         assert_eq!(kept.name, "Incoming");
         let stack_id = folder_name(Path::new(&stack));
         assert_eq!(kept.stack.as_deref(), Some(stack_id.as_str()));
-        assert_eq!(listed.len(), if mode == "replace" { 2 } else { 3 }, "{mode}");
-        assert_eq!(original.exists(), mode != "replace");
-        if mode != "replace" {
+        assert_eq!(listed.len(), if mode == Replace { 2 } else { 3 }, "{mode:?}");
+        assert_eq!(original.exists(), mode != Replace);
+        if mode != Replace {
             assert_eq!(artwork_colour(&original), [4, 5, 6, 255]);
         }
         assert_eq!(std::fs::read(package).unwrap(), bytes);
         let expected = match mode {
-            "new" => FolderBroughtIn { added: 1, ..FolderBroughtIn::default() },
-            "beside" => FolderBroughtIn { copies: 1, ..FolderBroughtIn::default() },
-            "replace" => FolderBroughtIn { updated: 1, ..FolderBroughtIn::default() },
-            _ => unreachable!(),
+            New => FolderBroughtIn { added: 1, ..FolderBroughtIn::default() },
+            Beside => FolderBroughtIn { copies: 1, ..FolderBroughtIn::default() },
+            Replace => FolderBroughtIn { updated: 1, ..FolderBroughtIn::default() },
         };
         assert_eq!(folders.take_brought(), expected);
     }
@@ -1564,10 +1570,11 @@ fn a_plugins_import_with_moved_published_artwork_returns_retained_receipt() {
 /// with the same change count. A completed publication is not an association with that occupant.
 #[test]
 fn a_plugins_import_with_substituted_published_artwork_returns_retained_receipt() {
+    use ReceiptMode::{Beside, New, Replace};
     use craft_plugin_host::documents::{DocumentAccess, DocumentError, Placing};
     EDITION.set(Edition::V2);
-    for (mode, before_placement) in [("new", false), ("beside", false), ("replace", false), ("replace", true)] {
-        let app = App::new(&format!("import-substituted-{mode}-{before_placement}"), &[]);
+    for (mode, before_placement) in [(New, false), (Beside, false), (Replace, false), (Replace, true)] {
+        let app = App::new(&format!("import-substituted-{mode:?}-{before_placement}"), &[]);
         // i18n: literal — synthetic fixture content.
         let original = app.artwork("Original", [4, 5, 6, 255]);
         let original_header = std::fs::read(original.join("artwork.json")).unwrap();
@@ -1587,10 +1594,9 @@ fn a_plugins_import_with_substituted_published_artwork_returns_retained_receipt(
         std::fs::write(&package, &bytes).unwrap();
         let id = folder_name(&original);
         let placing = match mode {
-            "new" => Placing::New,
-            "beside" => Placing::Beside(&id),
-            "replace" => Placing::Replace(&id),
-            _ => unreachable!(),
+            New => Placing::New,
+            Beside => Placing::Beside(&id),
+            Replace => Placing::Replace(&id),
         };
         let folders = app.folders();
         let documents = crate::documents::AppDocuments { folders: &folders, open: None };
@@ -1627,17 +1633,16 @@ fn a_plugins_import_with_substituted_published_artwork_returns_retained_receipt(
         assert_eq!(std::fs::read(occupant.join("foreign.keep")).unwrap().as_slice(), sentinel);
         assert_eq!(artwork_colour(&dest), [81, 82, 83, 255]);
         assert_eq!(artwork_colour(&occupant), [12, 13, 14, 255]);
-        assert_eq!(original.exists(), mode != "replace" || before_placement);
+        assert_eq!(original.exists(), mode != Replace || before_placement);
         if original.exists() {
             assert_eq!(std::fs::read(original.join("artwork.json")).unwrap(), original_header);
             assert_eq!(artwork_colour(&original), [4, 5, 6, 255]);
         }
         assert_eq!(std::fs::read(package).unwrap(), bytes);
         let expected = match (mode, before_placement) {
-            ("new", _) => FolderBroughtIn { added: 1, ..FolderBroughtIn::default() },
-            ("beside", _) | ("replace", true) => FolderBroughtIn { copies: 1, ..FolderBroughtIn::default() },
-            ("replace", false) => FolderBroughtIn { updated: 1, ..FolderBroughtIn::default() },
-            _ => unreachable!(),
+            (New, _) => FolderBroughtIn { added: 1, ..FolderBroughtIn::default() },
+            (Beside, _) | (Replace, true) => FolderBroughtIn { copies: 1, ..FolderBroughtIn::default() },
+            (Replace, false) => FolderBroughtIn { updated: 1, ..FolderBroughtIn::default() },
         };
         assert_eq!(folders.take_brought(), expected);
     }

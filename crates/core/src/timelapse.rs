@@ -565,7 +565,7 @@ fn compact_owned_rgba<const WHITE: bool>(mut rgba: Vec<u8>) -> Vec<u8> {
     let pixels = rgba.len() / 4;
     for i in 0..pixels {
         let from = i * 4;
-        let [r, g, b, a] = [rgba[from], rgba[from + 1], rgba[from + 2], rgba[from + 3]];
+        let Some(&[r, g, b, a]) = rgba.get(from..from + 4) else { break };
         let rgb = if WHITE {
             let under = 255 - u16::from(a);
             [r, g, b].map(|c| (u16::from(c) + under).min(255) as u8)
@@ -573,7 +573,8 @@ fn compact_owned_rgba<const WHITE: bool>(mut rgba: Vec<u8>) -> Vec<u8> {
             [r, g, b]
         };
         let to = i * 3;
-        rgba[to..to + 3].copy_from_slice(&rgb);
+        let Some(dst) = rgba.get_mut(to..to + 3) else { break };
+        dst.copy_from_slice(&rgb);
     }
     rgba.truncate(pixels * 3);
     rgba
@@ -1692,41 +1693,41 @@ pub(crate) fn mp4_frames(path: &Path) -> Option<Mp4> {
     mp4_frames_from(&mut file)
 }
 /// Same legacy header parser using a caller's already admitted opened file.
-fn mp4_frames_from(mut file: &mut fs::File) -> Option<Mp4> {
+fn mp4_frames_from(file: &mut fs::File) -> Option<Mp4> {
     let len = file.metadata().ok()?.len();
-    let moov = mp4_box(&mut file, 0, len, b"moov")?;
+    let moov = mp4_box(file, 0, len, b"moov")?;
     // the video track: the one whose handler is 'vide'
     let mut at = moov.0;
-    while let Some((start, end, kind)) = mp4_next(&mut file, at, moov.1) {
+    while let Some((start, end, kind)) = mp4_next(file, at, moov.1) {
         at = end;
         if &kind != b"trak" {
             continue;
         }
-        let mdia = mp4_box(&mut file, start, end, b"mdia")?;
-        let hdlr = mp4_box(&mut file, mdia.0, mdia.1, b"hdlr")?;
+        let mdia = mp4_box(file, start, end, b"mdia")?;
+        let hdlr = mp4_box(file, mdia.0, mdia.1, b"hdlr")?;
         let mut handler = [0u8; 4];
         file.seek(SeekFrom::Start(hdlr.0 + 8)).ok()?;
         file.read_exact(&mut handler).ok()?;
         if &handler != b"vide" {
             continue;
         }
-        let minf = mp4_box(&mut file, mdia.0, mdia.1, b"minf")?;
-        let stbl = mp4_box(&mut file, minf.0, minf.1, b"stbl")?;
-        let stsz = mp4_box(&mut file, stbl.0, stbl.1, b"stsz")?;
-        let frames = mp4_u32(&mut file, stsz.0 + 8)?;
+        let minf = mp4_box(file, mdia.0, mdia.1, b"minf")?;
+        let stbl = mp4_box(file, minf.0, minf.1, b"stbl")?;
+        let stsz = mp4_box(file, stbl.0, stbl.1, b"stsz")?;
+        let frames = mp4_u32(file, stsz.0 + 8)?;
         // the first sample description's name: hvc1 or hev1 for HEVC
-        let stsd = mp4_box(&mut file, stbl.0, stbl.1, b"stsd")?;
+        let stsd = mp4_box(file, stbl.0, stbl.1, b"stsd")?;
         let mut entry = [0u8; 4];
         file.seek(SeekFrom::Start(stsd.0 + 12)).ok()?;
         file.read_exact(&mut entry).ok()?;
         let hevc = &entry == b"hvc1" || &entry == b"hev1";
         // the track header's size, 16.16 fixed point, at its end
-        let tkhd = mp4_box(&mut file, start, end, b"tkhd")?;
+        let tkhd = mp4_box(file, start, end, b"tkhd")?;
         let mut version = [0u8; 1];
         file.seek(SeekFrom::Start(tkhd.0)).ok()?;
         file.read_exact(&mut version).ok()?;
         let size_at = tkhd.0 + if version[0] == 1 { 88 } else { 76 };
-        let (w, h) = (mp4_u32(&mut file, size_at)? >> 16, mp4_u32(&mut file, size_at + 4)? >> 16);
+        let (w, h) = (mp4_u32(file, size_at)? >> 16, mp4_u32(file, size_at + 4)? >> 16);
         return Some(Mp4 { frames, width: w, height: h, hevc });
     }
     None
@@ -2621,7 +2622,7 @@ pub(crate) mod tests {
             made += 1;
             plan = t.segment_made(p, pw, ph, true);
         }
-        cleanup::header_fixture_cleanup(&t);
+        cleanup::header_fixture_cleanup(t);
         made
     }
 

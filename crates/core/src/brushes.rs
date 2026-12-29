@@ -2122,7 +2122,8 @@ mod tests {
         let (retained, n) = super::stamp_picture(Some(long.clone()), TEXTURE_SIZE);
         assert_eq!((retained.as_deref(), n), (Some(long.as_slice()), TEXTURE_SIZE));
         let (retained, n) = super::stamp_picture(Some(long), TEXTURE_SIZE);
-        assert_eq!((retained.unwrap().as_ptr(), n), (pointer, TEXTURE_SIZE));
+        let retained = retained.unwrap();
+        assert_eq!((retained.as_ptr(), n), (pointer, TEXTURE_SIZE));
         assert_eq!(super::stamp_picture(Some(grey[..area - 1].to_vec()), TEXTURE_SIZE), (None, 0));
         assert_eq!(super::stamp_picture(None, TEXTURE_SIZE), (None, 0));
 

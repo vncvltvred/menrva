@@ -2228,6 +2228,7 @@ pub(crate) fn write_folder_choice(dir: &Path, id: &str, key: &str, choice: Optio
     .is_ok()
 }
 
+#[cfg(test)]
 /// Legacy loc/name paths, plus the current private receipt namespace (or the legacy path when
 /// there is no selection). Actual granting validates read_folder_choice, never this fallback.
 pub(crate) fn chosen_folder_paths(dir: &Path, id: &str, key: &str) -> (PathBuf, PathBuf, PathBuf) {

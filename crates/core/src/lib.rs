@@ -4097,6 +4097,7 @@ impl CanvasSession {
 pub(crate) const DEFAULT_NAME: &str = crate::message!("Untitled Artwork");
 
 impl CanvasSession {
+    #[cfg(test)]
     /// A session on `doc`, with saved pixels for its layers.
     pub(crate) fn with_document(
         doc: Document,

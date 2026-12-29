@@ -119,7 +119,7 @@ impl PreparedFinderRaster {
                 if cancelled() {
                     return Err(FinderPrepareError::Cancelled);
                 }
-                for (to, from) in to.chunks_exact_mut(4).zip(from.chunks_exact(4)) {
+                for (to, from) in to.as_chunks_mut::<4>().0.iter_mut().zip(from.as_chunks::<4>().0) {
                     if to[3] == 255 || from[3] == 0 {
                         continue;
                     }
@@ -140,7 +140,7 @@ impl PreparedFinderRaster {
                 if cancelled() {
                     return Err(FinderPrepareError::Cancelled);
                 }
-                for pixel in part.chunks_exact_mut(4) {
+                for pixel in part.as_chunks_mut::<4>().0 {
                     let alpha = pixel[3];
                     if alpha == 255 {
                         continue;
@@ -148,7 +148,7 @@ impl PreparedFinderRaster {
                     if !binary {
                         return Err(FinderPrepareError::Unsupported);
                     }
-                    for (channel, background) in pixel[..3].iter_mut().zip(doc.background) {
+                    for (channel, background) in pixel.iter_mut().take(3).zip(doc.background) {
                         if background == 1.0 {
                             // Premultiplied input guarantees this is <= 255.
                             *channel = channel.checked_add(255 - alpha).ok_or(FinderPrepareError::InvalidPixels)?;
@@ -297,7 +297,7 @@ impl FinderRasterPreparation<'_> {
             // boundaries, complete decode and native dimensions.
             let rgba = native_backup::strict_layer_png(&bytes, document.width(), document.height())
                 .map_err(|_| FinderPrepareError::InvalidPixels)?;
-            if rgba.chunks_exact(4).any(|p| p[0] > p[3] || p[1] > p[3] || p[2] > p[3]) {
+            if rgba.as_chunks::<4>().0.iter().any(|[r, g, b, a]| r > a || g > a || b > a) {
                 return Err(FinderPrepareError::InvalidPixels);
             }
             layers.push(PreparedFinderLayer { id: LayerId(id), rgba });
@@ -363,7 +363,7 @@ mod public_preview_tests {
             let actual = ready.public_preview(&|| false).unwrap();
             assert_eq!((actual.width, actual.height), (2, 3));
             assert_eq!(actual, FinderPublicPreview { width, height, rgba });
-            assert!(!actual.rgba.chunks_exact(4).any(|p| p == [255, 0, 255, 255]));
+            assert!(!actual.rgba.as_chunks::<4>().0.contains(&[255, 0, 255, 255]));
         }
         println!("FINDER_PUBLIC_PREVIEW_NATIVE_EXACT_EXECUTED");
     }

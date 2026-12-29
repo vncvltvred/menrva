@@ -1144,7 +1144,7 @@ impl State {
 /// plugin's existing closed-path scale (18% of path length), not a pixel threshold.
 fn open_round_stroke(line: &[Vec2]) -> bool {
     let (Some(first), Some(last)) = (line.first(), line.last()) else { return false };
-    let length: f32 = line.windows(2).map(|w| w[0].distance(w[1])).sum();
+    let length: f32 = line.array_windows().map(|[a, b]| a.distance(*b)).sum();
     length.is_finite() && length > 0.0 && first.distance(*last) > 0.18 * length
 }
 

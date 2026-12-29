@@ -1227,12 +1227,13 @@ impl CanvasSession {
         if brush == 0 || st.brush_id(at) != brush || st.brush_place(brush) != Some(at) {
             return false;
         }
-        if !st.library.get(at.0).and_then(|set| set.brushes.get(at.1)).is_some_and(|b| b.secondary.is_some()) {
+        let Some(target) = st.library.get_mut(at.0).and_then(|set| set.brushes.get_mut(at.1)) else { return false };
+        if target.secondary.is_none() {
             return false;
         }
         let Some((_, before)) = st.studio.take() else { return false };
         st.studio_second = false;
-        keep_studio_thumbnail(&mut st.library[at.0].brushes[at.1], before);
+        keep_studio_thumbnail(target, before);
         let changed = st.uncombine_brush(at);
         self.shared.desk_seen(st);
         changed

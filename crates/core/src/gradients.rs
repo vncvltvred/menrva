@@ -305,10 +305,10 @@ impl Gradients {
             // Another library may have repaired it while we waited.
             // Set aside only the actually re-observed damaged source.
             kept = storage::read_soon(|| read_file(&file));
-            if kept.as_ref().is_err_and(|why| *why == Unread::Damaged) {
-                if let Err(e) = lock.verify().and_then(|()| keep_damaged_gradient(&file)) {
-                    log::warn!("keeping unreadable gradients: {e}");
-                }
+            if kept.as_ref().is_err_and(|why| *why == Unread::Damaged)
+                && let Err(e) = lock.verify().and_then(|()| keep_damaged_gradient(&file))
+            {
+                log::warn!("keeping unreadable gradients: {e}");
             }
         }
         let kept = kept.unwrap_or_else(|_| ours());
@@ -736,10 +736,10 @@ fn write_gradient_file(file: &Path, lock: &GradientWriterLock, text: String) -> 
         .verify()
         .and_then(|()| payload.verify())
         .and_then(|()| std::fs::rename(&tmp, file).map_err(storage::noted));
-    if result.is_err() {
-        if let Err(e) = payload.discard() {
-            log::warn!("leaving changed gradient temporary alone: {e}");
-        }
+    if result.is_err()
+        && let Err(e) = payload.discard()
+    {
+        log::warn!("leaving changed gradient temporary alone: {e}");
     }
     result
 }

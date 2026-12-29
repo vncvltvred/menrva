@@ -848,7 +848,7 @@ fn gallery_import_refuses_unadmitted_provider_failure_or_substituted_private_dir
                 assert!(std::fs::symlink_metadata(&target).unwrap().file_type().is_symlink());
                 assert_eq!(std::fs::read(target).unwrap(), IMPORT_SOURCE);
             }
-            ReadStage::Complete => unreachable!(),
+            ReadStage::Complete => panic!("completed imports are not refusal cases"),
         }
     }
 }

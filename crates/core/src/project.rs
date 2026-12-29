@@ -810,10 +810,12 @@ impl PixelsHashStream {
     }
     fn add(&mut self, mut bytes: &[u8]) {
         if self.used != 0 {
-            let take = (8 - self.used).min(bytes.len());
-            self.tail[self.used..self.used + take].copy_from_slice(&bytes[..take]);
-            self.used += take;
-            bytes = &bytes[take..];
+            let mut input = bytes.iter();
+            for (slot, &byte) in self.tail.iter_mut().skip(self.used).zip(input.by_ref()) {
+                *slot = byte;
+                self.used += 1;
+            }
+            bytes = input.as_slice();
             if self.used < 8 {
                 return;
             }
@@ -825,13 +827,17 @@ impl PixelsHashStream {
         for w in words {
             self.word(u64::from_le_bytes(*w));
         }
-        self.tail[..rest.len()].copy_from_slice(rest);
+        for (slot, &byte) in self.tail.iter_mut().zip(rest) {
+            *slot = byte;
+        }
         self.used = rest.len();
     }
     fn zeros(&mut self, mut bytes: usize) {
         if self.used != 0 {
             let take = (8 - self.used).min(bytes);
-            self.tail[self.used..self.used + take].fill(0);
+            for slot in self.tail.iter_mut().skip(self.used).take(take) {
+                *slot = 0;
+            }
             self.used += take;
             bytes -= take;
             if self.used < 8 {
@@ -846,10 +852,10 @@ impl PixelsHashStream {
             self.word(0);
         }
         self.used = bytes % 8;
-        self.tail[..self.used].fill(0);
+        self.tail = [0; 8];
     }
     fn finish(self) -> u64 {
-        self.tail[..self.used].iter().fold(self.h, |h, &b| (h ^ u64::from(b)).wrapping_mul(PIXELS_HASH_PRIME))
+        self.tail.iter().take(self.used).fold(self.h, |h, &b| (h ^ u64::from(b)).wrapping_mul(PIXELS_HASH_PRIME))
     }
 }
 
@@ -1625,9 +1631,18 @@ impl CanvasSession {
                 let result = session.save_if_idle_with(&mut saved, &dir, Some(since + AUTOSAVE_OVERDUE));
                 #[cfg(test)]
                 session.shared.counts.saver_at("the time to pass that it leaves after a look");
+                // Only a whole save in this folder can acknowledge edits. A missing
+                // receipt follows the same notice and retry path as a failed write.
+                let result = result.and_then(|timing| {
+                    let Some(took) = timing else { return Ok(None) };
+                    let edits = saved
+                        .kept_at(Path::new(&dir))
+                        .ok_or_else(|| file_error(crate::message!("saving"), std::io::ErrorKind::InvalidData))?;
+                    Ok(Some((took, edits)))
+                });
                 match &result {
                     // (what was painted since its snapshot is unsaved from then)
-                    Ok(Some(took)) => {
+                    Ok(Some((took, _))) => {
                         pressed = overdue;
                         let snapshot = std::time::Instant::now().checked_sub(took.writing).unwrap_or(started);
                         due = (session.edits_saved() != Some(session.edits())).then_some(snapshot);
@@ -1644,10 +1659,10 @@ impl CanvasSession {
                     continue;
                 }
                 match result {
-                    Ok(Some(took)) => {
+                    Ok(Some((took, edits))) => {
                         // Use the revision captured by the successful snapshot, never the
                         // pre-read look. An edit during writing stays scheduled without a frame.
-                        kept = saved.kept_at(Path::new(&dir)).expect("a complete save receipt");
+                        kept = edits;
                         session.autosave_worked();
                         unsaved = (session.edits() != kept).then_some(again);
                         // one that slowed the painting, a longer wait before the next
@@ -2643,7 +2658,7 @@ fn write_artwork(
         // A stale hash would let a retry skip a layer undone to its old bytes even
         // though its disk file now holds the failed snapshot's new bytes. Forget
         // only owners whose exact destination the OS reported successfully renamed.
-        invalidate_published_hashes(saved, staged[..published].iter().map(|file| file.owner));
+        invalidate_published_hashes(saved, staged.iter().take(published).map(|file| file.owner));
         for file in staged.into_iter().skip(published) {
             file.tmp.release();
         }
@@ -2867,12 +2882,12 @@ fn read_saved_reference_picture(path: PathBuf) -> (Option<Arc<Vec<u8>>>, Option<
             return (None, Some(path));
         }
     };
-    let read = (|| -> std::io::Result<Vec<u8>> {
+    fn read(path: &Path, length: u64) -> std::io::Result<Vec<u8>> {
         #[cfg(test)]
-        recovery_read_hook::reading(&path)?;
-        native_backup::read_exact_file(&path, before.len()).map_err(std::io::Error::other)
-    })();
-    match read {
+        recovery_read_hook::reading(path)?;
+        native_backup::read_exact_file(path, length).map_err(std::io::Error::other)
+    }
+    match read(&path, before.len()) {
         Ok(bytes) => (Some(Arc::new(bytes)), None),
         Err(e) => {
             log::warn!("keeping unavailable reference picture {}: {e}", path.display());
@@ -4942,7 +4957,7 @@ fn first_save_reference_inventory(
             native_backup::verify_first_save_reference(&to, member.size, member.sha256)
                 .map_err(std::io::Error::other)?;
         }
-        references[slot] = Some(member);
+        *references.get_mut(slot).ok_or_else(invalid)? = Some(member);
     }
     for (slot, member) in references.iter().enumerate() {
         if member.is_none() {
@@ -5221,7 +5236,7 @@ mod artwork_stage_tests {
             .map(|entry| entry.unwrap().path())
             .filter(|p| p.file_name().and_then(|n| n.to_str()).and_then(staged_for).is_some())
             .collect();
-        assert_eq!(left, [substitute.clone()]);
+        assert_eq!(left, std::slice::from_ref(&substitute));
         changed.save(path.clone()).unwrap();
         assert_eq!(changed.edits_saved(), Some(changed.edits()));
         assert_eq!(layer_png(&fs::read(&layer).unwrap(), 8, 8).unwrap(), new);
@@ -5908,6 +5923,7 @@ fn layer_file_bytes(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, Mob
 /// `hash`, their [`pixels_hash`] as they were to be written: one that doesn't hold them exactly
 /// (written wrong by the storage, or by the packing) fails, and so does the save, which then puts
 /// none of its files in place: the layer's file from the last save stays as it was (#485).
+#[cfg(test)]
 pub(crate) fn write_layer_checked(
     path: &Path,
     width: u32,
@@ -7063,7 +7079,7 @@ mod material_projection_save_tests {
             // result. Physical stock and opaque/visible bytes are actual GPU
             // transactions. Kind4 uses the canonical local-standard palette.
             let mut raw = vec![[0, 0, 0, 255].repeat(16); 7];
-            for q in raw[0].chunks_exact_mut(4) {
+            for q in raw[0].as_chunks_mut::<4>().0 {
                 q[0] = n;
             }
             let shown = [n * 10, 20, 10, 255].repeat(16);

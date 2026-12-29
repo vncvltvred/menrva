@@ -7166,7 +7166,9 @@ fn actual_selection_copy_capacity_and_destination_proof_preserve_redo_and_exact_
     assert!(!copied.0.has_room(1));
     let expected = available
         .5
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .zip(&available.3.as_ref().unwrap().data)
         .flat_map(|(px, &m)| px.iter().map(move |&v| ((u16::from(v) * u16::from(m) + 127) / 255) as u8))
         .collect::<Vec<_>>();
@@ -7175,7 +7177,7 @@ fn actual_selection_copy_capacity_and_destination_proof_preserve_redo_and_exact_
         st.flush();
         st.canvas.as_ref().unwrap().read_layer(st.gpu.as_ref().unwrap(), menrva_engine::document::LayerId(id)).unwrap()
     };
-    assert!(expected.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255));
+    assert!(expected.as_chunks::<4>().0.iter().any(|&[_, _, _, a]| a > 0 && a < 255));
     assert_eq!(actual(), expected);
     assert!(s.undo().is_some());
     let restored = snap();
@@ -15255,20 +15257,20 @@ fn procedural_tip_native_studio_preview_and_actual_selected_canvas_mark() {
         assert_eq!(s.studio_source_picture(Shape), mask);
         // Genuine native studio renderer, not the workshop's grayscale tip image.
         let preview = s.studio_preview(530, 162).expect("native Studio sample").rgba;
-        assert!(preview.chunks_exact(4).filter(|p| p[3] > 0).count() > 50);
+        assert!(preview.as_chunks::<4>().0.iter().filter(|&&[_, _, _, a]| a > 0).count() > 50);
         previews.push(preview);
         s.studio_end(true);
         let layer = s.add_layer();
         s.stroke_begin(PointerKind::Finger, vec![sample(128.0, 128.0, 100.0 * i as f64)]);
         s.stroke_end(vec![]);
         let rgba = s.shared.lock().layer_pixels(menrva_engine::document::LayerId(layer)).unwrap();
-        let alpha: Vec<_> = rgba.chunks_exact(4).map(|p| p[3]).collect();
+        let alpha: Vec<_> = rgba.as_chunks::<4>().0.iter().map(|&[_, _, _, a]| a).collect();
         let covered = alpha.iter().filter(|&&a| a > 32).count();
         assert!(covered > 20, "actual admitted selected mark: {family:?}, {covered}");
         assert_eq!(alpha[0], 0);
         println!(
             "actual procedural tip {family:?}: {covered} canvas alpha>32; {} native Studio preview alpha>0",
-            previews.last().unwrap().chunks_exact(4).filter(|p| p[3] > 0).count()
+            previews.last().unwrap().as_chunks::<4>().0.iter().filter(|&&[_, _, _, a]| a > 0).count()
         );
         marks.push(alpha);
     }
@@ -15340,11 +15342,16 @@ fn issue_64_round_pen_reported_three_sample_taps_eleven_sample_dabs_and_library_
         draw(160.0, 276.0, 0.0, 3, 1.0, at);
         let rgba = s.shared.lock().layer_pixels(id).expect("actual committed native paint");
         let total = |lo: usize, hi: usize| {
-            rgba[(lo * 320 * 4)..(hi * 320 * 4)].chunks_exact(4).map(|p| u64::from(p[3])).sum::<u64>()
+            rgba[(lo * 320 * 4)..(hi * 320 * 4)]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&[_, _, _, a]| u64::from(a))
+                .sum::<u64>()
         };
         let sums = [total(0, 72), total(72, 152), total(152, 236)];
         let full = rgba[(236 * 320 * 4)..].to_vec();
-        assert!(sums.iter().all(|&n| n > 0) && full.chunks_exact(4).any(|p| p[3] > 0));
+        assert!(sums.iter().all(|&n| n > 0) && full.as_chunks::<4>().0.iter().any(|&[_, _, _, a]| a > 0));
         assert!(s.delete_layer(id.0), "leave one ordinary active layer");
         (sums, full)
     };
@@ -15414,8 +15421,8 @@ fn stroke_lab_actual_studio_original_current_gpu_trace_and_nonmutation() {
     let before = s.studio_stroke_lab(Scenario::Uniform, 32).expect("actual paired native preview");
     assert!(before.same_final_stamps);
     assert_eq!(before.original.dabs, before.current.dabs);
-    assert!(before.original.image.rgba.chunks_exact(4).filter(|p| p[3] > 0).count() > 50);
-    assert!(before.current.image.rgba.chunks_exact(4).filter(|p| p[3] > 0).count() > 50);
+    assert!(before.original.image.rgba.as_chunks::<4>().0.iter().filter(|&&[_, _, _, a]| a > 0).count() > 50);
+    assert!(before.current.image.rgba.as_chunks::<4>().0.iter().filter(|&&[_, _, _, a]| a > 0).count() > 50);
     assert_eq!(s.saved_brush_library(), library);
     let doc_before = s.shared.lock().doc.clone();
     s.set_studio_setting("spacing".into(), 0.9);
@@ -19740,7 +19747,7 @@ fn explicit_memory_trim_releases_dormant_full_native_sources_not_paint() {
         c.end_stroke();
         c.render_finished(g, &mut st.doc);
         let pixels = c.read_layer(g, id).unwrap();
-        assert!(pixels.chunks_exact(4).any(|p| p[3] > 0));
+        assert!(pixels.as_chunks::<4>().0.iter().any(|&[_, _, _, a]| a > 0));
         (id, pixels, c.full_image_bytes(), c.steps_made())
     };
     assert!(bytes > 0);

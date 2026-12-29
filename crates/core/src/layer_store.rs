@@ -253,25 +253,17 @@ pub(crate) fn decode(bytes: &[u8], (width, height): (u32, u32)) -> Option<Opened
     if material && (!at.is_empty() || !menrva_gpu::valid_oil_material_planes(&planes, material_extent(w, h)?)) {
         return None;
     }
-    if kind == menrva_gpu::STORE_OIL_RELIEF {
-        if !at.is_empty()
+    if kind == menrva_gpu::STORE_OIL_RELIEF
+        && (!at.is_empty()
             || u64::from(width) * u64::from(height) > 2048 * 2048
-            || planes.get(1).is_none_or(|p| {
-                p.chunks_exact(4).any(|q| {
-                    let [r, g, b, a] = q else {
-                        return true;
-                    };
-                    r != a || g != a || b != a
-                })
-            })
-        {
-            return None;
-        }
+            || planes.get(1).is_none_or(|p| p.as_chunks::<4>().0.iter().any(|&[r, g, b, a]| [r, g, b] != [a; 3])))
+    {
+        return None;
     }
-    if let Some((owner, b)) = bound_owner.zip(binding.as_ref()) {
-        if !typed_cohort(owner, (width, height), b, &planes) {
-            return None;
-        }
+    if let Some((owner, b)) = bound_owner.zip(binding.as_ref())
+        && !typed_cohort(owner, (width, height), b, &planes)
+    {
+        return None;
     }
     Some(OpenedStore { kind, layer_hash, planes, bound_owner, material: binding })
 }

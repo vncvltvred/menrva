@@ -218,13 +218,15 @@ fn read_pinned(
     while bytes.len() < len {
         check_cancel(cancelled)?;
         let take = chunk.len().min(len - bytes.len());
-        let n = reader.read(&mut chunk[..take]).map_err(|_| ReadFailure::Refused)?;
+        let buffer = chunk.get_mut(..take).ok_or(ReadFailure::Refused)?;
+        let n = reader.read(buffer).map_err(|_| ReadFailure::Refused)?;
         if n == 0 {
             return Err(ReadFailure::Refused);
         }
+        let read = buffer.get(..n).ok_or(ReadFailure::Refused)?;
         *remaining -= n;
-        hash.update(&chunk[..n]);
-        bytes.extend_from_slice(&chunk[..n]);
+        hash.update(read);
+        bytes.extend_from_slice(read);
     }
     // Validate both the open inode and the entry currently at this name.
     // A non-cooperating concurrent writer can still change the file afterwards;
@@ -320,7 +322,7 @@ impl FinderRow {
 
     /// Display axes after the saved quarter-turns (not an arbitrary rotate-to-fit).
     pub fn saved_dimensions(&self) -> (u32, u32) {
-        if self.turns % 2 == 0 { (self.width, self.height) } else { (self.height, self.width) }
+        if self.turns.is_multiple_of(2) { (self.width, self.height) } else { (self.height, self.width) }
     }
 
     fn sort_title(&self) -> &str {
@@ -367,7 +369,7 @@ fn query_row_mask(row: &FinderRow, stack: &str, words: &[&str], explain: bool) -
         let i = combined.trailing_zeros() as usize;
         let bit = 1u32 << i;
         combined &= !bit;
-        let word = words[i];
+        let &word = words.get(i)?;
         if !contains(display, word, 1) && !contains(stack, word, 2) {
             exclusive |= bit;
         }
@@ -496,7 +498,7 @@ impl FinderSavedNameMatches {
             return None;
         }
         let at = self.masks.binary_search_by_key(&row, |&(i, _)| i).ok()?;
-        Some(FinderSavedNameTerms { words: &self.words, mask: self.masks[at].1 })
+        Some(FinderSavedNameTerms { words: &self.words, mask: self.masks.get(at)?.1 })
     }
 }
 
@@ -942,10 +944,10 @@ impl FinderIndex {
             FinderSort::GalleryOrder => {}
             // Scan order is ascending row index. Break ties explicitly to retain the
             // snapshot's Gallery order without allocating a stable-sort buffer.
-            FinderSort::MostRecent => matches.sort_unstable_by_key(|&i| (Reverse(self.rows[i].modified_ms), i)),
-            FinderSort::Title => matches.sort_unstable_by(|&a, &b| {
-                self.rows[a].sort_title().cmp(self.rows[b].sort_title()).then_with(|| a.cmp(&b))
-            }),
+            FinderSort::MostRecent => {
+                matches.sort_unstable_by_key(|&i| (Reverse(self.rows.get(i).map(|row| row.modified_ms)), i))
+            }
+            FinderSort::Title => matches.sort_unstable_by_key(|&i| (self.rows.get(i).map(FinderRow::sort_title), i)),
         }
         // The sort is bounded by MAX_ROWS. If ownership
         // changed during it, discard the entire result rather than publishing it.
@@ -1079,13 +1081,15 @@ impl FinderWorker {
             loop {
                 let (generation, root) = {
                     let mut slots = runner.slots.lock().unwrap_or_else(|p| p.into_inner());
-                    while !slots.stopped && slots.pending.is_none() {
+                    loop {
+                        if slots.stopped {
+                            return;
+                        }
+                        if let Some(request) = slots.pending.take() {
+                            break request;
+                        }
                         slots = runner.work.wait(slots).unwrap_or_else(|p| p.into_inner());
                     }
-                    if slots.stopped {
-                        break;
-                    }
-                    slots.pending.take().expect("pending finder request")
                 };
                 let cancelled = || runner.generation.load(Ordering::Acquire) != generation;
                 let result = FinderIndex::capture(root, cancelled).map(|mut index| {
