@@ -274,6 +274,87 @@ fn brush_studio_owns_the_session_until_explicit_end() -> Result<(), Error> {
 }
 
 #[test]
+fn deselect_rejects_foreign_sources_and_an_unbound_canvas() -> Result<(), Error> {
+    let scratch = Scratch::create()?;
+    let mut doc = scratch.fixture()?;
+    let token = doc.token().ok_or(Reject::Detached)?;
+    let stamp = doc.snapshot(token)?.stamp;
+    let other = CanvasSession::new(24, 18);
+    let ready = |_: &CanvasSession| Ok((HostWork::Settled, selection::Mode::Unknown));
+    assert!(matches!(doc.deselect(stamp, &Arc::downgrade(&other), ready), Err(Error::Dispatch(Reject::Stale))));
+    let source = doc.frame_source(token)?;
+    assert!(matches!(doc.deselect(stamp, &source, ready), Err(Error::CanvasNotReady)));
+    assert_eq!(doc.snapshot(token)?.stamp, stamp);
+    Ok(())
+}
+
+#[cfg(feature = "native-viewport")]
+#[test]
+#[ignore = "requires an editable GPU and the serial qualification slot"]
+fn deselect_spends_the_review_once_and_keeps_uncertain_writes_terminal() -> Result<(), Error> {
+    use menrva_core::{SelectKind, SelectTouch, SelectionJoin};
+    let scratch = Scratch::create()?;
+    let mut doc = scratch.fixture()?;
+    let token = doc.token().ok_or(Reject::Detached)?;
+    let s = Arc::clone(&doc.get(token)?.session);
+    let source = Arc::downgrade(&s);
+    let ready = |_: &CanvasSession| Ok((HostWork::Settled, selection::Mode::Unknown));
+    s.use_gpu(menrva_gpu::Gpu::headless().map_err(|_| Error::CanvasNotReady)?);
+    s.show_in(240, 180);
+    s.set_display_scale(1.);
+    s.fit_view();
+    assert!(s.canvas_thumbnail(24).is_some());
+    assert!(!s.has_selection());
+    // Fixture setup only. N3's direct_selection_contract covers asymmetric
+    // layer coverage, exact restored mask bytes and unchanged layer pixels.
+    s.select_invert();
+    assert!(s.has_selection());
+    let before = doc.snapshot(token)?;
+    assert!(matches!(
+        doc.deselect(before.stamp, &source, |_| Ok((HostWork::Outstanding, selection::Mode::Unknown))),
+        Err(Error::Busy)
+    ));
+    assert!(matches!(
+        doc.deselect(before.stamp, &source, |_| Ok((HostWork::Settled, selection::Mode::ContinueFill))),
+        Err(Error::Busy)
+    ));
+    s.set_touch_selecting(Some(SelectTouch { kind: SelectKind::Freehand, join: SelectionJoin::Add, threshold: 0.5 }));
+    assert!(s.select_hover_mark());
+    let open = doc.snapshot(token)?.stamp;
+    assert!(matches!(doc.deselect(open, &source, ready), Err(Error::Busy)));
+    s.set_touch_selecting(None);
+    assert!(!s.select_hover_mark());
+    assert!(s.has_selection());
+    let reviewed = doc.snapshot(token)?;
+    let receipt = doc.deselect(reviewed.stamp, &source, ready)?;
+    assert_eq!(receipt.before, reviewed.stamp);
+    let DeselectOutcome::Cleared(fresh) = receipt.outcome else { return Err(Error::HistoryUnavailable) };
+    assert_eq!(receipt.after, fresh.stamp);
+    assert_eq!(fresh.revision, reviewed.revision.checked_add(1).ok_or(Reject::Exhausted)?);
+    assert!(!s.has_selection());
+    assert!(matches!(doc.deselect(reviewed.stamp, &source, ready), Err(Error::StaleReview)));
+    assert!(matches!(doc.deselect(fresh.stamp, &source, ready), Err(Error::NoSelection)));
+    let undo = doc.history(fresh.stamp, History::Undo)?;
+    assert!(s.has_selection());
+    let redo = doc.history(undo.after, History::Redo)?;
+    assert!(!s.has_selection());
+    let restored = doc.history(redo.after, History::Undo)?;
+    assert!(s.has_selection());
+    // Withdraw readiness precisely after the core mask was changed.
+    let lost = doc.deselect(restored.after, &source, |current| {
+        if current.has_selection() { ready(current) } else { Err(Reject::Stale) }
+    })?;
+    assert!(matches!(lost.outcome, DeselectOutcome::Unconfirmed));
+    assert!(!s.has_selection());
+    assert_ne!(lost.after, restored.after);
+    assert!(matches!(doc.deselect(restored.after, &source, ready), Err(Error::StaleReview)));
+    drop(s);
+    let reviewed = retire(&mut doc, token)?;
+    assert_eq!(doc.commit(reviewed, Leave::DiscardReviewedChanges, Next::Close, HostWork::Settled)?, None);
+    Ok(())
+}
+
+#[test]
 fn handoff_refuses_each_independent_busy_reason() -> Result<(), Error> {
     let ready = Busy {
         queued: (0, 0),

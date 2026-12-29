@@ -15,8 +15,8 @@ use crate::{
     app_actions::{AppActionHost, AppActionSink, Blocked, DirectCoreOnly, Drain},
     dispatch::{Progress, Refused, Reject, Request, SessionToken},
     document_session::{
-        DocumentSession, Error, History, HistoryRequest, HostWork, Leave, Next, PackageCopy, PackageReceipt, Save,
-        SaveResult, Snapshot, Stamp, Start,
+        DeselectOutcome, DeselectReceipt, DocumentSession, Error, History, HistoryRequest, HostWork, Leave, Next,
+        PackageCopy, PackageReceipt, Save, SaveResult, Snapshot, Stamp, Start,
     },
     layers_panel as flat, paint_study_worker as study,
     selection_tool_focus::worker as wand,
@@ -291,6 +291,8 @@ pub enum Command<J> {
     /// Context::Ready is supplied only after verifying UI work and editors.
     Layers(Stamp, flat::Context),
     PaintStudy(Box<study::Request>, PaintPermit),
+    /// Reviewed closed-tool selection.deselect. Neither a toggle nor a touch action.
+    Deselect(Stamp, PaintPermit),
     WandOptions(Stamp, PaintPermit),
     SetWandOptions(Box<selection::Accepted<Stamp>>, PaintPermit),
     LayerAction(Stamp, flat::Request, flat::Context),
@@ -318,6 +320,7 @@ pub enum Event<J, D> {
     Opened(SessionToken),
     Snapshot(Box<Snapshot>),
     PaintStudy(Box<study::Reply>),
+    Deselected(DeselectReceipt),
     WandOptions(selection::Observation<Stamp>),
     WandResult {
         terminal: wand::Terminal,
@@ -427,6 +430,15 @@ impl<H: WorkerHost> Owner<H> {
                 }
             }
             Command::Snapshot => Ok(Event::Snapshot(Box::new(doc.ok_or(Reject::Detached)?.snapshot(attached()?)?))),
+            Command::Deselect(stamp, permit) => {
+                let token = attached()?;
+                let host = self.sink.as_mut().ok_or(Reject::Detached)?.host_mut();
+                let receipt = doc.ok_or(Reject::Detached)?.deselect(stamp, &permit.source, |session| {
+                    permit.check(token, Some(host.work()))?;
+                    Ok((permit.work, host.selection_mode(token, session)))
+                })?;
+                Ok(Event::Deselected(receipt))
+            }
             Command::WandOptions(stamp, permit) => {
                 let host = wand_host(&mut self.sink, attached()?, &permit)?;
                 let observed = doc.ok_or(Reject::Detached)?.wand_options(stamp, &permit.source, &host)?;
@@ -527,9 +539,10 @@ fn bind<'a, H: WorkerHost>(
 impl<J> Command<J> {
     fn publication_origin(&self) -> Option<&PublicationOrigin> {
         match self {
-            Self::PaintStudy(_, permit) | Self::WandOptions(_, permit) | Self::SetWandOptions(_, permit) => {
-                Some(&permit.origin)
-            }
+            Self::Deselect(_, permit)
+            | Self::PaintStudy(_, permit)
+            | Self::WandOptions(_, permit)
+            | Self::SetWandOptions(_, permit) => Some(&permit.origin),
             _ => None,
         }
     }
@@ -582,6 +595,11 @@ impl<J: Send + 'static, D: Send + 'static> DocumentWorker<J, D> {
         if ticket != self.ticket() {
             return Err((Refusal::Stale, command));
         }
+        if let Command::Deselect(stamp, _) = &command
+            && ticket.generation() != Some(stamp.token())
+        {
+            return Err((Refusal::Stale, command));
+        }
         let attached = ticket.generation().is_some();
         let needs_document = !matches!(command, Command::Open(_) | Command::Stop);
         if attached != needs_document {
@@ -605,6 +623,7 @@ impl<J: Send + 'static, D: Send + 'static> DocumentWorker<J, D> {
             Command::Open(_)
             | Command::Layers(..)
             | Command::PaintStudy(..)
+            | Command::Deselect(..)
             | Command::WandOptions(..)
             | Command::SetWandOptions(..)
             | Command::LayerAction(..)
@@ -654,6 +673,9 @@ impl<J: Send + 'static, D: Send + 'static> DocumentWorker<J, D> {
                     } else {
                         match event {
                             Event::PaintStudy(_) | Event::WandOptions(_) => result = Err(Reject::Stale.into()),
+                            Event::Deselected(receipt) => {
+                                receipt.outcome = DeselectOutcome::Unconfirmed;
+                            }
                             Event::WandResult { terminal, .. } => {
                                 // A setter which ran cannot become an unstarted refusal.
                                 if matches!(terminal.outcome, wand::Outcome::OptionsConfirmed(_)) {
@@ -1301,6 +1323,16 @@ mod document_tests {
         let Ok(Event::Snapshot(first)) = call(&mut worker, Command::Snapshot)? else {
             return Err("no initial snapshot".into());
         };
+        // These use the same real bound owner and queue as the inspectors.
+        // The empty mask is a refusal, never an additional history step.
+        assert!(matches!(
+            call(&mut worker, Command::Deselect(first.stamp, stage.permit(HostWork::Outstanding)))?,
+            Err(Error::Dispatch(Reject::Busy))
+        ));
+        assert!(matches!(
+            call(&mut worker, Command::Deselect(first.stamp, stage.permit(Settled)))?,
+            Err(Error::NoSelection)
+        ));
         // The viewport and real paint host are bound, but the shell has
         // not installed an Automatic selection policy.
         let Ok(Event::WandOptions(observed)) =
@@ -1364,6 +1396,10 @@ mod document_tests {
         assert!(matches!(rejection, Some(Err(study::Refusal::Stale))));
         assert!(matches!(
             call(&mut worker, Command::WandOptions(first.stamp, stage.permit(Settled)))?,
+            Err(Error::StaleReview)
+        ));
+        assert!(matches!(
+            call(&mut worker, Command::Deselect(first.stamp, stage.permit(Settled)))?,
             Err(Error::StaleReview)
         ));
         late.cancel();

@@ -37,6 +37,7 @@ pub enum Error {
     StaleReview,
     Dirty,
     Busy,
+    NoSelection,
     HistoryUnavailable,
     /// A write may already be durable. Inspect this member before retrying.
     Unconfirmed(String),
@@ -129,6 +130,22 @@ pub enum HostWork {
 pub enum History {
     Undo,
     Redo,
+}
+
+/// A native mask receipt only. It does not certify asynchronous plugin
+/// effects or presentation by the UI. Never replay an uncertain write.
+#[derive(Debug)]
+#[must_use]
+pub struct DeselectReceipt {
+    pub before: Stamp,
+    pub after: Stamp,
+    pub outcome: DeselectOutcome,
+}
+
+#[derive(Debug)]
+pub enum DeselectOutcome {
+    Cleared(Box<Snapshot>),
+    Unconfirmed,
 }
 
 /// The core supplies an optional command name, not a success boolean.
@@ -298,6 +315,22 @@ impl Binding {
 
     fn current(&self, store: &ArtworkStore) -> bool {
         store.mobile_open_current(Arc::clone(&self.review))
+    }
+}
+
+// A host's explicit tool or Continue Fill policy vetoes the direct path.
+// Unknown is not evidence of closure. The owner independently checks the
+// installed core SelectTouch policy and requires drained touch mail.
+fn permits_direct_clear(reported: selection::Mode, installed: bool) -> bool {
+    !installed && matches!(reported, selection::Mode::Closed | selection::Mode::Unknown)
+}
+
+#[test]
+fn direct_clear_needs_the_actual_tool_closed_and_no_conflicting_host_policy() {
+    use selection::Mode::{Automatic, Closed, ContinueFill, OtherSelection, Unknown};
+    for mode in [Automatic, OtherSelection, ContinueFill, Closed, Unknown] {
+        assert!(!permits_direct_clear(mode, true));
+        assert_eq!(permits_direct_clear(mode, false), matches!(mode, Closed | Unknown));
     }
 }
 
@@ -624,6 +657,79 @@ impl DocumentSession {
             return Err(Error::Busy);
         }
         Ok(snapshot)
+    }
+
+    /// Direct desktop Deselect is valid only with selection touches closed.
+    /// The action host must also account for feather, guide and plugin work
+    /// which core touch quiescence cannot establish.
+    fn closed_selection(
+        &self,
+        stamp: Stamp,
+        source: &Weak<CanvasSession>,
+        host: &impl Fn(&CanvasSession) -> Result<(HostWork, selection::Mode), Reject>,
+    ) -> Result<(Snapshot, bool), Error> {
+        let live = self.get(stamp.token)?;
+        let s = &live.session;
+        if !source.ptr_eq(&Arc::downgrade(s)) {
+            return Err(Reject::Stale.into());
+        }
+        let (work, mode) = host(s)?;
+        let snapshot = self.mounted_snapshot(stamp.token, source, work)?;
+        stamp.verify(snapshot.stamp)?;
+        if s.model_info().is_some()
+            || s.plugin_kind().is_some()
+            || !permits_direct_clear(mode, s.select_hover_mark())
+            || !s.freehand_path().is_empty()
+            || !s.selection_outlines().is_empty()
+        {
+            return Err(Error::Busy);
+        }
+        let selected = s.has_selection();
+        live.verify(stamp)?;
+        // Recheck the worker and stage after any blocking core reads.
+        let (work, mode) = host(s)?;
+        snapshot.busy.check_handoff(work)?;
+        if !permits_direct_clear(mode, s.select_hover_mark()) {
+            return Err(Error::Busy);
+        }
+        Ok((snapshot, selected))
+    }
+
+    pub(crate) fn deselect(
+        &mut self,
+        stamp: Stamp,
+        source: &Weak<CanvasSession>,
+        host: impl Fn(&CanvasSession) -> Result<(HostWork, selection::Mode), Reject>,
+    ) -> Result<DeselectReceipt, Error> {
+        let (before, selected) = self.closed_selection(stamp, source, &host)?;
+        if !selected {
+            return Err(Error::NoSelection);
+        }
+        // record_selection increments the revision once for the removed mask.
+        let revision = before.revision.checked_add(1).ok_or(Reject::Exhausted)?;
+        let live = self.get_mut(stamp.token)?;
+        let next = live.next_sequence()?;
+
+        // Exactly Selection::clear with the tool closed. The core alone
+        // records history. Spend the review even if delivery becomes stale.
+        live.layers = None;
+        live.advance_sequence(next);
+        live.session.close_freehand();
+        live.session.select_none();
+        live.session.set_selection_display(menrva_core::SelectionDisplay::Stripes);
+
+        let after = live.stamp();
+        let outcome = if after.recovery == stamp.recovery
+            && let Ok((fresh, false)) = self.closed_selection(after, source, &host)
+            && fresh.revision == revision
+            && fresh.can_undo
+            && !fresh.can_redo
+        {
+            DeselectOutcome::Cleared(Box::new(fresh))
+        } else {
+            DeselectOutcome::Unconfirmed
+        };
+        Ok(DeselectReceipt { before: stamp, after, outcome })
     }
 
     /// Observe from the serialized owner, never a renderer handle or a
