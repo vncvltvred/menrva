@@ -3211,6 +3211,9 @@ pub struct GalleryArtworkReservation {
     child: ReservedArtworkChild,
     work: std::sync::Mutex<()>,
     used: std::sync::atomic::AtomicBool,
+    // The first actual committed manifest remains the only publication
+    // authority, even if the caller releases its own copy of the receipt.
+    publication: std::sync::OnceLock<Arc<GalleryMobileOpen>>,
 }
 
 impl GalleryArtworkReservation {
@@ -7146,6 +7149,7 @@ impl ArtworkStore {
                     child,
                     work: std::sync::Mutex::new(()),
                     used: std::sync::atomic::AtomicBool::new(false),
+                    publication: std::sync::OnceLock::new(),
                 })
             })
             .map_err(|err| crate::MobileError::File { reason: err.to_string() })
@@ -7229,6 +7233,9 @@ impl ArtworkStore {
         {
             return None;
         }
+        if let Some(review) = reservation.publication.get() {
+            return review.current(self).then(|| Arc::clone(review));
+        }
         let review = self.capture_mobile_open_at(member.path.to_string_lossy().into_owned())?;
         if !member.same_owner(&review.source.member)
             || !reservation.parent().same_owner(&review.source.parent)
@@ -7239,6 +7246,9 @@ impl ArtworkStore {
         {
             return None;
         }
+        // The reservation's work lock covers initial capture and subsequent
+        // calls. A different manifest in this same child is never a new offer.
+        reservation.publication.set(Arc::clone(&review)).ok()?;
         Some(review)
     }
 
@@ -9738,6 +9748,61 @@ mod tests {
         assert!(!store.discard_new_artwork_reservation(fresh));
         assert_eq!(fs::read(fresh_path.join("sentinel")).unwrap(), b"leave this");
         assert_eq!(fs::read(retired.join(ARTWORK_FILE)).unwrap(), document);
+    }
+
+    #[test]
+    fn reserved_import_keeps_the_first_manifest_even_if_only_the_document_is_replaced() {
+        let root = std::env::temp_dir().join(format!("menrva-import-manifest-owner-{}", fresh_name()));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let store = ArtworkStore::open_keeping_empty_stacks(root.to_string_lossy().into_owned());
+        let destination = store.capture_new_artwork_destination(None).unwrap();
+        let reservation = store.reserve_new_artwork_for_import(destination).unwrap();
+        let path = PathBuf::from(store.reserved_new_artwork_path(reservation.clone()).unwrap());
+        // Before successful publication, a missing review is not a replacement
+        // of an already admitted publication.
+        assert!(store.capture_reserved_import_open(reservation.clone()).is_none());
+        let archive = root.join("source.zip");
+        let original = br#"{"name":"Original import","document":{"width":32,"height":16}}"#;
+        let replacement = br#"{"name":"Replacement in same directory","document":{"width":32,"height":16}}"#;
+        let mut zip = menrva_engine::zip::ZipWriter::new();
+        zip.add(ARTWORK_FILE, original);
+        zip.add("layers/1.png", b"retained source layer");
+        fs::write(&archive, zip.finish()).unwrap();
+        assert!(store.unpack_reserved_legacy_artwork(reservation.clone(), archive.to_string_lossy().into_owned()));
+        let first = store.capture_reserved_import_open(reservation.clone()).unwrap();
+        let again = store.capture_reserved_import_open(reservation.clone()).unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+        assert_eq!(first.artwork().name, "Original import");
+        assert!(store.mobile_open_current(first.clone()));
+        // Dropping the caller's returned handles does not retire the opening
+        // identity owned by the import reservation.
+        let retained = Arc::downgrade(&first);
+        drop(again);
+        drop(first);
+        assert!(retained.upgrade().is_some());
+        let retired = root.join("retained-original-document");
+        fs::rename(path.join(ARTWORK_FILE), &retired).unwrap();
+        fs::write(path.join(ARTWORK_FILE), replacement).unwrap();
+        assert_eq!(fs::read(path.join("layers/1.png")).unwrap(), b"retained source layer");
+        let first = retained.upgrade().unwrap();
+        assert!(!store.mobile_open_current(first.clone()));
+        assert!(store.open_mobile_reviewed(first).is_err());
+        // This is a genuinely different, valid Gallery manifest, not an
+        // unreadable file. A fresh ordinary Gallery admission may review it;
+        // the already admitted import has no right to do so.
+        let ordinary = store.capture_mobile_open_at(path.to_string_lossy().into_owned()).unwrap();
+        assert_eq!(ordinary.artwork().name, "Replacement in same directory");
+        assert!(store.mobile_open_current(ordinary));
+        assert!(store.capture_reserved_import_open(reservation.clone()).is_none());
+        assert!(!store.discard_new_artwork_reservation(reservation));
+        assert_eq!(fs::read(retired).unwrap(), original);
+        assert_eq!(fs::read(path.join(ARTWORK_FILE)).unwrap(), replacement);
     }
 
     #[test]

@@ -66,6 +66,8 @@ final class GalleryImportReservation {
     private let owner: GalleryArtworkReservation
     private var retained = false
     private var finished = false
+    private var attemptedReview = false
+    private var reviewed: GalleryMobileOpen?
 
     init?(store: ArtworkStore = Gallery.store, destination: GalleryCreationDestination?) {
         guard let destination, let owner = try? store.reserveNewArtworkForImport(destination: destination) else { return nil }
@@ -88,13 +90,19 @@ final class GalleryImportReservation {
 
     func reviewPublished() -> GalleryMobileOpen? {
         guard !finished else { return nil }
-        return store.captureReservedImportOpen(reservation: owner)
+        if !attemptedReview {
+            attemptedReview = true
+            reviewed = store.captureReservedImportOpen(reservation: owner)
+            if reviewed != nil { retained = true }
+        }
+        guard let review = reviewed, store.mobileOpenCurrent(review: review) else { return nil }
+        return review
     }
 
     func publication() -> GalleryMobileOpen? {
-        guard let review = reviewPublished() else { return nil }
-        retained = true
-        return review
+        // Keep and confirm the first reviewed manifest, including after
+        // optional package previews or video material have been brought in.
+        reviewPublished()
     }
 
     func keepLiveCanvas() { if !finished { retained = true } }
@@ -105,6 +113,7 @@ final class GalleryImportReservation {
         if !retained {
             _ = store.discardNewArtworkReservation(reservation: owner)
         }
+        reviewed = nil
     }
 }
 
@@ -1304,7 +1313,7 @@ final class GalleryModel {
         // its own preview, as the gallery's thumbnail until it is opened
         guard Gallery.store.mobileOpenCurrent(review: saved) else { return .failed(tr("This artwork couldn't be kept in the gallery.")) }
         _ = keepPackageThumbnail(path: copy.path, dir: dir)
-        guard Gallery.store.mobileOpenCurrent(review: saved), let review = reservation.publication() else {
+        guard let review = reservation.publication() else {
             return .failed(tr("This artwork couldn't be kept in the gallery."))
         }
         return .made(review)

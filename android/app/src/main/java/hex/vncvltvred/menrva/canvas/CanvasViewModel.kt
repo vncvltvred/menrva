@@ -4655,29 +4655,26 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 it.save(dir.path)
             }
             val published = reservation.reviewPublished() ?: return false
+            val dir = store.reviewedArtwork(published).dir
+            // its time-lapse: the settings, and its videos as they are
+            val segments = File(getApplication<Application>().cacheDir, "segments-${System.nanoTime()}")
             try {
-                val dir = store.reviewedArtwork(published).dir
-                // its time-lapse: the settings, and its videos as they are
-                val segments = File(getApplication<Application>().cacheDir, "segments-${System.nanoTime()}")
-                try {
-                    runCatching { hex.vncvltvred.menrva.core.packageTimeLapse(source.path, segments.path) }
-                        .getOrNull()?.let {
-                            if (!store.reviewedOpenCurrent(published)) return false
-                            TimeLapse(dir).take(it)
-                        }
-                } finally {
-                    segments.deleteRecursively()
-                }
-                java.util.zip.ZipFile(source).use { zip ->
-                    zip.getEntry("QuickLook/Thumbnail.png")?.let { e ->
+                runCatching { hex.vncvltvred.menrva.core.packageTimeLapse(source.path, segments.path) }
+                    .getOrNull()?.let {
                         if (!store.reviewedOpenCurrent(published)) return false
-                        zip.getInputStream(e).use { input -> File(dir, "thumbnail.png").outputStream().use { input.copyTo(it) } }
+                        TimeLapse(dir).take(it)
                     }
-                }
-                if (!store.reviewedOpenCurrent(published)) return false
             } finally {
-                published.destroy()
+                segments.deleteRecursively()
             }
+            java.util.zip.ZipFile(source).use { zip ->
+                zip.getEntry("QuickLook/Thumbnail.png")?.let { e ->
+                    if (!store.reviewedOpenCurrent(published)) return false
+                    zip.getInputStream(e).use { input -> File(dir, "thumbnail.png").outputStream().use { input.copyTo(it) } }
+                }
+            }
+            // Confirm the very receipt borrowed above. The reservation owns
+            // its release and later opening admission; never recapture it.
             reservation.recordPublished()
         } catch (e: Exception) {
             AppLog.e("ProCraft", "importing a package", e)

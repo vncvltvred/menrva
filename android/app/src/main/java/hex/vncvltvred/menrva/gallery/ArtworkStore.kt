@@ -34,18 +34,24 @@ internal class GalleryEarlierCopyQuestion(
 internal class ReservedGalleryImport(private val core: CoreArtworkStore, private val owner: GalleryArtworkReservation) : AutoCloseable {
     private var retained = false
     private var released = false
-    private var publication: GalleryMobileOpen? = null
+    private val publication = RetainedImportPublication(
+        capture = { core.captureReservedImportOpen(owner) },
+        current = { core.mobileOpenCurrent(it) },
+        release = { it.destroy() },
+    )
 
     fun currentPath(): File? = core.reservedNewArtworkPath(owner)?.let(::File)
     fun unpackModel(source: File): Boolean = core.unpackReservedModelArtwork(owner, source.path)
     fun unpackLegacy(source: File): Boolean = core.unpackReservedLegacyArtwork(owner, source.path)
 
-    fun reviewPublished(): GalleryMobileOpen? = core.captureReservedImportOpen(owner)
+    /** The decoder borrows the original review; this reservation owns its lifetime. */
+    fun reviewPublished(): GalleryMobileOpen? {
+        if (released) return null
+        return publication.review()?.also { retained = true }
+    }
 
     fun recordPublished(): Boolean {
-        val review = reviewPublished() ?: return false
-        publication?.destroy()
-        publication = review
+        if (released || !publication.confirm()) return false
         retained = true
         return true
     }
@@ -54,7 +60,7 @@ internal class ReservedGalleryImport(private val core: CoreArtworkStore, private
         retained = true
     }
 
-    fun takePublication(): GalleryMobileOpen? = publication.also { publication = null }
+    fun takePublication(): GalleryMobileOpen? = publication.take()
 
     fun releaseReservation() {
         if (released) return
@@ -68,8 +74,7 @@ internal class ReservedGalleryImport(private val core: CoreArtworkStore, private
 
     override fun close() {
         try {
-            publication?.destroy()
-            publication = null
+            publication.close()
         } finally {
             releaseReservation()
         }

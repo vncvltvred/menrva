@@ -42,6 +42,44 @@ final class GalleryImportReservationTests: XCTestCase {
         }
     }
 
+    func testPackageReviewReusesExactManifestAndRefusesSameDirectoryReplacement() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let root = base.appendingPathComponent("gallery")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: base) }
+        let store = ArtworkStore.openKeepingEmptyStacks(root: root.path)
+        let destination = try XCTUnwrap(store.captureNewArtworkDestination(folder: nil))
+        let reservation = try XCTUnwrap(GalleryImportReservation(store: store, destination: destination))
+        let path = try XCTUnwrap(reservation.path())
+        let dir = URL(fileURLWithPath: path)
+        do {
+            let session = CanvasSession(width: 16, height: 12)
+            try session.save(dir: path)
+        }
+        let reviewed = try XCTUnwrap(reservation.reviewPublished())
+        XCTAssertTrue(try XCTUnwrap(reservation.publication()) === reviewed)
+        let doc = dir.appendingPathComponent("artwork.json")
+        let original = try Data(contentsOf: doc)
+        var replacement = try XCTUnwrap(JSONSerialization.jsonObject(with: original) as? [String: Any])
+        replacement["name"] = "Replacement manifest"
+        let changed = try JSONSerialization.data(withJSONObject: replacement)
+        let retired = base.appendingPathComponent("original-document")
+        try fm.moveItem(at: doc, to: retired)
+        try changed.write(to: doc)
+        XCTAssertFalse(store.mobileOpenCurrent(review: reviewed))
+        XCTAssertNil(reservation.publication())
+        XCTAssertNil(reservation.reviewPublished())
+        reservation.finish()
+        XCTAssertEqual(try Data(contentsOf: retired), original)
+        XCTAssertEqual(try Data(contentsOf: doc), changed)
+        // The replacement is a valid ordinary Gallery entry, just not the
+        // package import's previously admitted publication.
+        let ordinary = try XCTUnwrap(store.captureMobileOpenAt(dir: path))
+        XCTAssertEqual(ordinary.artwork().name, "Replacement manifest")
+        XCTAssertTrue(store.mobileOpenCurrent(review: ordinary))
+    }
+
     func testConfirmedActualPublicationSurvivesFinishAndCannotOpenReplacement() throws {
         let fm = FileManager.default
         let base = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
