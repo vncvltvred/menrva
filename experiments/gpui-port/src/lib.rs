@@ -83,3 +83,6 @@ pub mod gallery_model;
 pub mod gallery_view;
 
 pub mod search_editor;
+
+#[cfg(feature = "core-adapter")]
+pub mod document_worker;
