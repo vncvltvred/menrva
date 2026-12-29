@@ -130,13 +130,24 @@ struct Transfer {
     next_attempt: u64,
     command: Option<Command>,
     sent: Option<Receipt>,
+    #[cfg(feature = "core-adapter")]
+    worker: Option<crate::document_worker::Ticket>,
     accepted: usize,
     stopping: Option<Stop>,
 }
 
 impl Transfer {
     fn new(binding: Attachment) -> Self {
-        Self { binding, next_attempt: 0, command: None, sent: None, accepted: 0, stopping: None }
+        Self {
+            binding,
+            next_attempt: 0,
+            command: None,
+            sent: None,
+            #[cfg(feature = "core-adapter")]
+            worker: None,
+            accepted: 0,
+            stopping: None,
+        }
     }
 
     fn check(&self, key: Attachment) -> Result<(), Reject> {
@@ -189,6 +200,10 @@ impl Transfer {
         if self.sent != Some(receipt) {
             return Err(Reject::Stale);
         }
+        #[cfg(feature = "core-adapter")]
+        if self.worker.is_some() {
+            return Err(Reject::Busy);
+        }
         self.sent = None;
         let Some(command) = self.command.take() else {
             self.stop(Stop::DeliveryLost);
@@ -223,8 +238,126 @@ impl Transfer {
             return Err(Reject::Stale);
         }
         self.sent = None;
+        #[cfg(feature = "core-adapter")]
+        {
+            self.worker = None;
+        }
         self.stop(Stop::DeliveryLost);
         Ok(())
+    }
+}
+
+/// Driver owns the only worker poll loop. Delivery to its queue and
+/// acceptance by the dispatcher are separate receipts.
+#[cfg(feature = "core-adapter")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum WorkerStep {
+    Waiting {
+        ticket: crate::document_worker::Ticket,
+        receipt: Receipt,
+    },
+    /// Already enqueued in the dispatcher. Advance and drain before redrawing.
+    Accepted,
+    /// Wait for capacity, then pump the retained request before another read.
+    Retry,
+    /// An unaccepted offer was retired. Continue through retiring().
+    Retiring,
+}
+
+#[cfg(feature = "core-adapter")]
+mod worker {
+    use super::{Command, Delivery, Receipt, Refused, Reject, Request, Stop, Transfer, WorkerStep};
+    use crate::document_worker::{Command as Work, DocumentWorker, Event, Outcome, Refusal, Reply};
+
+    impl Transfer {
+        fn admission(&mut self, receipt: Receipt, result: Result<(), Refused>) -> Result<WorkerStep, Reject> {
+            let accepted = result.is_ok();
+            self.settle(receipt, result)?;
+            Ok(if accepted {
+                WorkerStep::Accepted
+            } else if self.stopping.is_some() && self.command.is_none() {
+                WorkerStep::Retiring
+            } else {
+                WorkerStep::Retry
+            })
+        }
+
+        pub(super) fn unstarted<J>(
+            &mut self,
+            receipt: Receipt,
+            reason: Refusal,
+            work: &Work<J>,
+        ) -> Result<WorkerStep, Reject> {
+            let Work::Input(request) = work else {
+                self.lost(receipt)?;
+                return Err(Reject::Faulted);
+            };
+            let reason = match reason {
+                Refusal::Full | Refusal::Busy => Reject::Busy,
+                Refusal::Stale => Reject::Stale,
+                Refusal::Cancelled => Reject::Transition,
+                Refusal::Invalid => Reject::Invalid,
+                Refusal::Exhausted => Reject::Exhausted,
+                Refusal::Stopped | Refusal::Disconnected | Refusal::Protocol => Reject::Faulted,
+            };
+            self.admission(receipt, Err(Refused { reason, request: request.clone() }))
+        }
+
+        pub(super) fn issue<J: Send + 'static, D: Send + 'static>(
+            &mut self,
+            delivery: Delivery,
+            worker: &mut DocumentWorker<J, D>,
+        ) -> Result<WorkerStep, Reject> {
+            let Delivery { receipt, request } = delivery;
+            if self.sent != Some(receipt) || self.worker.is_some() {
+                return Err(Reject::Stale);
+            }
+            if self.command.map(Request::Contact).as_ref() != Some(&request) {
+                self.lost(receipt)?;
+                return Err(Reject::Faulted);
+            }
+            // Close/resize may happen between the foreground offer and the
+            // driver waking. Only a FIFO cancellation can outlive focus.
+            let ticket = worker.ticket();
+            if ticket.generation() != Some(receipt.token) {
+                self.stop(Stop::Replaced);
+            }
+            if self.stopping.is_some_and(|s| s.barrier() || self.command != Some(Command::CancelAll)) {
+                self.sent = None;
+                self.command = None;
+                return Ok(WorkerStep::Retiring);
+            }
+            if worker.pending() != 0 {
+                self.sent = None;
+                return Ok(WorkerStep::Retry);
+            }
+            match worker.submit(ticket, Work::Input(request)) {
+                Ok(()) => {
+                    self.worker = Some(ticket);
+                    Ok(WorkerStep::Waiting { ticket, receipt })
+                }
+                Err((reason, returned)) => self.unstarted(receipt, reason, &returned),
+            }
+        }
+
+        pub(super) fn complete<J, D>(&mut self, receipt: Receipt, reply: &Reply<J, D>) -> Result<WorkerStep, Reject> {
+            if self.sent != Some(receipt) || self.worker != Some(reply.ticket) {
+                // A foreign reply remains with its owner. Never free the
+                // outstanding credit on the basis of a generation alone.
+                return Err(Reject::Stale);
+            }
+            self.worker = None;
+            if reply.current == Some(receipt.token) {
+                match &reply.outcome {
+                    Outcome::Ran(Ok(Event::Input(result))) => return self.admission(receipt, result.clone()),
+                    Outcome::Returned(reason, work) => return self.unstarted(receipt, *reason, work),
+                    _ => {}
+                }
+            }
+            self.lost(receipt)?;
+            Err(Reject::Faulted)
+        }
     }
 }
 
@@ -565,6 +698,52 @@ mod window {
             Ok(result)
         }
 
+        /// Submit immediately from the existing Studio driver. Do not await
+        /// while borrowing the bridge. The driver polls its own worker.
+        #[cfg(feature = "core-adapter")]
+        pub fn issue_input<J: Send + 'static, D: Send + 'static>(
+            &mut self,
+            delivery: super::Delivery,
+            worker: &mut crate::document_worker::DocumentWorker<J, D>,
+        ) -> Result<super::WorkerStep, Reject> {
+            let epoch = self.input().epoch();
+            let t = self.transfer.as_ref().ok_or(Reject::Detached)?;
+            if t.sent != Some(delivery.receipt) {
+                return Err(Reject::Stale);
+            }
+            if t.stopping.is_none() && epoch != t.binding.epoch {
+                self.retire(t.binding, Stop::DroppedPacket)?;
+            }
+            self.dispatch_step(|t| t.issue(delivery, worker))
+        }
+
+        /// A receipt without an authoritative reply goes through lost().
+        #[cfg(feature = "core-adapter")]
+        pub fn complete_input<J, D>(
+            &mut self,
+            receipt: Receipt,
+            reply: &crate::document_worker::Reply<J, D>,
+        ) -> Result<super::WorkerStep, Reject> {
+            self.dispatch_step(|t| t.complete(receipt, reply))
+        }
+
+        #[cfg(feature = "core-adapter")]
+        fn dispatch_step(
+            &mut self,
+            f: impl FnOnce(&mut Transfer) -> Result<super::WorkerStep, Reject>,
+        ) -> Result<super::WorkerStep, Reject> {
+            let t = self.transfer.as_mut().ok_or(Reject::Detached)?;
+            let key = t.binding;
+            let previous = t.stopping;
+            let result = f(t);
+            if let Some(reason) = t.stopping
+                && previous != Some(reason)
+            {
+                self.retire(key, reason)?;
+            }
+            result
+        }
+
         /// Pass the inner dispatcher result, never a successful worker enqueue.
         pub fn settle(&mut self, receipt: Receipt, result: Result<(), Refused>) -> Result<(), Reject> {
             let t = self.transfer.as_mut().ok_or(Reject::Detached)?;
@@ -744,6 +923,27 @@ mod tests {
         assert_eq!(cancel.request, Request::Contact(Command::CancelAll));
         assert_eq!(live.check(old), Err(Reject::Stale));
         assert_eq!(live.finished(), Err(Reject::Busy));
+    }
+
+    #[cfg(feature = "core-adapter")]
+    #[test]
+    fn only_a_returned_matching_busy_contact_can_be_retried() {
+        use crate::document_worker::{Command as Work, Refusal};
+        let (mut t, _, _, [down, ..]) = setup();
+        let mut item = event(&mut t, down);
+        for refusal in [Refusal::Full, Refusal::Busy] {
+            let receipt = item.receipt;
+            let work = Work::<()>::Input(item.request);
+            assert_eq!(t.unstarted(receipt, refusal, &work), Ok(WorkerStep::Retry));
+            item = submit(t.offer().unwrap());
+            assert_eq!(item.request, Request::Contact(down));
+            assert_ne!(receipt, item.receipt);
+            assert_eq!(t.unstarted(receipt, refusal, &work), Err(Reject::Stale));
+        }
+        let wrong = Work::<()>::Input(Request::Tick(1.));
+        assert_eq!(t.unstarted(item.receipt, Refusal::Full, &wrong), Err(Reject::Faulted));
+        assert_eq!(t.stopping, Some(Stop::DeliveryLost));
+        assert_eq!(t.finished(), Ok(Some(t.binding.token)));
     }
 
     #[test]
