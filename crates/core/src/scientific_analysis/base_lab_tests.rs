@@ -233,6 +233,234 @@ fn scientific_base_lab_preserves_exact_refusals_before_any_result() {
     }
 }
 
+fn transfer_counted<R>(former: bool, run: impl FnOnce() -> R) -> (R, ByteTransferProbe) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BYTE_TRANSFER_PROBE.with(|probe| probe.set(None));
+        }
+    }
+    // Initialization really calls the original decode once per byte code,
+    // shared by all consumers. Measure only the warm transfer traversal.
+    let _ = std::sync::LazyLock::force(&SRGB8_LINEAR);
+    BYTE_TRANSFER_PROBE.with(|probe| {
+        assert!(probe.get().is_none());
+        probe.set(Some(ByteTransferProbe { former, ..Default::default() }));
+    });
+    let _reset = Reset;
+    let result = run();
+    let measured = BYTE_TRANSFER_PROBE.with(|probe| probe.get().unwrap());
+    (result, measured)
+}
+fn paired_transfer<R>(mut run: impl FnMut() -> R) -> ((R, R), (ByteTransferProbe, ByteTransferProbe)) {
+    let (a, new) = transfer_counted(false, &mut run);
+    let (b, old) = transfer_counted(true, &mut run);
+    ((a, b), (new, old))
+}
+fn exact_node_transfer(px: [u8; 4], encoding: Encoding, alpha: AlphaPolicy, neutral: f64) {
+    let a = node_with_byte_table::<true>(px, encoding, alpha, neutral).unwrap();
+    let b = node_with_byte_table::<false>(px, encoding, alpha, neutral).unwrap();
+    assert_eq!((a.weight, a.area), (b.weight, b.area));
+    assert_eq!(a.sum.map(f64::to_bits), b.sum.map(f64::to_bits));
+    assert_eq!(a.rgb().map(f64::to_bits), b.rgb().map(f64::to_bits));
+}
+
+#[test]
+fn scientific_byte_transfer_exact_table_every_code_valid_alpha_and_refusal() {
+    let table = std::sync::LazyLock::force(&SRGB8_LINEAR);
+    assert_eq!(std::mem::size_of_val(table), 2048);
+    for code in 0u8..=255 {
+        assert_eq!(table[usize::from(code)].to_bits(), decode(f64::from(code) / 255.).to_bits());
+    }
+    let policies = [
+        (AlphaPolicy::ExcludeTransparent, 0.),
+        (AlphaPolicy::CompositeOnNeutral(0), decode(0.)),
+        (AlphaPolicy::CompositeOnNeutral(117), decode(117. / 255.)),
+        (AlphaPolicy::CompositeOnNeutral(255), decode(1.)),
+    ];
+    let mut straight_pairs = 0;
+    let mut premult_pairs = 0;
+    for a in 0u8..=255 {
+        for v in 0u8..=255 {
+            for &(policy, neutral) in &policies {
+                // All source codes including hidden RGB at alpha zero.
+                exact_node_transfer([v, 255 - v, v.rotate_left(3), a], Encoding::SrgbStraightRgba8, policy, neutral);
+                straight_pairs += 1;
+                if v <= a {
+                    // Every valid encoded premultiplied channel/alpha pair,
+                    // including non-byte-grid unassociated RGB.
+                    exact_node_transfer([v, a - v, v / 2, a], Encoding::SrgbPremultipliedRgba8, policy, neutral);
+                    premult_pairs += 1;
+                }
+            }
+        }
+    }
+    assert_eq!((straight_pairs, premult_pairs), (262144, 131584));
+
+    // Refusal is checked before the transparent shortcut or any transfer.
+    // Sweep every invalid byte/alpha pair in each of the three positions.
+    let ((), work) = transfer_counted(false, || {
+        for a in 0u8..255 {
+            for v in a + 1..=255 {
+                for channel in 0..3 {
+                    let mut px = [0, 0, 0, a];
+                    px[channel] = v;
+                    for &(policy, neutral) in &policies {
+                        assert!(matches!(
+                            node(px, Encoding::SrgbPremultipliedRgba8, policy, neutral),
+                            Err(AnalysisError::InvalidPremultiplication)
+                        ));
+                        assert!(matches!(
+                            node_with_byte_table::<false>(px, Encoding::SrgbPremultipliedRgba8, policy, neutral),
+                            Err(AnalysisError::InvalidPremultiplication)
+                        ));
+                    }
+                }
+            }
+        }
+    });
+    assert_eq!((work.direct_calls, work.table_channels), (0, 0));
+    eprintln!("SCIENTIFIC EXACT 256 BYTE TABLE + ALL STRAIGHT/PREMULT ALPHA PAIR F64 BITS AND INVALID REFUSAL");
+}
+fn source_transfer_counts(bytes: &[u8], width: u32, roi: Region, encoding: Encoding) -> (usize, usize) {
+    let (mut table, mut direct) = (0, 0);
+    for y in roi.y..roi.y + roi.height {
+        for x in roi.x..roi.x + roi.width {
+            let a = bytes[((y * width + x) * 4 + 3) as usize];
+            if a == 0 {
+                continue;
+            }
+            if encoding == Encoding::SrgbPremultipliedRgba8 && a != 255 {
+                direct += 3;
+            } else {
+                table += 3;
+            }
+        }
+    }
+    (table, direct)
+}
+fn assert_transfer_counts(counts: (ByteTransferProbe, ByteTransferProbe), table: usize, direct: usize, extra: usize) {
+    let (new, old) = counts;
+    assert_eq!((new.table_channels, new.direct_calls), (table, direct + extra));
+    assert_eq!((old.table_channels, old.direct_calls), (0, table + direct + extra));
+}
+fn axis_bits(a: structure::Axis) -> [Option<u64>; 4] {
+    [
+        Some(a.support.to_bits()),
+        a.signed_mean.map(f64::to_bits),
+        a.y_energy.map(f64::to_bits),
+        a.chroma_energy.map(f64::to_bits),
+    ]
+}
+
+#[test]
+fn scientific_byte_transfer_same_artifact_report_summary_swatches_ground_and_structure_bits() {
+    let (w, h) = (17, 13);
+    for encoding in [Encoding::SrgbStraightRgba8, Encoding::SrgbPremultipliedRgba8] {
+        for opaque in [false, true] {
+            let bytes = input(w, h, encoding, opaque);
+            let saved = bytes.clone();
+            for roi in [Region { x: 0, y: 0, width: w, height: h }, Region { x: 3, y: 2, width: 11, height: 7 }] {
+                let (table, direct) = source_transfer_counts(&bytes, w, roi, encoding);
+                for alpha in [AlphaPolicy::ExcludeTransparent, AlphaPolicy::CompositeOnNeutral(117)] {
+                    let options = AnalysisOptions { roi, alpha, bands: vec![0.01, 0.2158605, 0.4, 0.72, 0.99] };
+                    let extra = usize::from(matches!(alpha, AlphaPolicy::CompositeOnNeutral(_)));
+                    let ((now, old), counts) = paired_transfer(|| analyze(w, h, &bytes, encoding, &options).unwrap());
+                    exact_report(&now, &old);
+                    assert_transfer_counts(counts, table, direct, extra);
+                    let ((now, old), counts) =
+                        paired_transfer(|| analyze_summary(w, h, &bytes, encoding, &options).unwrap());
+                    assert_eq!(now, old);
+                    assert_eq!(contrast_bits(now.contrasts), contrast_bits(old.contrasts));
+                    assert_transfer_counts(counts, table, direct, extra);
+                    let ((now, old), counts) =
+                        paired_transfer(|| region_swatches(w, h, &bytes, encoding, &options, 4).unwrap());
+                    assert_eq!(now, old);
+                    assert!(now.iter().zip(&old).all(|(a, b)| a.delta_e00.to_bits() == b.delta_e00.to_bits()));
+                    assert_transfer_counts(counts, table, direct, extra);
+                    let ((now, old), counts) = paired_transfer(|| {
+                        structure::analyze(w, h, &bytes, encoding, &options, &structure::Options::default()).unwrap()
+                    });
+                    assert_eq!(now, old);
+                    for (a, b) in now.levels.iter().zip(&old.levels) {
+                        assert_eq!(axis_bits(a.x), axis_bits(b.x));
+                        assert_eq!(axis_bits(a.y), axis_bits(b.y));
+                    }
+                    assert_transfer_counts(counts, table, direct, extra);
+                }
+                let options = ground::Options { roi, grounds: [17, 238], threshold: 0.05 };
+                let ((now, old), counts) = paired_transfer(|| ground::prove(w, h, &bytes, encoding, options).unwrap());
+                assert_eq!(now, old);
+                assert_eq!(now.ground_y.map(f64::to_bits), old.ground_y.map(f64::to_bits));
+                assert_eq!(now.mean_y.map(f64::to_bits), old.mean_y.map(f64::to_bits));
+                assert_eq!(
+                    [now.mean_delta_y, now.mean_abs_delta_y].map(f64::to_bits),
+                    [old.mean_delta_y, old.mean_abs_delta_y].map(f64::to_bits)
+                );
+                // Two direct ground-code decodes remain exactly as before.
+                assert_transfer_counts(counts, table, direct, 2);
+            }
+            assert_eq!(bytes, saved);
+        }
+    }
+
+    let opt = AnalysisOptions::new(Region { x: 0, y: 0, width: 2, height: 1 });
+    let good = [255, 0, 0, 255, 0, 0, 0, 0];
+    let bad = [0, 0, 0, 0, 6, 0, 0, 5];
+    let clear = [255, 0, 0, 0, 0, 255, 0, 0];
+    let mut malformed = opt.clone();
+    malformed.bands = vec![0.8, 0.2];
+    for (w, h, bytes, enc, o, why) in [
+        (2, 1, good.as_slice(), Encoding::DisplayP3Rgba8, &opt, AnalysisError::UnsupportedEncoding),
+        (2, 1, &good[..7], Encoding::SrgbStraightRgba8, &opt, AnalysisError::InvalidLength),
+        (2, 1, good.as_slice(), Encoding::SrgbStraightRgba8, &malformed, AnalysisError::InvalidBands),
+        (2, 1, bad.as_slice(), Encoding::SrgbPremultipliedRgba8, &opt, AnalysisError::InvalidPremultiplication),
+        (2, 1, clear.as_slice(), Encoding::SrgbStraightRgba8, &opt, AnalysisError::Empty),
+    ] {
+        let ((a, b), _) = paired_transfer(|| analyze(w, h, bytes, enc, o));
+        assert_eq!((a.unwrap_err(), b.unwrap_err()), (why, why));
+        let ((a, b), _) = paired_transfer(|| analyze_summary(w, h, bytes, enc, o));
+        assert_eq!((a.unwrap_err(), b.unwrap_err()), (why, why));
+        let ((a, b), _) = paired_transfer(|| region_swatches(w, h, bytes, enc, o, 4));
+        assert_eq!((a.unwrap_err(), b.unwrap_err()), (why, why));
+        let ((a, b), _) = paired_transfer(|| structure::analyze(w, h, bytes, enc, o, &structure::Options::default()));
+        assert_eq!(
+            (a.unwrap_err(), b.unwrap_err()),
+            (structure::StructureError::Analysis(why), structure::StructureError::Analysis(why))
+        );
+    }
+    let options = ground::Options { roi: opt.roi, grounds: [0, 255], threshold: 0.05 };
+    let ((a, b), counts) = paired_transfer(|| ground::prove(2, 1, &bad, Encoding::SrgbPremultipliedRgba8, options));
+    assert_eq!(
+        (a.unwrap_err(), b.unwrap_err()),
+        (
+            ground::Error::Source(AnalysisError::InvalidPremultiplication),
+            ground::Error::Source(AnalysisError::InvalidPremultiplication)
+        )
+    );
+    assert_transfer_counts(counts, 0, 0, 2);
+    eprintln!("SCIENTIFIC SHARED BYTE TRANSFER EXACT REPORT/SUMMARY/SWATCH/BACKING/STRUCTURE FLOAT BITS AND ERRORS");
+}
+
+#[test]
+fn scientific_byte_transfer_max_opaque_source_uses_only_exact_table_lookups() {
+    let (w, h) = (512, 512);
+    let opt = AnalysisOptions::new(Region { x: 0, y: 0, width: w, height: h });
+    for encoding in [Encoding::SrgbStraightRgba8, Encoding::SrgbPremultipliedRgba8] {
+        let bytes = input(w, h, encoding, true);
+        let ((new, old), counts) = paired_transfer(|| analyze_summary(w, h, &bytes, encoding, &opt).unwrap());
+        assert_eq!(new, old);
+        assert_eq!(contrast_bits(new.contrasts), contrast_bits(old.contrasts));
+        assert_transfer_counts(counts, 786432, 0, 0);
+        if encoding == Encoding::SrgbStraightRgba8 {
+            let ((new, old), counts) = paired_transfer(|| analyze(w, h, &bytes, encoding, &opt).unwrap());
+            exact_report(&new, &old);
+            assert_transfer_counts(counts, 786432, 0, 0);
+        }
+    }
+    eprintln!("SCIENTIFIC 512x512 OPAQUE DIRECT DECODE CALLS 786432 -> 0; CHANNEL LOOKUPS 0 -> 786432");
+}
+
 fn timed<R>(run: impl FnOnce() -> R) -> Duration {
     let t = Instant::now();
     black_box(run());

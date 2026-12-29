@@ -246,9 +246,32 @@ pub fn compare_contrasts(a: &Contrast, b: &Contrast) -> RegionContrast {
     }
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ByteTransferProbe {
+    former: bool,
+    direct_calls: usize,
+    table_channels: usize,
+}
+#[cfg(test)]
+std::thread_local! {
+    static BYTE_TRANSFER_PROBE: std::cell::Cell<Option<ByteTransferProbe>> = const {std::cell::Cell::new(None)};
+}
 fn decode(c: f64) -> f64 {
+    #[cfg(test)]
+    BYTE_TRANSFER_PROBE.with(|probe| {
+        if let Some(mut work) = probe.get() {
+            work.direct_calls += 1;
+            probe.set(Some(work));
+        }
+    });
     if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
 }
+/// A byte-domain table, initialized on this platform through the same
+/// original f64 division and decode formula. No quantization of arbitrary
+/// unassociated premultiplied values or replacement transfer function.
+static SRGB8_LINEAR: std::sync::LazyLock<[f64; 256]> =
+    std::sync::LazyLock::new(|| std::array::from_fn(|code| decode(f64::from(code as u8) / 255.)));
 fn y([r, g, b]: [f64; 3]) -> f64 {
     (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0., 1.)
 }
@@ -293,13 +316,38 @@ impl Node {
         self.area += b.area;
     }
 }
-fn node([r, g, b, a]: [u8; 4], encoding: Encoding, alpha: AlphaPolicy, neutral: f64) -> Result<Node, AnalysisError> {
+fn node(px: [u8; 4], encoding: Encoding, alpha: AlphaPolicy, neutral: f64) -> Result<Node, AnalysisError> {
+    // Test-only same-artifact former route for every real shared consumer.
+    #[cfg(test)]
+    if BYTE_TRANSFER_PROBE.with(|probe| probe.get().is_some_and(|work| work.former)) {
+        return node_with_byte_table::<false>(px, encoding, alpha, neutral);
+    }
+    node_with_byte_table::<true>(px, encoding, alpha, neutral)
+}
+fn node_with_byte_table<const TABLE: bool>(
+    [r, g, b, a]: [u8; 4],
+    encoding: Encoding,
+    alpha: AlphaPolicy,
+    neutral: f64,
+) -> Result<Node, AnalysisError> {
     if encoding == Encoding::SrgbPremultipliedRgba8 && [r, g, b].into_iter().any(|v| v > a) {
         return Err(AnalysisError::InvalidPremultiplication);
     }
     let rgb = if a == 0 {
         [0.; 3]
+    } else if TABLE && (encoding != Encoding::SrgbPremultipliedRgba8 || a == 255) {
+        #[cfg(test)]
+        BYTE_TRANSFER_PROBE.with(|probe| {
+            if let Some(mut work) = probe.get() {
+                work.table_channels += 3;
+                probe.set(Some(work));
+            }
+        });
+        let table = &*SRGB8_LINEAR;
+        [r, g, b].map(|v| table[usize::from(v)])
     } else {
+        // For partial premultiplication this is an encoded value divided
+        // by its own actual alpha, not a byte-grid lookup or rounded code.
         let den = if encoding == Encoding::SrgbPremultipliedRgba8 { f64::from(a) } else { 255. };
         [r, g, b].map(|v| decode(f64::from(v) / den))
     };
