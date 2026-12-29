@@ -5415,6 +5415,140 @@ pub mod native {
                 }));
             }
         }
+
+        // Exercise the driver's receipt boundary without a Gallery chooser, editing
+        // profile or GPUI activation. Only a real in-memory New yields the token.
+        #[cfg(all(test, target_os = "linux"))]
+        mod gallery_handoff {
+            use super::*;
+            use menrva_gpui_experiment::document_worker::Refusal;
+
+            fn receive(worker: &mut Worker<Job>, issued: WorkerTicket) -> Result<Reply, String> {
+                let start = Instant::now();
+                loop {
+                    if let Some(reply) = worker.poll().map_err(|e| format!("{e:?}"))? {
+                        assert_eq!(reply.ticket, issued);
+                        assert_eq!(reply.current, worker.ticket().generation());
+                        assert_eq!(worker.pending(), 0);
+                        return match reply.outcome {
+                            Outcome::Ran(result) => result.map_err(|e| format!("{e:?}")),
+                            Outcome::Returned(reason, _) => Err(format!("unstarted: {reason:?}")),
+                        };
+                    }
+                    if start.elapsed() >= Duration::from_secs(15) {
+                        return Err("worker receipt missing".into());
+                    }
+                    std::thread::park_timeout(CHECK);
+                }
+            }
+
+            fn issue(worker: &mut Worker<Job>, command: Command) -> Result<Reply, String> {
+                let issued = worker.ticket();
+                worker.submit(issued, command).map_err(|(e, _)| format!("{e:?}"))?;
+                receive(worker, issued)
+            }
+
+            #[test]
+            fn opened_worker_transfers_with_or_without_an_unread_retirement() -> Result<(), String> {
+                // The executable is a regular file. Neither child is usable
+                // as a directory, and the test never requests a writable store.
+                let file = std::env::current_exe().map_err(|e| e.to_string())?;
+                assert!(file.is_file());
+                let root = file.join("no-gallery").into_os_string().into_string().map_err(|_| "non-UTF8 path")?;
+                let config = Config {
+                    store: ArtworkStore::for_reading(root),
+                    locks: file.join("no-locks"),
+                    capacity: 1,
+                    request_limit: 1,
+                    weight_limit: 2,
+                };
+                let (factory, actions) = studio_action_host::channel();
+                let pool = StagingPool::new(2, 128 * 1024 * 1024);
+                let worker = Worker::<Job>::spawn(config, move || {
+                    runtime::Renderer::<_, Job, _>::new(factory.host(), Gpu::headless, LIMITS, pool.clone())
+                })
+                .map_err(|e| e.to_string())?;
+                let mut pump = HostBridge::new(worker);
+                let detached = pump.ticket().map_err(|e| format!("{e:?}"))?;
+                assert_eq!(detached.generation(), None);
+                let worker = pump.idle_worker().map_err(|e| format!("{e:?}"))?;
+                worker
+                    .submit(detached, Work::Open(Start::New { width: 24, height: 18 }))
+                    .map_err(|(e, _)| format!("{e:?}"))?;
+                assert!(matches!(pump.ticket(), Err(Refusal::Busy)));
+                let worker = pump.idle_worker().map_err(|e| format!("{e:?}"))?;
+                let Event::Opened(token) = receive(worker, detached)? else {
+                    return Err("missing Opened".into());
+                };
+
+                // This is the idle, already-opened handoff used before a
+                // permitted bind. Do not open again or request a device.
+                let mut owner = Owner { bridge: pump, source: None };
+                let issued = owner.bridge.ticket().map_err(|e| format!("{e:?}"))?;
+                assert_eq!(issued.generation(), Some(token));
+                let worker = owner.bridge.idle_worker().map_err(|e| format!("{e:?}"))?;
+                assert_eq!(worker.pending(), 0);
+                assert_eq!(worker.ticket(), issued);
+                assert!(owner.source.is_none());
+
+                // The other handoff has already submitted BeginRetirement.
+                // Move the original pump across that boundary with its ticket.
+                let mut pump = owner.bridge;
+                pump.idle_worker()
+                    .map_err(|e| format!("{e:?}"))?
+                    .submit(issued, Work::BeginRetirement)
+                    .map_err(|(e, _)| format!("{e:?}"))?;
+                let mut retained = Owner { bridge: pump, source: None };
+                assert!(matches!(retained.bridge.ticket(), Err(Refusal::Busy)));
+                assert!(matches!(retained.bridge.poll(|_, _, _, _| ()), Ok(None)));
+                assert!(!retained.bridge.cancel(issued));
+                let worker = retained.bridge.idle_worker().map_err(|e| format!("{e:?}"))?;
+                assert_eq!(worker.pending(), 1);
+                let next = worker.ticket();
+                assert_ne!(next, issued);
+                assert_eq!(next.generation(), Some(token));
+                assert!(matches!(worker.submit(next, Work::Advance), Err((Refusal::Busy, Work::Advance))));
+                assert_eq!(worker.pending(), 1);
+                assert!(matches!(receive(worker, issued)?, Event::Draining));
+                assert_eq!(retained.bridge.ticket(), Ok(next));
+
+                // Continue the existing retirement sequence only after
+                // consuming that exact barrier. No stale scene may bind.
+                let worker = retained.bridge.idle_worker().map_err(|e| format!("{e:?}"))?;
+                assert!(matches!(issue(worker, Work::Advance)?, Event::Progress(Progress::Executed)));
+                let Event::Drained { drain, blocked: None } = issue(worker, Work::Drain { budget: 16 })? else {
+                    return Err("blocked action during retirement".into());
+                };
+                assert_eq!(drain.stop, Stop::Empty);
+                assert_eq!(drain.applied, 0);
+                assert!(matches!(issue(worker, Work::Advance)?, Event::Progress(Progress::AwaitingQuiescence)));
+                let Event::Reviewing(stamp) = issue(worker, Work::FinishRetirement)? else {
+                    return Err("missing review".into());
+                };
+                assert_eq!(stamp.token(), token);
+                let Event::Snapshot(review) = issue(worker, Work::Snapshot)? else {
+                    return Err("missing review snapshot".into());
+                };
+                assert_eq!(review.stamp, stamp);
+                assert_eq!(review.phase, Phase::Reviewing);
+                assert!(review.dirty && review.directory.is_none() && !review.canvas_made);
+
+                // Only this test's explicitly reviewed, unsaved blank canvas.
+                let close = Work::Commit(stamp, Leave::DiscardReviewedChanges, Next::Close, HostWork::Settled);
+                assert!(matches!(issue(worker, close)?, Event::Committed { stamp: s, next: None } if s == stamp));
+                assert_eq!(worker.ticket().generation(), None);
+                assert!(matches!(issue(worker, Work::Stop)?, Event::Stopped));
+                let start = Instant::now();
+                while !worker.try_join().map_err(|e| format!("{e:?}"))? {
+                    if start.elapsed() >= Duration::from_secs(5) {
+                        return Err("missing worker join".into());
+                    }
+                    std::thread::park_timeout(CHECK);
+                }
+                drop(actions);
+                Ok(())
+            }
+        }
     }
 }
 
