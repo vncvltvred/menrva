@@ -2623,6 +2623,7 @@ pub mod native {
             },
         };
         use menrva_gpui_experiment::{
+            gallery_model::BrowseOrigin,
             gallery_view::native::GalleryPane,
             platform_services::{Error as PickerError, admission::selected},
         };
@@ -2816,7 +2817,7 @@ pub mod native {
             Opened(SessionToken),
         }
         enum Ready {
-            Gallery(String),
+            Gallery(BrowseOrigin),
             Document(Setup),
         }
 
@@ -3008,8 +3009,27 @@ pub mod native {
                         executor
                             .spawn(async move {
                                 let path = source.as_ref().map(|pin| pin.selected().to_owned());
+                                // The picker yields paths. Hold the original directory at
+                                // application acceptance, before crossing back to the UI.
+                                let origin = if action == Action::Browse {
+                                    if path.is_some() {
+                                        return Err("Unexpected source for Gallery");
+                                    }
+                                    let [folder] = folders.as_slice() else { return Err("Choose one folder") };
+                                    Some(
+                                        BrowseOrigin::accept(folder)
+                                            .map_err(|_| "Choose an accessible Gallery folder without aliases")?,
+                                    )
+                                } else {
+                                    None
+                                };
                                 match launch::selected(action, folders, path)? {
-                                    Selection::Gallery(root) => Ok(Ready::Gallery(root)),
+                                    Selection::Gallery(root) => {
+                                        let origin = origin
+                                            .filter(|pin| pin.path().as_os_str() == std::ffi::OsStr::new(&root))
+                                            .ok_or("Gallery choice expired")?;
+                                        Ok(Ready::Gallery(origin))
+                                    }
                                     Selection::Document { fresh, .. } => {
                                         // Still a chooser result. The owner can disappear
                                         // before this background inspection returns.
@@ -3030,8 +3050,8 @@ pub mod native {
                         if current {
                             match result {
                                 Err(reason) => s.message = Some(reason),
-                                Ok(Ready::Gallery(root)) => {
-                                    let pane = c.new(|c| GalleryPane::new(root, None, c));
+                                Ok(Ready::Gallery(origin)) => {
+                                    let pane = c.new(move |c| GalleryPane::browse(origin, c));
                                     s.set_gallery(Some(pane.into()), c);
                                     s.nav.feature = Some(Panel::Files);
                                     s.message = Some("Gallery · read only");
