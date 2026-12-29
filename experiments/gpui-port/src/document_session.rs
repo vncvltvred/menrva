@@ -1318,6 +1318,21 @@ impl DocumentSession {
     /// Menu/keyboard history only. Returned touch actions are handled by the
     /// bound host on their own batch, never by recursively entering here.
     pub fn history(&mut self, stamp: Stamp, action: History) -> Result<HistoryRequest, Error> {
+        self.history_with_host(stamp, action, || None)
+    }
+
+    /// A direct session may have no installed action host. Preserve core
+    /// editor routing and recheck an installed host after blocking reads.
+    pub(crate) fn history_with_host(
+        &mut self,
+        stamp: Stamp,
+        action: History,
+        mut work: impl FnMut() -> Option<HostWork>,
+    ) -> Result<HistoryRequest, Error> {
+        let initial = work();
+        if initial == Some(HostWork::Outstanding) {
+            return Err(Error::Busy);
+        }
         let live = self.get_mut(stamp.token)?;
         live.verify(stamp)?;
         if live.phase != Phase::Active {
@@ -1329,6 +1344,9 @@ impl DocumentSession {
             return Err(Error::Busy);
         }
         let next = live.next_sequence()?;
+        if work() != initial {
+            return Err(Error::Busy);
+        }
         let name = match action {
             History::Undo if info.can_undo => live.session.undo(),
             History::Redo if info.can_redo => live.session.redo(),

@@ -535,12 +535,9 @@ impl<H: WorkerHost> Owner<H> {
                 Ok(Event::Drained { drain, blocked: sink.blocked() })
             }
             Command::History(stamp, action) => {
-                // Legacy editor history still owns its own steps. An installed
-                // host may be busy independently of the input queue.
-                if handoff(HostWork::Settled) == HostWork::Outstanding {
-                    return Err(Error::Busy);
-                }
-                Ok(Event::History(doc.ok_or(Reject::Detached)?.history(stamp, action)?))
+                let doc = doc.ok_or(Reject::Detached)?;
+                let work = || self.sink.as_mut().map(|sink| sink.host_mut().work());
+                Ok(Event::History(doc.history_with_host(stamp, action, work)?))
             }
             Command::Save(stamp, target, work) => {
                 Ok(Event::Saved(doc.ok_or(Reject::Detached)?.save(stamp, target, handoff(work))?))
@@ -671,9 +668,10 @@ impl<J: Send + 'static, D: Send + 'static> DocumentWorker<J, D> {
             return Err((Refusal::Stale, command));
         }
         let reviewed = match &command {
-            Command::Deselect(stamp, _) | Command::ModelLayers(stamp, _) | Command::ModelLayerAction(stamp, _, _) => {
-                Some(*stamp)
-            }
+            Command::Deselect(stamp, _)
+            | Command::History(stamp, _)
+            | Command::ModelLayers(stamp, _)
+            | Command::ModelLayerAction(stamp, _, _) => Some(*stamp),
             Command::SetViewStudy(request, _) => Some(request.stamp),
             _ => None,
         };
@@ -2001,6 +1999,36 @@ mod document_tests {
         close(&mut worker, stamp)?;
         assert!(session.upgrade().is_none());
         Ok(())
+    }
+
+    #[test]
+    fn resumed_owner_rejects_obsolete_history_before_spending_a_fresh_ticket() -> Result<(), String> {
+        let (_scratch, mut worker) = fixture()?;
+        let original = open(&mut worker)?;
+        let Ok(Event::Snapshot(before)) = call(&mut worker, Command::Snapshot)? else {
+            return Err("missing original snapshot".into());
+        };
+        let review_stamp = review(&mut worker)?;
+        let Ok(Event::Resumed { next, .. }) = call(&mut worker, Command::Resume(review_stamp))? else {
+            return Err("missing resumed owner".into());
+        };
+        assert_ne!(original, next);
+        let ticket = worker.ticket();
+        for action in [History::Undo, History::Redo] {
+            assert!(matches!(
+                worker.submit(ticket, Command::History(before.stamp, action)),
+                Err((Refusal::Stale, Command::History(returned, direction)))
+                    if returned == before.stamp && direction == action
+            ));
+            assert_eq!(worker.pending(), 0);
+            assert_eq!(worker.ticket(), ticket);
+        }
+        let Ok(Event::Snapshot(current)) = call(&mut worker, Command::Snapshot)? else {
+            return Err("fresh ticket unavailable".into());
+        };
+        assert_eq!(current.stamp.token(), next);
+        let stamp = review(&mut worker)?;
+        close(&mut worker, stamp)
     }
 
     #[test]

@@ -209,6 +209,48 @@ fn stale_gallery_request_and_failed_reservation_never_rebind() -> Result<(), Err
 }
 
 #[test]
+fn lost_host_at_history_claim_preserves_guide_and_stamp_in_both_directions() -> Result<(), Error> {
+    use crate::document_worker::WorkerHost;
+
+    let scratch = Scratch::create()?;
+    let mut doc = scratch.fixture()?;
+    let token = doc.token().ok_or(Reject::Detached)?;
+    let session = Arc::clone(&doc.get(token)?.session);
+    let initial = session.guide_edit_begin().kind;
+    let other = if initial == GuideType::Grid { GuideType::Isometric } else { GuideType::Grid };
+    assert_eq!(session.set_guide_kind(other).kind, other);
+    for (action, expected, changed) in [(History::Undo, other, initial), (History::Redo, initial, other)] {
+        let before = doc.snapshot(token)?;
+        let (factory, view) = crate::studio_action_host::channel();
+        let host = factory.host();
+        let mut view = Some(view);
+        let mut checks = 0;
+        let refused = doc.history_with_host(before.stamp, action, || {
+            checks += 1;
+            if checks == 2 {
+                drop(view.take());
+            }
+            Some(host.work())
+        });
+        assert!(matches!(refused, Err(Error::Busy)));
+        assert_eq!(checks, 2);
+        assert_eq!(session.guide().kind, expected);
+        let after = doc.snapshot(token)?;
+        assert_eq!(before.stamp, after.stamp);
+        assert_eq!((before.can_undo, before.can_redo), (after.can_undo, after.can_redo));
+        // This is a new, explicit request after a proven pre-call refusal.
+        let (factory, _view) = crate::studio_action_host::channel();
+        let settled = factory.host();
+        let result = doc.history_with_host(after.stamp, action, || Some(settled.work()))?;
+        assert_ne!(result.before, result.after);
+        assert_eq!(session.guide().kind, changed);
+    }
+    assert_eq!(session.guide().kind, other);
+    session.guide_edit_end(false);
+    Ok(())
+}
+
+#[test]
 fn guide_history_is_owned_by_the_current_core_editor() -> Result<(), Error> {
     let scratch = Scratch::create()?;
     let mut d = scratch.fixture()?;
