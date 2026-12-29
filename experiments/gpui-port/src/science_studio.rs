@@ -975,6 +975,12 @@ struct ContextField {
     notation: &'static str,
 }
 
+impl ContextField {
+    fn ground_label(self, side: &str) -> String {
+        format!("Ground {side} · {}\n#{:06X}", self.notation, self.ground)
+    }
+}
+
 impl ContextGrounds {
     const OPTIONS: [(Self, &'static str, &'static str); 3] = [
         (Self::Split, "context-split", "Split grounds"),
@@ -1012,6 +1018,14 @@ impl ContextSize {
         (Self::Large, "context-large", "Large center"),
     ];
 
+    fn center_label(self, code: u32, in_gamut: bool) -> String {
+        let preview = if in_gamut { "Nominal sRGB" } else { "Clipped sRGB" };
+        format!(
+            "Identical opaque centers\n{preview} #{code:06X}\nCenter diameter {:.0}% of ground diameter",
+            self.ratio() * 100.
+        )
+    }
+
     fn ratio(self) -> f32 {
         match self {
             Self::Small => 0.25,
@@ -1025,6 +1039,21 @@ impl ContextSize {
 mod context_tests {
     use super::{ContextGrounds, ContextSize};
     use menrva_core::munsell;
+
+    #[test]
+    fn context_labels_follow_the_staged_preview_and_local_geometry() -> Result<(), &'static str> {
+        let index = munsell::lookup_notation("10RP 1/12").ok_or("missing clipped row")?;
+        let chip = munsell::chips().get(index).ok_or("missing chip")?;
+        let [a, b] = ContextGrounds::Split.fields(index).ok_or("missing grounds")?;
+        assert_eq!(a.ground_label("A"), "Ground A · N 3/\n#484848");
+        assert_eq!(b.ground_label("B"), "Ground B · N 8/\n#C8C8C8");
+        let text = ContextSize::Medium.center_label(a.center, chip.in_gamut);
+        assert!(text.contains("Clipped sRGB #52002F") && text.contains("44% of ground diameter"));
+        let [left, right] = ContextGrounds::SameA.fields(index).ok_or("missing common ground")?;
+        assert_eq!(left, right);
+        assert_ne!(left.ground_label("A"), right.ground_label("B"));
+        Ok(())
+    }
 
     #[test]
     fn exact_neutral_grounds_preserve_even_a_clipped_candidate() -> Result<(), &'static str> {
@@ -2034,9 +2063,12 @@ impl ScienceStudio {
     }
 
     fn context_pair(&self, a: &Atlas, cx: &Buttons<'_, '_, Self>) -> Div {
-        let mut pane = column().child("Same candidate · surrounding contrast");
+        let label = |id: &'static str, text: String| self.note(text.clone()).id(id).role(Role::Label).aria_label(text);
+        let title = format!("Surrounding contrast\nStaged {} · atlas index {}", a.notation, a.index);
+        let pane =
+            column().child(div().id("study-context-source").role(Role::Label).aria_label(title.clone()).child(title));
         let Some(fields) = self.context_grounds.fields(a.index) else {
-            return pane.child(self.note("Atlas context references unavailable."));
+            return pane.child(label("study-context-unavailable", "Atlas context references unavailable.".into()));
         };
         let mut grounds = row();
         for (choice, key, label) in ContextGrounds::OPTIONS {
@@ -2062,26 +2094,17 @@ impl ScienceStudio {
         };
         let diameter = 100.;
         let mut pair = row();
-        for (side, field) in ["A", "B"].into_iter().zip(fields) {
+        for ((side, id), field) in [("A", "study-ground-a"), ("B", "study-ground-b")].into_iter().zip(fields) {
             let center = disc(diameter * self.context_size.ratio(), field.center);
             let ground = disc(diameter, field.ground).flex().items_center().justify_center().child(center);
-            pair = pair.child(
-                column()
-                    .gap_1()
-                    .child(ground)
-                    .child(self.note(format!("{side} · {}\n#{:06X}", field.notation, field.ground))),
-            );
+            pair = pair.child(column().gap_1().child(ground).child(label(id, field.ground_label(side))));
         }
         let [first, _] = fields;
-        pane = pane
-            .child(grounds)
-            .child(sizes)
-            .child(pair)
-            .child(self.note(format!("Identical opaque centers · nominal sRGB #{:06X}", first.center)));
-        if !a.in_gamut {
-            pane = pane.child(self.note("Both centers use the clipped sRGB preview."));
-        }
-        pane.child(self.note("Compare the surrounds by eye. No CAM16 prediction or measured effect."))
+        let centers = self.context_size.center_label(first.center, a.in_gamut);
+        pane.child(grounds).child(sizes).child(pair).child(label("study-context-centers", centers)).child(label(
+            "study-context-scope",
+            "Compare the surrounds by eye. No CAM16 prediction or measured effect.".into(),
+        ))
     }
 
     fn shadow(&self, a: &Atlas, cx: &Buttons<'_, '_, Self>) -> Div {
