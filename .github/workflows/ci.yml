@@ -39,8 +39,10 @@ jobs:
     env:
       WGPU_BACKEND: vulkan
       PROCRAFT_REQUIRE_SOFTWARE_VULKAN: "1"
-      # Bound concurrent software-device creation without dropping any tests.
-      RUST_TEST_THREADS: "2"
+      # Keep software GPU timing models process-local and avoid collisions
+      # between independently created native devices during the test run.
+      # Every test still runs; tests with their own concurrency remain intact.
+      RUST_TEST_THREADS: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
