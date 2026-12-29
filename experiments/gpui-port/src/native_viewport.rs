@@ -389,6 +389,14 @@ impl NativeViewport {
     pub fn attach(&mut self, binding: Option<Binding>) -> Result<(), ViewError> {
         self.publisher.attach(binding.as_ref().map(|b| Arc::clone(&b.session))).map_err(ViewError::Counter)?;
         self.binding = binding;
+        self.retire_layout()
+    }
+
+    /// Call when the shell withdraws its layout, before waiting for input
+    /// cancellation or close review. This drops the front, acknowledgement
+    /// and wake without touching the device or revoking the document binding.
+    /// Return the one outstanding reply as usual. It cannot build an image.
+    pub fn retire_layout(&mut self) -> Result<(), ViewError> {
         self.publisher.set_geometry(None).map_err(ViewError::Counter)
     }
 
@@ -486,11 +494,11 @@ impl NativeViewport {
     pub fn paint(&mut self, window: &mut Window, bounds: Bounds<Pixels>) -> Result<Option<FrameTicket>, ViewError> {
         let admitted = snapped(bounds, window.scale_factor(), self.limits()?);
         if admitted.is_err() {
-            self.publisher.set_geometry(None).map_err(ViewError::Counter)?;
+            self.retire_layout()?;
         }
         let layout = admitted.map_err(ViewError::Geometry)?;
         if layout != self.publisher.geometry() {
-            self.publisher.set_geometry(None).map_err(ViewError::Counter)?;
+            self.retire_layout()?;
             return Err(ViewError::Moved);
         }
         self.publisher.paint(|data| {
@@ -561,6 +569,53 @@ mod tests {
 mod native_tests {
     use super::*;
     use menrva_gpu::wgpu;
+
+    #[test]
+    #[ignore = "requires a qualified headless Menrva device and the native graph"]
+    fn retiring_layout_during_draw_preserves_binding_and_drains_before_relayout() -> Result<(), String> {
+        fn report(error: impl std::fmt::Debug) -> String {
+            format!("{error:?}")
+        }
+        let session = CanvasSession::new(37, 23);
+        let pool = StagingPool::new(2, 37 * 23 * 8);
+        let mut source = SessionSource::bind_unshown(
+            session,
+            Gpu::headless().map_err(report)?,
+            TargetLimits { max_edge: 37, max_bytes: 37 * 23 * 4 },
+            pool.clone(),
+            Instant::now(),
+        )
+        .map_err(report)?;
+        let mut view = NativeViewport::new().map_err(report)?;
+        let binding = source.binding();
+        let original = Arc::downgrade(&binding.generation);
+        view.attach(Some(binding)).map_err(report)?;
+        let bounds = Bounds::new(gpui::point(gpui::px(0.), gpui::px(0.)), gpui::size(gpui::px(37.), gpui::px(23.)));
+        view.resize(bounds, 1.).map_err(report)?.ok_or("no layout")?;
+        let first = view.begin().map_err(report)?.ok_or("missing first draw")?;
+        assert_eq!(view.publish(first.run(&mut source)).map_err(report)?, Completion::Accepted);
+        view.request_redraw();
+        let job = view.begin().map_err(report)?.ok_or("missing late draw")?;
+        let late = job.run(&mut source);
+        assert_eq!(pool.in_use().frames, 2);
+        view.retire_layout().map_err(report)?;
+        view.retire_layout().map_err(report)?;
+        assert_eq!(original.strong_count(), 1);
+        assert_eq!(pool.in_use().frames, 1);
+        assert!(view.wake().is_none());
+        assert!(view.acknowledged().is_none());
+        assert!(view.begin().map_err(report)?.is_none());
+        view.resize(bounds, 1.).map_err(report)?.ok_or("no replacement layout")?;
+        assert!(view.begin().map_err(report)?.is_none());
+        assert_eq!(view.publish(late).map_err(report)?, Completion::Stale);
+        assert_eq!(pool.in_use().frames, 0);
+        let fresh = view.begin().map_err(report)?.ok_or("credit not returned")?;
+        assert_eq!(view.publish(fresh.run(&mut source)).map_err(report)?, Completion::Accepted);
+        view.attach(None).map_err(report)?;
+        assert_eq!(original.strong_count(), 0);
+        assert_eq!(pool.in_use().frames, 0);
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires a qualified headless Menrva device and the native graph"]
