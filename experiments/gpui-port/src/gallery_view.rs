@@ -348,6 +348,307 @@ fn decode(dir: &Path, stamp: Stamp, cancelled: &AtomicBool) -> Option<Pixels> {
     Some(Pixels { width, height, rgba })
 }
 
+// This adapter is separately reviewable from the declarative projection.
+#[cfg(feature = "core-adapter")]
+pub mod native {
+    use super::*;
+    use crate::gallery_model::{Scope, Sort};
+    use gpui::{App, ObjectFit, RenderImage, Window, div, img, prelude::*, px, rgb};
+    use std::collections::HashMap;
+
+    /// The host supplies its ordinary reviewed opener, including busy/confirmation
+    /// policy. Without it this entity deliberately has no clickable Open control.
+    pub type OpenHandoff = Box<dyn FnMut(OpenRequest, &mut Window, &mut App)>;
+
+    pub struct GalleryPane {
+        view: GalleryView,
+        images: HashMap<ArtworkId, Arc<RenderImage>>,
+        open: Option<OpenHandoff>,
+        reading: bool,
+    }
+
+    fn display_image(reply: &ThumbnailReply) -> Option<(ArtworkId, Arc<RenderImage>)> {
+        let (request, _, Preview::Ready(pixels)) = reply.content.as_ref()? else { return None };
+        // GPUI 0.3 expects BGRA, as in its static image decoder. Do this once,
+        // off the render thread. Pages cap both the straight and display buffers.
+        let mut bgra = pixels.rgba.clone();
+        for [r, _, b, _] in bgra.as_chunks_mut::<4>().0 {
+            std::mem::swap(r, b);
+        }
+        let buffer = image::RgbaImage::from_raw(pixels.width, pixels.height, bgra)?;
+        let image = RenderImage::new([image::Frame::new(buffer)]);
+        Some((request.id().clone(), Arc::new(image)))
+    }
+
+    impl GalleryPane {
+        pub fn new(root: String, open: Option<OpenHandoff>, cx: &mut Context<Self>) -> Self {
+            cx.on_release(|pane, app| pane.release_images(app)).detach();
+            let mut pane = Self { view: GalleryView::new(root), images: HashMap::new(), open, reading: false };
+            pane.refresh(cx);
+            pane
+        }
+
+        fn release_images(&mut self, app: &mut App) {
+            for image in self.images.drain().map(|(_, image)| image) {
+                app.drop_image(image, None);
+            }
+        }
+
+        pub fn refresh(&mut self, cx: &mut Context<Self>) {
+            if self.reading {
+                return;
+            }
+            self.reading = true;
+            self.release_images(cx);
+            let scan = self.view.refresh();
+            let task = cx.background_spawn(async move { scan.read() });
+            cx.spawn(async move |this, cx| {
+                let result = task.await;
+                let _ = this.update(cx, |pane, cx| {
+                    pane.reading = false;
+                    if pane.view.publish(result) {
+                        pane.schedule(cx);
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            cx.notify();
+        }
+
+        /// Connect to the shell's committed-text event, never IME preedit.
+        pub fn filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
+            if self.view.set_filter(filter) {
+                self.release_images(cx);
+                self.schedule(cx);
+                cx.notify();
+            }
+        }
+
+        fn page(&mut self, number: usize, cx: &mut Context<Self>) {
+            if self.view.show_page(number) {
+                self.release_images(cx);
+                self.schedule(cx);
+                cx.notify();
+            }
+        }
+
+        fn schedule(&mut self, cx: &mut Context<Self>) {
+            let Some(job) = self.view.next_thumbnail() else { return };
+            let task = cx.background_spawn(async move {
+                let reply = job.read();
+                let image = if reply.token.page.load(Ordering::Acquire) { None } else { display_image(&reply) };
+                (reply, image)
+            });
+            cx.spawn(async move |this, cx| {
+                let (reply, image) = task.await;
+                let _ = this.update(cx, |pane, cx| {
+                    if pane.view.publish_thumbnail(reply)
+                        && let Some((id, image)) = image
+                        && let Some(old) = pane.images.insert(id, image)
+                    {
+                        cx.drop_image(old, None);
+                    }
+                    // A cancelled task also releases the permit for the new page.
+                    pane.schedule(cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+
+        fn button(
+            id: &'static str,
+            label: &'static str,
+            action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+            cx: &mut Context<Self>,
+        ) -> impl IntoElement {
+            div()
+                .id(id)
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .bg(rgb(0x343136))
+                .cursor_pointer()
+                .on_click(cx.listener(move |pane, _, window, cx| action(pane, window, cx)))
+                .child(label)
+        }
+    }
+
+    impl Render for GalleryPane {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let filter = self.view.filter();
+            let mut bar =
+                div().flex().flex_wrap().items_center().gap_2().flex_shrink_0().child(div().text_xl().child("Gallery"));
+            if self.view.state() == State::Loading {
+                bar = bar.child(Self::button(
+                    "gallery-cancel",
+                    "Cancel",
+                    |p, _, cx| {
+                        p.view.cancel_refresh();
+                        cx.notify();
+                    },
+                    cx,
+                ));
+            } else if !self.reading {
+                bar = bar.child(Self::button("gallery-refresh", "Refresh", |p, _, cx| p.refresh(cx), cx));
+            }
+            let (sort_label, next_sort) = match filter.sort {
+                Sort::Gallery => ("Gallery order", Sort::Recent),
+                Sort::Recent => ("Most recent", Sort::Title),
+                Sort::Title => ("Title", Sort::Gallery),
+            };
+            let (scope_label, next_scope) = match filter.scope {
+                Scope::All => ("All artwork", Scope::Loose),
+                Scope::Loose => ("Outside stacks", Scope::Stacked),
+                Scope::Stacked => ("In stacks", Scope::All),
+            };
+            bar = bar
+                .child(Self::button(
+                    "gallery-sort",
+                    sort_label,
+                    move |p, _, cx| {
+                        p.filter(Filter { sort: next_sort, ..p.view.filter().clone() }, cx);
+                    },
+                    cx,
+                ))
+                .child(Self::button(
+                    "gallery-scope",
+                    scope_label,
+                    move |p, _, cx| {
+                        p.filter(Filter { scope: next_scope, ..p.view.filter().clone() }, cx);
+                    },
+                    cx,
+                ));
+            if filter != &Filter::default() {
+                bar = bar.child(Self::button("gallery-clear", "Reset", |p, _, cx| p.filter(Filter::default(), cx), cx));
+            }
+            let mut list = div().id("gallery-list").flex_1().min_h_0().overflow_y_scroll();
+            let status = match self.view.state() {
+                State::Loading => "Reading saved artwork…",
+                State::Idle => "Refresh to load saved artwork.",
+                State::Empty => "No saved artwork to show.",
+                State::NoMatches => "No matching artwork. Reset the filters to see all artwork.",
+                State::Failed(Failure::Cancelled) if self.reading => "Cancelling the gallery scan…",
+                State::Failed(Failure::Cancelled) => "Gallery scan cancelled. Refresh to try again.",
+                State::Failed(_) => "Couldn’t read the complete gallery. Check the folder and refresh.",
+                State::Ready => "",
+            };
+            if !status.is_empty() {
+                list = list.child(div().py_2().child(status));
+            }
+            let mut selected = None;
+            for row in self.view.rows() {
+                let (width, height) = row.artwork.dimensions();
+                let mut details = format!("{width} × {height}");
+                if let Some(stack) = row.artwork.stack() {
+                    details.push_str("  ·  ");
+                    details.push_str(stack);
+                }
+                let preview = div()
+                    .w(px(84.))
+                    .h(px(64.))
+                    .flex_shrink_0()
+                    .bg(rgb(0x111113))
+                    .flex()
+                    .items_center()
+                    .justify_center();
+                let preview = if matches!(row.preview, Preview::Ready(_))
+                    && let Some(image) = self.images.get(row.artwork.id())
+                {
+                    preview.child(img(image.clone()).size_full().object_fit(ObjectFit::Contain))
+                } else {
+                    preview.text_xs().child(match row.preview {
+                        Preview::Pending => "Loading…",
+                        Preview::Changed => "Refresh",
+                        Preview::HandedOff => "Requested",
+                        Preview::Missing | Preview::Unreadable | Preview::Ready(_) => "No preview",
+                    })
+                };
+                if row.can_open {
+                    selected = Some(row.token.clone());
+                }
+                let token = row.token;
+                list = list.child(
+                    div()
+                        .id(row.artwork.id().widget_key())
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .p_2()
+                        .bg(rgb(if row.selected { 0x73313a } else { 0x222124 }))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |pane, _, _, cx| {
+                            if pane.view.select(&token) {
+                                cx.notify();
+                            }
+                        }))
+                        .child(preview)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().truncate().child(row.artwork.title().to_owned()))
+                                .child(div().truncate().text_xs().text_color(rgb(0xe8dfd0)).child(details)),
+                        ),
+                );
+            }
+            let page = self.view.first() / PAGE_ROWS;
+            let count = self.view.count();
+            let mut footer = div().flex().flex_wrap().items_center().gap_2().flex_shrink_0();
+            if count > 0 {
+                footer = footer.child(format!(
+                    "{}–{} of {count}",
+                    self.view.first() + 1,
+                    (self.view.first() + PAGE_ROWS).min(count)
+                ));
+            }
+            if let Some(prev) = page.checked_sub(1) {
+                footer = footer.child(Self::button("gallery-prev", "Previous", move |p, _, cx| p.page(prev, cx), cx));
+            }
+            if self.view.first() + PAGE_ROWS < count {
+                footer = footer.child(Self::button("gallery-next", "Next", move |p, _, cx| p.page(page + 1, cx), cx));
+            }
+            if self.open.is_none() {
+                footer = footer.child("Document opening is unavailable.");
+            } else if let Some(token) = selected {
+                footer = footer.child(Self::button(
+                    "gallery-open",
+                    "Open",
+                    move |p, win, cx| {
+                        if let Some(open) = &mut p.open {
+                            let result = p.view.take_open(&token);
+                            if let Some(cell) = p.view.cells.get(token.index)
+                                && matches!(cell.preview, Preview::Changed | Preview::HandedOff)
+                                && let Some(image) = p.images.remove(cell.row.id())
+                            {
+                                cx.drop_image(image, Some(win));
+                            }
+                            if let Ok(request) = result {
+                                open(request, win, cx);
+                            }
+                            cx.notify();
+                        }
+                    },
+                    cx,
+                ));
+            }
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .bg(rgb(0x19181a))
+                .text_color(rgb(0xece7e2))
+                .text_sm()
+                .child(bar)
+                .child(list)
+                .child(footer)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
