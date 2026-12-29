@@ -433,20 +433,26 @@ mod tests {
     use super::*;
     use crate::viewport::{LogicalRect, TargetLimits};
 
-    fn geometry(scale: f64) -> Geometry {
+    type Check<T = ()> = Result<T, String>;
+
+    fn detail(error: impl std::fmt::Debug) -> String {
+        format!("{error:?}")
+    }
+
+    fn geometry(scale: f64) -> Check<Geometry> {
         Geometry::new(
             LogicalRect { left: 100.0, top: 50.0, width: 200.0, height: 100.0 },
             scale,
             TargetLimits { max_edge: 1024, max_bytes: 4 * 1024 * 1024 },
         )
-        .unwrap()
+        .map_err(detail)
     }
 
-    fn router() -> CaptureRouter {
-        let mut r = CaptureRouter::new().unwrap();
-        r.set_geometry(Some(geometry(1.5))).unwrap();
-        r.set_focus(Focus::Canvas).unwrap();
-        r
+    fn router() -> Check<CaptureRouter> {
+        let mut r = CaptureRouter::new().map_err(detail)?;
+        assert_eq!(r.set_geometry(Some(geometry(1.5)?)), Ok(None));
+        assert_eq!(r.set_focus(Focus::Canvas), Ok(None));
+        Ok(r)
     }
 
     fn event(router: &CaptureRouter, kind: Kind, contact: u64) -> ContactEvent {
@@ -465,13 +471,13 @@ mod tests {
     }
 
     #[test]
-    fn measured_pen_axes_and_pressure_survive_pixel_mapping() {
-        let mut r = router();
+    fn measured_pen_axes_and_pressure_survive_pixel_mapping() -> Check {
+        let mut r = router()?;
         let event = event(&r, Kind::StylusEraser, 1);
         let input = pen();
         let EventResult::Dispatch(Command::Down { id, kind, sample, tilt_known }) = r.down(event, Hit::Canvas, input)
         else {
-            panic!("expected an eraser down")
+            return Err("expected an eraser down".into());
         };
         assert_eq!(kind, Kind::StylusEraser);
         assert!(tilt_known);
@@ -483,18 +489,19 @@ mod tests {
         let EventResult::Dispatch(Command::Move { id: moved, sample }) =
             r.moved(event, NativeSample { x: 310.0, y: 151.0, time_ms: 6.5, pressure: Some(0.0), ..input })
         else {
-            panic!("expected captured move outside bounds")
+            return Err("expected captured move outside bounds".into());
         };
         assert_eq!(moved, id);
         assert_eq!((sample.x, sample.y), (315.0, 151.5));
         assert_eq!(sample.pressure, Pressure::Measured(0.0));
         assert!(matches!(r.up(event, None), EventResult::Dispatch(Command::Up { sample: None, .. })));
         assert_eq!(r.count(), 0);
+        Ok(())
     }
 
     #[test]
-    fn unknown_pen_pressure_and_hover_do_not_create_mouse_strokes() {
-        let mut r = router();
+    fn unknown_pen_pressure_and_hover_do_not_create_mouse_strokes() -> Check {
+        let mut r = router()?;
         let event = event(&r, Kind::Stylus, 1);
         assert_eq!(
             r.down(event, Hit::Canvas, NativeSample { pressure: None, ..pen() }),
@@ -508,7 +515,7 @@ mod tests {
         let EventResult::Dispatch(Command::Down { tilt_known, sample, .. }) =
             r.down(event, Hit::Canvas, NativeSample { lean: None, roll: None, ..pen() })
         else {
-            panic!("expected measured pressure without optional axes")
+            return Err("expected measured pressure without optional axes".into());
         };
         assert!(!tilt_known);
         assert!(sample.lean.is_none() && sample.roll.is_none());
@@ -521,11 +528,12 @@ mod tests {
             r.up(event, Some(NativeSample { pressure: None, time_ms: 8.0, ..pen() })),
             EventResult::Dispatch(Command::Up { sample: None, .. })
         ));
+        Ok(())
     }
 
     #[test]
-    fn compatibility_mouse_and_focus_only_click_are_never_admitted() {
-        let mut r = router();
+    fn compatibility_mouse_and_focus_only_click_are_never_admitted() -> Check {
+        let mut r = router()?;
         let mouse = event(&r, Kind::Mouse, 1);
         let compatibility = ContactEvent { source: Source::CompatibilityMouse, ..mouse };
         assert_eq!(r.down(compatibility, Hit::Canvas, pen()), EventResult::Rejected(Rejection::CompatibilityMouse));
@@ -533,7 +541,7 @@ mod tests {
         assert_eq!(r.down(mouse, Hit::Interface, pen()), EventResult::Rejected(Rejection::NotCanvas));
         let EventResult::Dispatch(Command::Down { sample, kind, tilt_known, .. }) = r.down(mouse, Hit::Canvas, pen())
         else {
-            panic!("expected a genuine mouse")
+            return Err("expected a genuine mouse".into());
         };
         assert_eq!(kind, Kind::Mouse);
         assert_eq!(sample.pressure, Pressure::MouseConvention);
@@ -541,11 +549,12 @@ mod tests {
         assert!(sample.lean.is_none() && sample.roll.is_none() && !tilt_known);
         assert_eq!(r.up(compatibility, None), EventResult::Rejected(Rejection::CompatibilityMouse));
         assert_eq!(r.count(), 1);
+        Ok(())
     }
 
     #[test]
-    fn invalid_and_reordered_samples_never_make_a_new_dab() {
-        let mut r = router();
+    fn invalid_and_reordered_samples_never_make_a_new_dab() -> Check {
+        let mut r = router()?;
         let p = event(&r, Kind::Stylus, 1);
         assert!(matches!(r.down(p, Hit::Canvas, pen()), EventResult::Dispatch(Command::Down { .. })));
         for invalid in [
@@ -567,20 +576,21 @@ mod tests {
             EventResult::Dispatch(Command::CancelOne { .. })
         ));
         assert_eq!(r.count(), 0);
+        Ok(())
     }
 
     #[test]
-    fn focus_resize_and_session_epochs_cancel_before_reuse() {
-        let mut r = router();
+    fn focus_resize_and_session_epochs_cancel_before_reuse() -> Check {
+        let mut r = router()?;
         let old = event(&r, Kind::Mouse, 1);
         assert!(matches!(r.down(old, Hit::Canvas, pen()), EventResult::Dispatch(Command::Down { .. })));
         assert_eq!(r.set_focus(Focus::Interface), Ok(Some(Command::CancelAll)));
         assert_eq!(r.count(), 0);
         assert_eq!(r.up(old, None), EventResult::Rejected(Rejection::StaleEpoch));
-        r.set_focus(Focus::Canvas).unwrap();
+        assert_eq!(r.set_focus(Focus::Canvas), Ok(None));
         let next = event(&r, Kind::Mouse, 1);
         assert!(matches!(r.down(next, Hit::Canvas, pen()), EventResult::Dispatch(Command::Down { .. })));
-        assert_eq!(r.set_geometry(Some(geometry(2.0))), Ok(Some(Command::CancelAll)));
+        assert_eq!(r.set_geometry(Some(geometry(2.0)?)), Ok(Some(Command::CancelAll)));
         assert_eq!(r.moved(next, pen()), EventResult::Rejected(Rejection::StaleEpoch));
         let third = event(&r, Kind::Mouse, 1);
         assert!(matches!(r.down(third, Hit::Canvas, pen()), EventResult::Dispatch(Command::Down { .. })));
@@ -588,25 +598,26 @@ mod tests {
         assert_eq!(r.up(third, None), EventResult::Rejected(Rejection::StaleEpoch));
         let fresh = event(&r, Kind::Mouse, 1);
         assert_eq!(r.down(fresh, Hit::Canvas, pen()), EventResult::Rejected(Rejection::NotCanvas));
-        r.set_focus(Focus::Canvas).unwrap();
+        assert_eq!(r.set_focus(Focus::Canvas), Ok(None));
         let fresh = event(&r, Kind::Mouse, 1);
         assert_eq!(r.down(fresh, Hit::Canvas, pen()), EventResult::Rejected(Rejection::NoGeometry));
         assert_eq!(r.count(), 0);
+        Ok(())
     }
 
     #[test]
-    fn touch_contacts_are_distinct_cancellable_and_bounded() {
-        let mut r = router();
+    fn touch_contacts_are_distinct_cancellable_and_bounded() -> Check {
+        let mut r = router()?;
         let a = event(&r, Kind::Finger, 1);
         let mut b = a;
         b.key.device = 2;
         let no_force = NativeSample { pressure: None, ..pen() };
         let EventResult::Dispatch(Command::Down { id: id_a, sample, .. }) = r.down(a, Hit::Canvas, no_force) else {
-            panic!("finger contact missing")
+            return Err("finger contact missing".into());
         };
         assert_eq!(sample.pressure, Pressure::UnmeasuredFinger);
         let EventResult::Dispatch(Command::Down { id: id_b, .. }) = r.down(b, Hit::Canvas, no_force) else {
-            panic!("second device contact missing")
+            return Err("second device contact missing".into());
         };
         assert_ne!(id_a, id_b);
         assert_eq!(r.down(a, Hit::Canvas, no_force), EventResult::Rejected(Rejection::DuplicateContact));
@@ -619,49 +630,53 @@ mod tests {
         assert_eq!(r.count(), MAX_CAPTURES);
         let excess = event(&r, Kind::Finger, 99);
         assert_eq!(r.down(excess, Hit::Canvas, no_force), EventResult::Rejected(Rejection::Capacity));
+        Ok(())
     }
 
     #[test]
-    fn simultaneous_move_rejects_bad_group_atomically_and_preserves_order() {
-        let mut r = router();
+    fn simultaneous_move_rejects_bad_group_atomically_and_preserves_order() -> Check {
+        let mut r = router()?;
         let e1 = event(&r, Kind::Finger, 11);
         let e2 = event(&r, Kind::Finger, 12);
         let EventResult::Dispatch(Command::Down { id: a, .. }) = r.down(e1, Hit::Canvas, pen()) else {
-            panic!("finger missing")
+            return Err("finger missing".into());
         };
         let EventResult::Dispatch(Command::Down { id: b, .. }) = r.down(e2, Hit::Canvas, pen()) else {
-            panic!("finger missing")
+            return Err("finger missing".into());
         };
         let newer = NativeSample { time_ms: 8.0, ..pen() };
         let invalid = NativeSample { time_ms: 2.0, ..pen() };
         assert_eq!(r.move_together(&[(e1, newer), (e2, invalid)]), Err(Rejection::InvalidSample));
         let earlier = NativeSample { time_ms: 7.0, ..pen() };
-        let moved = r.move_together(&[(e2, earlier), (e1, earlier)]).unwrap();
+        let moved = r.move_together(&[(e2, earlier), (e1, earlier)]).map_err(detail)?;
         assert_eq!(moved.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [b, a]);
         assert_eq!(r.move_together(&[(e1, newer), (e1, newer)]), Err(Rejection::DuplicateContact));
+        Ok(())
     }
 
     #[test]
-    fn another_window_epoch_cannot_terminate_capture() {
-        let mut a = router();
-        let b = router();
+    fn another_window_epoch_cannot_terminate_capture() -> Check {
+        let mut a = router()?;
+        let b = router()?;
         let old = event(&a, Kind::Mouse, 1);
         assert!(matches!(a.down(old, Hit::Canvas, pen()), EventResult::Dispatch(Command::Down { .. })));
         let foreign = event(&b, Kind::Mouse, 1);
         assert_eq!(a.up(foreign, None), EventResult::Rejected(Rejection::StaleEpoch));
         assert_eq!(a.count(), 1);
+        Ok(())
     }
 
     #[test]
-    fn changed_kind_release_cancels_without_retyping_stroke() {
-        let mut r = router();
+    fn changed_kind_release_cancels_without_retyping_stroke() -> Check {
+        let mut r = router()?;
         let p = event(&r, Kind::Stylus, 1);
         let EventResult::Dispatch(Command::Down { id, .. }) = r.down(p, Hit::Canvas, pen()) else {
-            panic!("pen contact missing")
+            return Err("pen contact missing".into());
         };
         let flipped = ContactEvent { source: Source::Native(Kind::StylusEraser), ..p };
         assert_eq!(r.moved(flipped, pen()), EventResult::Rejected(Rejection::KindChanged));
         assert_eq!(r.up(flipped, Some(pen())), EventResult::Dispatch(Command::CancelOne { id }));
         assert_eq!(r.count(), 0);
+        Ok(())
     }
 }
