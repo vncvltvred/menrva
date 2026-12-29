@@ -17,7 +17,7 @@ const PANEL: u32 = 0x222124;
 const WELL: u32 = 0x111113;
 const EDGE: u32 = 0x494549;
 const INK: u32 = 0xece7e2;
-const MUTED: u32 = 0xbbb2b5;
+
 const TEAL: u32 = 0x50b8aa;
 const CRIMSON: u32 = 0x73313a;
 
@@ -110,6 +110,7 @@ pub mod study_view;
 pub struct Inspector {
     #[cfg(feature = "native-viewport")]
     preview_only: bool,
+    colors: crate::panel_chrome::PanelTokens,
     pane: Pane,
     token: SessionToken,
     revision: u64,
@@ -128,6 +129,7 @@ impl Inspector {
         Self {
             #[cfg(feature = "native-viewport")]
             preview_only: false,
+            colors: crate::panel_chrome::PanelTokens::DARK,
             pane,
             token,
             revision,
@@ -202,6 +204,26 @@ impl Inspector {
         cx.notify();
     }
 
+    fn commit_button(
+        &self,
+        id: &str,
+        label: &str,
+        action: impl Into<Action>,
+        cx: &Buttons<'_, '_, Self>,
+    ) -> Stateful<Div> {
+        let button = self.button(id, label, action, cx);
+        #[cfg(feature = "native-viewport")]
+        if self.preview_only {
+            return button;
+        }
+        button.bg(rgb(CRIMSON))
+    }
+
+    fn note(&self, text: impl Into<String>) -> Div {
+        let text: String = text.into();
+        div().text_xs().text_color(rgb(self.colors.secondary)).flex_shrink_0().child(text)
+    }
+
     fn button(
         &self,
         id: impl Into<String>,
@@ -228,7 +250,20 @@ impl Inspector {
         let id: String = id.into();
         #[cfg(feature = "native-viewport")]
         if self.preview_only && study_view::inactive(&action) {
-            return div().id(id).opacity(0.52).aria_label(format!("{name} · unavailable in study")).child(label);
+            // Informational only. No activation or native focus registration.
+            return div()
+                .id(id)
+                .role(Role::Label)
+                .aria_label(name)
+                .aria_description("Unavailable in this read-only study.")
+                .flex_shrink_0()
+                .text_sm()
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .bg(rgb(self.colors.surface))
+                .text_color(rgb(self.colors.text))
+                .child(label);
         }
         let base = div()
             .flex_shrink_0()
@@ -276,10 +311,6 @@ fn stack() -> Div {
 fn row() -> Div {
     div().flex().flex_wrap().items_center().gap_1().flex_shrink_0()
 }
-fn note(text: impl Into<String>) -> Div {
-    let text: String = text.into();
-    div().text_xs().text_color(rgb(MUTED)).flex_shrink_0().child(text)
-}
 fn chip(code: u32) -> Div {
     div().w(px(24.)).h(px(24.)).flex_shrink_0().bg(rgb(code)).border_1().border_color(rgb(EDGE))
 }
@@ -315,7 +346,7 @@ impl Inspector {
         let (body, footer) = match &self.pane {
             Pane::Colour(v) => self.colour(v, cx),
             Pane::Brush(b) => self.brush(b, cx),
-            Pane::Unavailable(reason) => (stack().child(note(reason.clone())), stack()),
+            Pane::Unavailable(reason) => (stack().child(self.note(reason.clone())), stack()),
         };
         root.flex()
             .flex_col()
@@ -323,12 +354,12 @@ impl Inspector {
             .min_w_0()
             .h_full()
             .gap_2()
-            .text_color(rgb(INK))
+            .text_color(rgb(self.colors.text))
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(
                 div().id("paint-scroll").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).child(body),
             )
-            .children(self.status.as_ref().map(|message| note(message.clone()).text_color(rgb(INK))))
+            .children(self.status.as_ref().map(|message| self.note(message.clone()).text_color(rgb(self.colors.text))))
             .child(footer)
     }
 }

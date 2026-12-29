@@ -414,6 +414,7 @@ impl Presentation {
                 let inspector = cx.new(|_| {
                     let mut view = Inspector::new(token, inspector.revision, inspector.pane, submit);
                     view.preview_only = true;
+                    view.colors = self.colors;
                     view
                 });
                 let studio = cx.new(|_| ScienceStudio::new(*studio, self.colors));
@@ -452,6 +453,10 @@ impl Presentation {
     pub fn set_colors(&mut self, colors: PanelTokens, cx: &mut Context<Self>) {
         self.colors = colors;
         if let Some(widgets) = &self.widgets {
+            widgets.inspector.update(cx, |view, cx| {
+                view.colors = colors;
+                cx.notify();
+            });
             widgets.studio.update(cx, |view, cx| view.set_colors(colors, cx));
         }
         cx.notify();

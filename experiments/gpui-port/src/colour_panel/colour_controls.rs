@@ -23,27 +23,30 @@ fn atlas_source(clipped: bool) -> &'static str {
     if clipped { "Atlas source · clipped sRGB" } else { "Atlas source · sRGB" }
 }
 
-fn paint_preview(title: &str, reference: &NativeAtlasStudyReference) -> Div {
-    let route = match reference.route {
-        NativeAtlasStudyRoute::BuiltinRgb { outside_srgb: false } => "built-in RGB",
-        NativeAtlasStudyRoute::BuiltinRgb { outside_srgb: true } => "clipped to sRGB",
-        NativeAtlasStudyRoute::OwnedRgbIcc => "owned RGB ICC · gamut unknown",
-        NativeAtlasStudyRoute::PressIcc => "press ICC · gamut unknown",
-    };
-    let white = if reference.uses_white_override() { "\nNominal display white override" } else { "" };
-    row().child(chip(reference.srgb)).child(note(format!("{title} · sRGB #{:06X}\n{route}{white}", reference.srgb)))
-}
-
 impl Inspector {
+    fn paint_preview(&self, title: &str, reference: &NativeAtlasStudyReference) -> Div {
+        let route = match reference.route {
+            NativeAtlasStudyRoute::BuiltinRgb { outside_srgb: false } => "built-in RGB",
+            NativeAtlasStudyRoute::BuiltinRgb { outside_srgb: true } => "clipped to sRGB",
+            NativeAtlasStudyRoute::OwnedRgbIcc => "owned RGB ICC · gamut unknown",
+            NativeAtlasStudyRoute::PressIcc => "press ICC · gamut unknown",
+        };
+        let white = if reference.uses_white_override() { "\nNominal display white override" } else { "" };
+        row()
+            .child(chip(reference.srgb))
+            .child(self.note(format!("{title} · sRGB #{:06X}\n{route}{white}", reference.srgb)))
+    }
+
     pub(super) fn colour(&self, v: &ColourView, cx: &Buttons<'_, '_, Self>) -> (Div, Div) {
         let mut body = stack().child(format!("Paint code #{:06X}", v.paint.code()));
         if let Some(current) = &v.current {
-            body =
-                body.child(note(paint_space(current.route, &current.profile))).child(paint_preview("Study", current));
+            body = body
+                .child(self.note(paint_space(current.route, &current.profile)))
+                .child(self.paint_preview("Study", current));
         } else {
             body = body
-                .child(note(format!("Document profile · {}", v.profile)))
-                .child(note("Managed preview unavailable for this profile."));
+                .child(self.note(format!("Document profile · {}", v.profile)))
+                .child(self.note("Managed preview unavailable for this profile."));
         }
         body = body.child(self.palette(v, cx));
         for group in [Group::Channels, Group::Atlas, Group::Appearance] {
@@ -68,10 +71,10 @@ impl Inspector {
                     let title = atlas_source(choice.is_clipped());
                     let source = row()
                         .child(chip(a.chip.rgb))
-                        .child(note(format!("{} · {title} #{:06X}", a.notation, a.chip.rgb)));
+                        .child(self.note(format!("{} · {title} #{:06X}", a.notation, a.chip.rgb)));
                     footer.child(source).child(match &v.atlas_destination {
-                        Some(reference) => paint_preview("Same code as paint", reference),
-                        None => note("Same code as paint · preview unsupported for this profile."),
+                        Some(reference) => self.paint_preview("Same code as paint", reference),
+                        None => self.note("Same code as paint · preview unsupported for this profile."),
                     })
                 }
                 Selection::Channels(paint) | Selection::Swatch { paint, .. } => {
@@ -80,31 +83,31 @@ impl Inspector {
                         _ => "RGB edit".into(),
                     };
                     let code = paint.code();
-                    footer.child(note(format!("{detail} · paint code #{code:06X}"))).child(match v.preview_srgb {
-                        Some(srgb) => row().child(chip(srgb)).child(note(format!("Study sRGB #{srgb:06X}"))),
-                        None => note("Managed preview unavailable for this profile."),
+                    footer.child(self.note(format!("{detail} · paint code #{code:06X}"))).child(match v.preview_srgb {
+                        Some(srgb) => row().child(chip(srgb)).child(self.note(format!("Study sRGB #{srgb:06X}"))),
+                        None => self.note("Managed preview unavailable for this profile."),
                     })
                 }
             };
             footer = footer.child(
                 row()
                     .child(self.button("discard", "Discard", ColourIntent::Discard, cx))
-                    .child(self.button(label, label, apply, cx).bg(rgb(CRIMSON))),
+                    .child(self.commit_button(label, label, apply, cx)),
             );
         } else {
-            footer = footer.child(note("Select a swatch or edit RGB to stage a colour."));
+            footer = footer.child(self.note("Select a swatch or edit RGB to stage a colour."));
         }
         (body, footer)
     }
 
     fn palette(&self, v: &ColourView, cx: &Buttons<'_, '_, Self>) -> Div {
-        let Some(page) = &v.palette else { return note("No palette available.") };
+        let Some(page) = &v.palette else { return self.note("No palette available.") };
         let mut pages = row();
         if let Some(i) = page.index.checked_sub(1) {
             pages =
                 pages.child(self.named_button("prev-palette", "‹", "Previous palette", ColourIntent::Browse(i), cx));
         }
-        pages = pages.child(note(format!("{} / {}", u64::from(page.index) + 1, page.count)));
+        pages = pages.child(self.note(format!("{} / {}", u64::from(page.index) + 1, page.count)));
         if let Some(i) = page.index.checked_add(1).filter(|i| (*i as usize) < page.count) {
             pages = pages.child(self.named_button("next-palette", "›", "Next palette", ColourIntent::Browse(i), cx));
         }
@@ -139,7 +142,7 @@ impl Inspector {
 
     fn channels(&self, v: &ColourView, cx: &Buttons<'_, '_, Self>) -> Div {
         let [_, r, g, b] = v.channels().code().to_be_bytes();
-        let mut panel = stack().child(note("Edit the current canvas code. Other channels keep their precision."));
+        let mut panel = stack().child(self.note("Edit the current canvas code. Other channels keep their precision."));
         for (channel, name, value) in
             [(Channel::Red, "Red", r), (Channel::Green, "Green", g), (Channel::Blue, "Blue", b)]
         {
@@ -156,7 +159,7 @@ impl Inspector {
                     ));
                 }
             }
-            panel = panel.child(note(format!("{name}  {value}"))).child(steps);
+            panel = panel.child(self.note(format!("{name}  {value}"))).child(steps);
         }
         panel
     }
@@ -172,7 +175,7 @@ impl Inspector {
             ));
         }
         let Some(Selection::Atlas(a)) = &v.staged else {
-            return panel.child(note("Paste an atlas notation such as 5R 5/4 or N 5/."));
+            return panel.child(self.note("Paste an atlas notation such as 5R 5/4 or N 5/."));
         };
         let mut nav = row();
         if let Some(index) = a.index.checked_sub(1) {
@@ -186,21 +189,22 @@ impl Inspector {
             panel.child(nav).child(self.button("copy-notation", "Copy notation", Action::Copy(a.notation.clone()), cx));
         let provenance =
             if a.chip.hue.is_some() { "Renotation · Illuminant C" } else { "Ideal neutral · hue undefined" };
-        panel = panel.child(note(format!("{provenance}\nRelative Y {:.4} · Yw 100", a.source.normalized_y_percent)));
+        panel =
+            panel.child(self.note(format!("{provenance}\nRelative Y {:.4} · Yw 100", a.source.normalized_y_percent)));
         if let Some([x, y]) = a.source.illuminant_c_sample_xy() {
-            panel = panel.child(note(format!("x {x:.5}   y {y:.5}")));
+            panel = panel.child(self.note(format!("x {x:.5}   y {y:.5}")));
         } else {
-            panel = panel.child(note("Chromaticity undefined"));
+            panel = panel.child(self.note("Chromaticity undefined"));
         }
         if !a.chip.in_gamut {
-            panel = panel.child(note("Outside sRGB. The source chip shows a clipped approximation."));
+            panel = panel.child(self.note("Outside sRGB. The source chip shows a clipped approximation."));
             if let Some(i) = a.lower_chroma {
                 panel = panel.child(self.button("less-chroma", "Lower chroma · same H/V", ColourIntent::Atlas(i), cx));
             }
             if let Some((i, d)) = a.nearest_reference {
                 panel = panel
                     .child(self.button("near-reference", format!("In gamut · ΔE₀₀ {d:.2}"), ColourIntent::Atlas(i), cx))
-                    .child(note("Nearest source in D65 Lab. Hue or value may differ."));
+                    .child(self.note("Nearest source in D65 Lab. Hue or value may differ."));
             }
         }
         panel
@@ -209,19 +213,19 @@ impl Inspector {
     fn appearance(&self, v: &ColourView, cx: &Buttons<'_, '_, Self>) -> Div {
         let c = v.conditions;
         let mut panel = stack()
-            .child(note("Hypothetical sRGB D65 study. No display calibration."))
-            .child(note(format!("Current preview\n{}", correlates(v.current_cam))));
+            .child(self.note("Hypothetical sRGB D65 study. No display calibration."))
+            .child(self.note(format!("Current preview\n{}", correlates(v.current_cam))));
         if let Some(draft) = &v.staged {
             if matches!(draft, Selection::Atlas(_)) {
                 let source = atlas_source(draft.is_clipped());
-                panel = panel.child(note(format!("{source}\n{}", correlates(v.staged_cam))));
+                panel = panel.child(self.note(format!("{source}\n{}", correlates(v.staged_cam))));
                 panel = panel.child(if v.atlas_destination.is_some() {
-                    note(format!("Same code as paint\n{}", correlates(v.atlas_destination_cam)))
+                    self.note(format!("Same code as paint\n{}", correlates(v.atlas_destination_cam)))
                 } else {
-                    note("Same code as paint · CAM16 unavailable for this profile.")
+                    self.note("Same code as paint · CAM16 unavailable for this profile.")
                 });
             } else {
-                panel = panel.child(note(format!("Staged paint\n{}", correlates(v.staged_cam))));
+                panel = panel.child(self.note(format!("Staged paint\n{}", correlates(v.staged_cam))));
             }
         }
         let mut surround = row();
@@ -255,7 +259,7 @@ impl Inspector {
                     ));
                 }
             }
-            panel = panel.child(note(format!("{field}   {value}"))).child(actions);
+            panel = panel.child(self.note(format!("{field}   {value}"))).child(actions);
         }
         panel
             .child(self.button(
