@@ -574,6 +574,7 @@ pub enum Reading {
         stamp: ScientificStamp,
         source_dimensions: [u32; 2],
         pixels: [u32; 2],
+        areas: Areas,
         part: PalettePart,
         roi: Region,
         ground: Ground,
@@ -768,6 +769,7 @@ impl Host {
                         stamp: snapshot.stamp,
                         source_dimensions: snapshot.source_dimensions,
                         pixels: [p.width, p.height],
+                        areas,
                         part,
                         roi: options.roi,
                         ground,
@@ -1965,6 +1967,7 @@ impl ScienceStudio {
             stamp,
             source_dimensions: [sw, sh],
             pixels: [w, h],
+            areas,
             part,
             roi,
             ground,
@@ -1991,9 +1994,11 @@ impl ScienceStudio {
                 ScientificSource::Canvas => return pane.child(self.note("Canvas distribution unavailable.")),
             };
             let mut receipt = format!(
-                "{} · {}\n{extent} {sw} × {sh} → sample {w} × {h} · {encoding}\n{part:?} · x {} y {} · {} × {} px\n{interpretation}",
+                "Last prepared region · read-only\n{} · {}\n{extent} {sw} × {sh} → sample {w} × {h} · {encoding}\n\
+                 {} · {part:?}\nx {} y {} · {} × {} px\n{interpretation}",
                 source_name(stamp.source),
                 regional_route(stamp.route),
+                areas.label(),
                 roi.x,
                 roi.y,
                 roi.width,
@@ -2003,9 +2008,7 @@ impl ScienceStudio {
                 use std::fmt::Write;
                 let _ = write!(receipt, "\nTexture set {set} · edits {} · composite {}", stamp.edits, stamp.composite);
             }
-            pane = pane
-                .child("Last prepared region · read-only")
-                .child(self.note(receipt.clone()).id("study-y-region").role(Role::Label).aria_label(receipt));
+            pane = pane.child(self.note(receipt.clone()).id("study-y-region").role(Role::Label).aria_label(receipt));
             pane = pane
                 .child(self.luminance(luminance, *alpha))
                 .child(self.note("Coverage-ranked sRGB8. Weight sums alpha bytes. Each composited pixel weighs 255."))
@@ -2656,10 +2659,12 @@ mod session_tests {
         };
         port.request(palette)?;
         let prepared = host.poll(input, true).map_err(|e| format!("{e:?}"))?.ok_or("no palette result")?;
-        let Some(Ok(Reading::Palette { roi, ground, alpha, encoding, entries, luminance, .. })) = prepared.result()
+        let Some(Ok(Reading::Palette { areas, roi, ground, alpha, encoding, entries, luminance, .. })) =
+            prepared.result()
         else {
             return Err("expected a stored reference palette".into());
         };
+        assert_eq!(*areas, Areas::LeftRight);
         assert_eq!(*roi, Region { x: 1, y: 0, width: 2, height: 1 });
         assert_eq!((*alpha, *encoding), (AlphaPolicy::ExcludeTransparent, Encoding::SrgbStraightRgba8));
         let row = entries.first().ok_or("empty palette")?;
