@@ -247,7 +247,7 @@ pub(crate) fn shape_on_gpu(
     if selection.is_some() != canvas.has_selection() {
         return None;
     }
-    let ends = canvas.row_ends(gpu, targets, selection.is_some())?;
+    let ends = canvas.row_ends_bounded(gpu, targets, selection.is_some(), area)?;
     let (left, top) = (area.x0.max(0).cast_unsigned(), area.y0.max(0).cast_unsigned());
     let rows = area.y1.max(0).cast_unsigned().saturating_sub(top) as usize;
     let at = |x: u32| x.saturating_sub(left) as usize;

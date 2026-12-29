@@ -20170,6 +20170,19 @@ impl Canvas {
     /// row, not the pixels; none if a layer isn't on the GPU (parked), nothing is selected while
     /// `masked`, or the GPU didn't say. Waits for the GPU.
     pub fn row_ends(&self, gpu: &Gpu, layers: &[LayerId], masked: bool) -> Option<Vec<Option<(u32, u32)>>> {
+        self.row_ends_bounded(gpu, layers, masked, self.full())
+    }
+
+    /// As [`Self::row_ends`] when `bounds` already encloses all contributing pixels.
+    /// This is a conservative bound. Both edge stretches are still searched in full.
+    pub fn row_ends_bounded(
+        &self,
+        gpu: &Gpu,
+        layers: &[LayerId],
+        masked: bool,
+        bounds: IRect,
+    ) -> Option<Vec<Option<(u32, u32)>>> {
+        let region = row_end_region(bounds.intersect(self.full()));
         let device = &gpu.device;
         let mask = if masked { Some(&self.selection.as_ref()?.view) } else { None };
         let (h, across) = (self.height, self.width.div_ceil(BOUNDS_STRETCH).max(1));
@@ -20198,7 +20211,11 @@ impl Canvas {
                 render_pass(&mut encoder, "row ends", &target_view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &bind, &[]);
-            pass.draw(0..3, 0..1);
+            // Untouched stretches stay at the cleared sentinel for an empty stretch.
+            if !region.is_empty() {
+                scissor(&mut pass, region);
+                pass.draw(0..3, 0..1);
+            }
             drop(pass);
             targets.push(target);
         }
@@ -23773,6 +23790,15 @@ fn liquify_shows(area: IRect, scale: [f32; 2], full: IRect) -> IRect {
     .intersect(full)
 }
 
+/// Source bounds clipped to the canvas become (row, stretch) coordinates in the target.
+fn row_end_region(bounds: IRect) -> IRect {
+    if bounds.is_empty() {
+        return IRect::EMPTY;
+    }
+    let step = BOUNDS_STRETCH as i32;
+    IRect::new(bounds.y0, bounds.x0 / step, bounds.y1, (bounds.x1 - 1) / step + 1)
+}
+
 /// The whole target drawn (its three vertices) within each of `rects` alone.
 pub(crate) fn draw_within(pass: &mut wgpu::RenderPass<'_>, rects: &[IRect]) {
     for rect in rects {
@@ -24125,6 +24151,14 @@ fn start_reading_part_in(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn row_end_region_keeps_both_edges_and_the_last_short_stretch() {
+        use super::{IRect, row_end_region};
+        assert_eq!(row_end_region(IRect::EMPTY), IRect::EMPTY);
+        assert_eq!(row_end_region(IRect::new(512, 3, 1024, 7)), IRect::new(3, 1, 7, 2));
+        assert_eq!(row_end_region(IRect::new(511, 3, 1025, 7)), IRect::new(3, 0, 7, 3));
+    }
+
     #[test]
     fn native_new_selection_copy_upload_is_proved_before_install_and_never_replaces_existing_owner() {
         use super::{Canvas, IRect};
