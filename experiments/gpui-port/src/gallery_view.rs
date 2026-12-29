@@ -2411,6 +2411,89 @@ mod tests {
     }
 
     #[test]
+    fn completed_preview_cannot_follow_a_reordered_or_restored_browse_row() -> io::Result<()> {
+        use browse::{BrowseKey, BrowseRoster};
+
+        let root = Root::new()?;
+        let dir = root.0.canonicalize()?;
+        let zebra = root.art("z", "Zebra")?;
+        let apple = root.art("a", "Apple")?;
+        preview(&zebra, 17)?;
+        preview(&apple, 201)?;
+        let order = dir.join("order.txt");
+        fs::write(&order, "z\na\n")?;
+        let files = [
+            order,
+            zebra.join("artwork.json"),
+            zebra.join("thumbnail.png"),
+            apple.join("artwork.json"),
+            apple.join("thumbnail.png"),
+        ];
+        let snapshot = || {
+            files
+                .iter()
+                .map(|p| Ok((Stamp::file(fs::symlink_metadata(p)?), fs::read(p)?)))
+                .collect::<io::Result<Vec<_>>>()
+        };
+        let before = snapshot()?;
+
+        for restore in [false, true] {
+            let origin = BrowseOrigin::accept(&dir).map_err(|_| io::Error::other("choice"))?;
+            let mut view = GalleryView::browse(origin);
+            refresh(&mut view);
+            let id = |at| view.rows().nth(at).map(|r| r.artwork.id().clone()).ok_or_else(|| io::Error::other("row"));
+            let z = id(0)?;
+            let a = id(1)?;
+            assert_ne!(z, a);
+            let stale = next(&mut view)?.read();
+            let held = Arc::downgrade(&stale.permit);
+            assert_eq!(stale.token, token(&view, 0)?);
+            assert!(view.set_filter(Filter { sort: Sort::Title, ..Filter::default() }));
+            assert_eq!(view.rows().map(|r| r.artwork.title()).collect::<Vec<_>>(), ["Apple", "Zebra"]);
+            let expected = if restore {
+                assert!(view.set_filter(Filter { query: "zebra".into(), ..Filter::default() }));
+                assert_eq!(view.count(), 1);
+                assert!(view.set_filter(Filter::default()));
+                [(&z, 17), (&a, 201)]
+            } else {
+                [(&a, 201), (&z, 17)]
+            };
+
+            // Even a current receipt, the original permit and a matching
+            // artwork at the original index cannot revive the retired page.
+            assert!(matches!(&stale.content, Some((review, Observation::File(_), Preview::Ready(p)))
+                if review.id() == &z && review.reviewed_path().is_some() && p.rgba == [17, 45, 67, 255]));
+            assert_eq!(view.rows().map(|r| r.artwork.id()).collect::<Vec<_>>(), expected.map(|(id, _)| id));
+            assert_ne!(stale.token, token(&view, 0)?);
+            assert!(stale.token.page.load(Ordering::Acquire));
+            assert!(view.busy.ptr_eq(&held) && view.next_thumbnail().is_none());
+            assert!(!view.publish_thumbnail(stale), "restored order = {restore}");
+            assert!(held.upgrade().is_none());
+            assert!(view.cells.iter().all(|c| matches!(c.preview, Preview::Pending) && c.review.is_none()));
+
+            for (at, (id, red)) in expected.into_iter().enumerate() {
+                let job = next(&mut view)?;
+                assert_eq!(job.row.id(), id);
+                assert_eq!(job.token, token(&view, at)?);
+                assert!(view.publish_thumbnail(job.read()));
+                let cell = view.cells.get(at).ok_or_else(|| io::Error::other("cell"))?;
+                assert_eq!(cell.review.as_ref().map(OpenRequest::id), Some(id));
+                assert!(matches!(&cell.preview, Preview::Ready(p) if p.rgba == [red, 45, 67, 255]));
+            }
+            assert!(view.next_thumbnail().is_none());
+            assert!(!view.rows().any(|row| row.selected || row.can_open));
+            let roster = BrowseRoster::capture(&view, false, false, false).ok_or_else(|| io::Error::other("roster"))?;
+            assert!(roster.resolve(&roster, &BrowseKey::Control("gallery-open")).is_none());
+        }
+
+        assert_eq!(snapshot()?, before);
+        assert_eq!(fs::read_dir(dir)?.count(), 3);
+        assert_eq!(fs::read_dir(zebra)?.count(), 2);
+        assert_eq!(fs::read_dir(apple)?.count(), 2);
+        Ok(())
+    }
+
+    #[test]
     fn page_limit_abandoned_work_and_stale_messages() -> io::Result<()> {
         let root = Root::new()?;
         for n in 0..PAGE_ROWS + 2 {
