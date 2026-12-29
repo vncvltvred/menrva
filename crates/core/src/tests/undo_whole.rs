@@ -217,6 +217,140 @@ fn a_step_that_would_drop_paint_kept_off_the_canvas_is_neither_kept_nor_opened()
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(any(unix, windows))]
+#[test]
+fn unavailable_declared_outside_paint_refuses_editing_but_preserves_exact_gallery_title_edit_and_retry() {
+    let _one = crate::storage::simulated::ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::storage::simulated::fresh();
+    let gpu = Gpu::headless().unwrap();
+    let side = 64;
+    let root = std::env::temp_dir().join(format!("menrva-outside-unavailable-{}", crate::gallery::fresh_name()));
+    let gallery = crate::ArtworkStore::open(text(&root));
+    let dir = PathBuf::from(gallery.new_folder(None));
+    let s = CanvasSession::new(side, side);
+    show(&s, &gpu, side);
+    let layer = {
+        let mut st = s.shared.lock();
+        let layer = st.doc.current();
+        st.canvas.as_mut().unwrap().put_layer_region(layer, 18, 18, 8, 8, [220, 60, 10, 255].repeat(64));
+        layer
+    };
+    let initial = layer_rgba(&s, layer.0);
+    s.set_keep_off_canvas_paint(true);
+    s.transform_begin().unwrap();
+    s.transform_grab(TransformHandle::Move, 22.0, 22.0);
+    s.transform_drag(63.0, 22.0).unwrap();
+    s.transform_release().unwrap();
+    s.transform_end(true);
+    let transformed = layer_rgba(&s, layer.0);
+    assert_ne!(transformed, initial);
+    let hidden = {
+        let st = s.shared.lock();
+        st.doc.layer(layer).unwrap().outside.as_ref().unwrap().encode().unwrap()
+    };
+    assert!(hidden.len() > 4);
+    s.add_layer(); // leave a second row for an explicit deletion control
+    s.save(text(&dir)).unwrap();
+    drop(s);
+
+    let marker = dir.join("artwork.json");
+    let before = std::fs::read(&marker).unwrap();
+    let document: serde_json::Value = serde_json::from_slice(&before).unwrap();
+    let outside = document["outside"].as_array().unwrap();
+    assert_eq!(outside.len(), 1);
+    let hash = outside[0][1].as_u64().unwrap();
+    assert_eq!(hash, crate::project::pixels_hash(&hidden));
+    let file = dir.join("layers").join(format!("{}-{hash:016x}.outside", layer.0));
+    assert_eq!(std::fs::read(&file).unwrap(), hidden);
+    let visible = std::fs::read(crate::project::layer_path(&dir, layer)).unwrap();
+
+    for kind in [std::io::ErrorKind::PermissionDenied, std::io::ErrorKind::NotFound] {
+        crate::project::recovery_read_hook::with_error(&file, 0, kind, || {
+            // Both errors happen after observing the actual named file.
+            // No editable owner can claim its transform state without it.
+            assert!(CanvasSession::open(text(&dir)).is_err());
+            let preview = CanvasSession::open_to_read(text(&dir)).unwrap();
+            assert!(preview.shared.lock().doc.layer(layer).unwrap().outside.is_none());
+            assert!(preview.set_name("Refused read-only edit".into())); // i18n: literal — native fixture title
+            assert!(preview.save(text(&dir)).is_err());
+            drop(preview);
+        });
+        assert_eq!(std::fs::read(&file).unwrap(), hidden);
+        assert_eq!(std::fs::read(&marker).unwrap(), before);
+        assert_eq!(std::fs::read(crate::project::layer_path(&dir, layer)).unwrap(), visible);
+    }
+    // The real closed-artwork title write does not reconstruct layer state.
+    // It remains safe even while the off-canvas file cannot be opened.
+    crate::project::recovery_read_hook::with_error(&file, 0, std::io::ErrorKind::PermissionDenied, || {
+        let title = gallery.capture_published_artwork_receipt(&text(&dir)).unwrap();
+        assert!(gallery.rename_artwork_reviewed(&title, "Title while paint unavailable")); // i18n: literal — native fixture title
+    });
+    let renamed: serde_json::Value = serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+    assert_eq!(renamed["outside"], document["outside"]);
+    assert_eq!(renamed["document"], document["document"]);
+    assert_eq!(std::fs::read(&file).unwrap(), hidden);
+    assert_eq!(std::fs::read(crate::project::layer_path(&dir, layer)).unwrap(), visible);
+
+    // Fresh editable admission returns the actual off-canvas data again.
+    let reopened = opened(&dir, None, &gpu, side);
+    assert_eq!(reopened.name(), "Title while paint unavailable"); // i18n: literal — native fixture title
+    assert_eq!(layer_rgba(&reopened, layer.0), transformed);
+    {
+        let st = reopened.shared.lock();
+        assert_eq!(st.doc.layer(layer).unwrap().outside.as_ref().unwrap().encode().unwrap(), hidden);
+    }
+    assert!(reopened.set_name("Healthy title-only save".into())); // i18n: literal — native fixture title
+    reopened.save(text(&dir)).unwrap();
+    let healthy: serde_json::Value = serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+    assert_eq!(healthy["outside"], renamed["outside"]);
+    assert_eq!(std::fs::read(&file).unwrap(), hidden);
+
+    // Preserve the previously supported partial recovery only when the
+    // member is genuinely absent before read, or actual bytes demonstrably
+    // fail their saved hash. These are not transient observation failures.
+    for damaged in [false, true] {
+        let salvage = copied(&dir, if damaged { "outside-damaged" } else { "outside-absent" });
+        let member = salvage.join("layers").join(file.file_name().unwrap());
+        if damaged {
+            std::fs::write(&member, b"PCO1-invalid").unwrap();
+        } else {
+            std::fs::remove_file(&member).unwrap();
+        }
+        let recovered = CanvasSession::open(text(&salvage)).unwrap();
+        assert!(recovered.shared.lock().doc.layer(layer).unwrap().outside.is_none());
+        assert_eq!(std::fs::read(crate::project::layer_path(&salvage, layer)).unwrap(), visible);
+        drop(recovered);
+    }
+
+    // Explicitly bring the recovered pixels back onto the canvas.
+    reopened.set_keep_off_canvas_paint(true);
+    assert!(reopened.select_layer(layer.0));
+    reopened.transform_begin().unwrap();
+    reopened.transform_grab(TransformHandle::Move, 63.0, 22.0);
+    reopened.transform_drag(22.0, 22.0).unwrap();
+    reopened.transform_release().unwrap();
+    reopened.transform_end(true);
+    assert_eq!(layer_rgba(&reopened, layer.0), initial);
+    assert!(reopened.shared.lock().doc.layer(layer).unwrap().outside.is_none());
+    // Undo the intentional movement, then delete the actual formerly
+    // unavailable layer. Obsolete root paint is removed by normal policy.
+    assert!(reopened.undo().is_some());
+    assert_eq!(reopened.shared.lock().doc.layer(layer).unwrap().outside.as_ref().unwrap().encode().unwrap(), hidden);
+    assert!(reopened.delete_layer(layer.0));
+    reopened.save(text(&dir)).unwrap();
+    assert!(!file.exists());
+    let removed: serde_json::Value = serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+    assert!(removed.get("outside").is_none());
+    drop(reopened);
+    let final_session = CanvasSession::open(text(&dir)).unwrap();
+    assert!(final_session.shared.lock().doc.layer(layer).is_none());
+    drop(final_session);
+    drop(gallery);
+    assert_eq!(gpu.errors(), 0, "GPU validation errors");
+    std::fs::remove_dir_all(&root).unwrap();
+    crate::storage::simulated::fresh();
+}
+
 /// What a session shows: each layer's pixels, a vector layer's items, and the paint it keeps off the
 /// canvas (by its hash).
 pub(super) type Look = Vec<(u64, Vec<u8>, Option<Vec<crate::plugin_layers::Item>>, Option<u64>)>;

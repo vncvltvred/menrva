@@ -2839,14 +2839,21 @@ impl CanvasSession {
         let turns = file.kept_turns();
         let mut doc = file.document.repaired();
         let bounds = menrva_engine::geom::IRect::from_size(doc.width(), doc.height());
-        // paint kept off the canvas: one gone or damaged costs that paint only, never the artwork
+        // Missing or demonstrably damaged paint keeps the existing partial
+        // recovery behavior. An unavailable declared member is different:
+        // editing without its actual pixels could make transforms and a
+        // later save discard that paint. Refuse the editable opening.
         for (id, hash) in file.outside {
             if doc.layer(id).is_none() {
                 continue;
             }
             match read_outside(&dir, id, hash, bounds) {
-                Ok(paint) => doc.set_outside(id, Some(Arc::new(paint))),
-                Err(e) => log::warn!("layer {}'s paint off the canvas left out: {e}", id.0),
+                Ok(Some(paint)) => doc.set_outside(id, Some(Arc::new(paint))),
+                Ok(None) => {}
+                Err(e) if with_history => return Err(file_error(crate::message!("reading the layers"), e)),
+                // The read-only session may show the existing visible pixels,
+                // and cannot save or prune this declared off-canvas paint.
+                Err(e) => log::warn!("layer {}'s paint off the canvas unavailable: {e}", id.0),
             }
         }
         // plugins' layers' data, as it is (an empty file: none yet). One whose file is gone or can't
@@ -4594,19 +4601,36 @@ pub(crate) fn read_layer_thumbnail(path: &Path, max_side: u32) -> Option<crate::
     Some(crate::layers::ThumbnailImage { width, height, rgba })
 }
 
-/// The paint kept off the canvas of layer `id` from its file, if it is whole (its hash `hash`)
-/// and lies off a canvas `bounds`.
+/// The admitted paint kept off the canvas, with its exact saved hash and
+/// canvas bounds. Only actual absence before opening or successfully read
+/// damaged bytes permit the existing partial recovery; read refusal,
+/// including disappearance after observation, does not establish either.
 fn read_outside(
     dir: &Path,
     id: LayerId,
     hash: u64,
     bounds: menrva_engine::geom::IRect,
-) -> Result<menrva_engine::outside::Paint, String> {
-    let bytes = fs::read(outside_path(dir, id, hash)).map_err(|e| e.to_string())?;
-    (pixels_hash(&bytes) == hash)
-        .then(|| menrva_engine::outside::Paint::decode(&bytes, bounds, hash))
-        .flatten()
-        .ok_or_else(|| "the file is damaged".to_owned())
+) -> std::io::Result<Option<menrva_engine::outside::Paint>> {
+    let path = outside_path(dir, id, hash);
+    let before = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            log::warn!("layer {}'s paint off the canvas left out: file absent", id.0);
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    #[cfg(test)]
+    recovery_read_hook::reading(&path)?;
+    // Keep the observed length as the existing format's read budget, and
+    // check exact opened-file bytes, EOF and named owner before decoding.
+    let bytes = native_backup::read_exact_file(&path, before.len()).map_err(std::io::Error::other)?;
+    let paint =
+        (pixels_hash(&bytes) == hash).then(|| menrva_engine::outside::Paint::decode(&bytes, bounds, hash)).flatten();
+    if paint.is_none() {
+        log::warn!("layer {}'s paint off the canvas left out: the file is damaged", id.0);
+    }
+    Ok(paint)
 }
 
 /// Where layer `id`'s paint kept off the canvas is saved, named by its hash `hash` (a new file
