@@ -122,6 +122,36 @@ final class MiniGalleryUITests: XCTestCase {
         XCUIDevice.shared.orientation = .portrait
     }
 
+    func testArtworkSwipeActionTargetsAndShareSheetWithoutExport() {
+        launch()
+        let artwork = app.buttons.matching(identifier: "pocket.gallery.artwork").firstMatch
+        XCTAssertTrue(artwork.waitForExistence(timeout: 10))
+        XCTAssertTrue(artwork.isHittable)
+        artwork.swipeLeft()
+        let names = ["Share", "Duplicate", "Earlier copy", "Delete"]
+        var frames: [CGRect] = []
+        for name in names {
+            let matches = app.buttons.matching(NSPredicate(format: "label == %@", name))
+            let button = matches.firstMatch
+            XCTAssertTrue(button.waitForExistence(timeout: 5), name)
+            XCTAssertEqual(matches.count, 1, name)
+            XCTAssertTrue(button.isHittable && button.isEnabled, name)
+            XCTAssertGreaterThanOrEqual(button.frame.width, 44 - 1, name)
+            XCTAssertGreaterThanOrEqual(button.frame.height, 44 - 1, name)
+            for earlier in frames {
+                XCTAssertTrue(earlier.intersection(button.frame).isEmpty, name)
+            }
+            frames.append(button.frame)
+        }
+        app.buttons.matching(NSPredicate(format: "label == %@", "Share")).firstMatch.tap()
+        reach("pocket.gallery.sheet.close")
+        XCTAssertTrue(app.buttons["pocket.gallery.format.PNG"].exists)
+        // No format is selected, so neither an export nor a destructive action is invoked.
+        reach("pocket.gallery.sheet.close", tap: true)
+        reach("pocket.gallery.new")
+        XCTAssertFalse(app.buttons["pocket.gallery.sheet.close"].exists)
+    }
+
     func testNativeFilesAndPhotosPickersCancelWithoutImport() {
         launch()
         reach("pocket.gallery.files", tap: true)

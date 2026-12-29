@@ -172,13 +172,22 @@ struct MiniGalleryCellActions: View {
     var onEarlier: (() -> Void)?
     var earlierBusy = false
 
+    // These controls sit over the dimmed thumbnail; keep the non-glass face opaque.
+    private var neutralSwipeFill: Color {
+        Color(argb: Look.shared.light ? 0xFFF7_F7F7 : 0xFF1C_1C1C)
+    }
+
     private func action(_ name: String, glyph: String, destructive: Bool = false, enabled: Bool = true, performed: @escaping () -> Void) -> some View {
         Button(action: performed) {
             Image(systemName: glyph)
                 .font(.system(size: 20 * unit, weight: .medium))
-                .foregroundStyle(destructive ? Color.white : Pc.galleryTitle)
                 .frame(width: 44 * unit, height: 44 * unit)
-                .background(RoundedRectangle(cornerRadius: 9 * unit).fill(destructive ? Color.red : Pc.capsule))
+                .gallerySwipeControlSurface(
+                    in: RoundedRectangle(cornerRadius: 9 * unit),
+                    destructive: destructive, enabled: enabled,
+                    fallbackInk: destructive ? Color.white : Pc.galleryTitle,
+                    fallbackFill: destructive ? Color.red : neutralSwipeFill
+                )
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -199,6 +208,7 @@ struct MiniGalleryCellActions: View {
                 action(tr("Delete"), glyph: "trash", destructive: true, performed: onDelete)
             }
         }
+        .galleryControlGroup()
     }
 }
 
