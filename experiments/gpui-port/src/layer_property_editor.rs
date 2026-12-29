@@ -266,25 +266,39 @@ impl EditHandle {
     }
 }
 
-/// Use before mounting the expanded property surface beside its layer
-/// list. Remove only the replaced inline property controls on that exact
-/// scoped row, so the same user gesture never has two independent UI paths.
+/// Use before mounting the fully expanded property surface beside its
+/// layer list. Remove only the replaced inline property controls on that
+/// exact scoped row; the expanded blend bank owns all blend choices.
 pub fn suppress_inline_properties(view: &mut crate::layer_inspector_view::ViewPlan, target: Target) -> usize {
-    fn visit(block: &mut crate::layer_inspector_view::Block, owner: &str) -> usize {
+    suppress_mounted_properties(view, target, true)
+}
+
+/// A collapsed property chooser has no blend action controls in the
+/// registered tree. Retain the original inline previous/next tickets in
+/// that presentation, rather than making blend editing disappear. The
+/// opacity and rename properties still replace their inline controls.
+pub(crate) fn suppress_mounted_properties(
+    view: &mut crate::layer_inspector_view::ViewPlan,
+    target: Target,
+    blend_expanded: bool,
+) -> usize {
+    fn visit(block: &mut crate::layer_inspector_view::Block, owner: &str, blend_expanded: bool) -> usize {
         let mut removed = 0;
         if block.id.ends_with(owner) {
             let before = block.controls.len();
             block.controls.retain(|control| {
-                !["-rename", "-opacity-down", "-opacity-up", "-blend-prev", "-blend-next"]
-                    .iter()
-                    .any(|suffix| control.id.ends_with(suffix))
+                let replaced =
+                    ["-rename", "-opacity-down", "-opacity-up"].iter().any(|suffix| control.id.ends_with(suffix));
+                let expanded_blend =
+                    blend_expanded && ["-blend-prev", "-blend-next"].iter().any(|suffix| control.id.ends_with(suffix));
+                !replaced && !expanded_blend
             });
             removed += before - block.controls.len();
         }
-        removed + block.children.iter_mut().map(|child| visit(child, owner)).sum::<usize>()
+        removed + block.children.iter_mut().map(|child| visit(child, owner, blend_expanded)).sum::<usize>()
     }
     let owner = format!("-{}", target.element_id());
-    view.blocks.iter_mut().map(|block| visit(block, &owner)).sum()
+    view.blocks.iter_mut().map(|block| visit(block, &owner, blend_expanded)).sum()
 }
 
 /// Immutable, owned transport from the serialized inspector worker to
@@ -1423,6 +1437,38 @@ mod tests {
         src.state.borrow_mut().scope.channel = model::Channel::Metallic;
         assert_eq!(owner.execute(stale, flat::Context::Ready), model::Outcome::Refused(model::Refusal::Stale));
         assert!(src.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn collapsed_chooser_keeps_original_inline_blend_without_duplicate_property_controls() {
+        let source = Artwork::new();
+        let mut owner = flat::Inspector::new(&source).unwrap();
+        let snapshot = owner.refresh(flat::Context::Ready).unwrap();
+        let plan = artwork("dock", snapshot).unwrap();
+        let mut collapsed = artwork_view("dock", Geometry::new(300.0), snapshot);
+        assert_eq!(suppress_mounted_properties(&mut collapsed, plan.target, false), 3);
+        assert_eq!(suppress_mounted_properties(&mut collapsed, plan.target, false), 0);
+        let current = &mut collapsed.blocks[0].children[1];
+        assert!(current.controls.iter().any(|c| c.id.ends_with("-blend-prev")));
+        assert!(!current.controls.iter().any(|c| c.id.ends_with("-opacity-up")));
+        let inline = current.controls.iter_mut().find(|c| c.id.ends_with("-blend-next")).unwrap();
+        let Some(Ticket::Artwork(next)) = inline.take() else { panic!("collapsed blend lost its original ticket") };
+        assert!(inline.take().is_none());
+        let mut expanded = artwork_view("dock", Geometry::new(300.0), snapshot);
+        assert_eq!(suppress_inline_properties(&mut expanded, plan.target), 5);
+        assert!(
+            !expanded.blocks[0].children[1]
+                .controls
+                .iter()
+                .any(|c| c.id.ends_with("-blend-next") || c.id.ends_with("-blend-prev"))
+        );
+        // The previous/next command and property chooser use the original
+        // exact engine blend ID (not the displayed ordinal). Even if a
+        // second local bank were held, the worker's snapshot is one-shot.
+        let Ticket::Artwork(other) = plan.handle.choose_blend(33).unwrap() else { panic!("wrong domain") };
+        assert_eq!(owner.execute(next, flat::Context::Ready), flat::Outcome::Applied);
+        assert_eq!(owner.execute(other, flat::Context::Ready), flat::Outcome::Refused(flat::Disabled::Stale));
+        assert_eq!(source.calls.borrow().as_slice(), &[flat::CoreCall::Blend(1, 91)]);
     }
 
     #[test]

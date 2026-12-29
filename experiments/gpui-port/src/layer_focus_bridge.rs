@@ -197,7 +197,7 @@ impl LayerFocusIds {
             if !has_target(&rows.blocks, &target) {
                 return Err(Error::MissingTarget);
             }
-            property::suppress_inline_properties(&mut rows, plan.target);
+            property::suppress_mounted_properties(&mut rows, plan.target, blend_expanded);
         }
         let interactive = visible && rows.geometry.interactive;
         let gate = Rc::new(Gate {
@@ -834,6 +834,14 @@ mod tests {
         assert_eq!(next.mount.id(&key), Some(control));
         assert_eq!(next.mount.id(&current_opacity_id(&next.mount)), Some(old_track));
         assert!(next.mount.elements.keys().all(|k| !k.contains("-blend-17")));
+        let current = second.rows().find(|r| r.data.current).unwrap().key.element_id();
+        let prior = find(&next.mount.rows.blocks, &current, "-blend-prev").unwrap();
+        let forward = find(&next.mount.rows.blocks, &current, "-blend-next").unwrap();
+        let previous_id = next.mount.id(&prior.id).unwrap();
+        let next_id = next.mount.id(&forward.id).unwrap();
+        let controls = next.contribution.as_ref().unwrap().controls().collect::<Vec<_>>();
+        assert!(controls.iter().any(|c| c.id == previous_id && !c.enabled));
+        assert!(controls.iter().any(|c| c.id == next_id && c.enabled));
         assert!(matches!(prep.mount.track_handle(old_track), Err(Error::Stale)));
         // Unmounted and narrow paths omit the entire native contribution.
         let hidden = ids.artwork(stamp(owner, 3), surface(320.0, false, false), &second, None).unwrap();
@@ -846,6 +854,57 @@ mod tests {
         let narrow = remounted.artwork(stamp(another, 1), surface(90.0, true, false), &second, None).unwrap();
         assert!(narrow.contribution.is_none());
         assert!(source.1.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn collapsed_and_expanded_blend_are_mutually_exclusive_exact_focus_routes() {
+        let source = flat_source();
+        let mut inspector = flat::Inspector::new(&source).unwrap();
+        inspector.refresh(flat::Context::Ready).unwrap();
+        let snapshot = inspector.shared_snapshot().unwrap();
+        let owner = owner(73);
+        let mut ids = LayerFocusIds::new(owner, Domain::Artwork);
+        let current = snapshot.rows().find(|row| row.data.current).unwrap().key;
+        let collapsed = ids
+            .artwork(
+                stamp(owner, 1),
+                surface(300.0, true, false),
+                &snapshot,
+                Some(property::artwork_detached("layers", &snapshot).unwrap()),
+            )
+            .unwrap();
+        let next = find(&collapsed.mount.rows.blocks, &current.element_id(), "-blend-next").unwrap();
+        let next_id = collapsed.mount.id(&next.id).unwrap();
+        assert!(collapsed.contribution.as_ref().unwrap().controls().any(|c| c.id == next_id && c.enabled));
+        let old_handle = collapsed.mount.track_handle(collapsed.mount.opacity_id().unwrap()).unwrap().clone();
+        // The row's original blend route and local opacity composite share
+        // the exact same gate. A second purported activation must refuse.
+        let row = LayerActivation {
+            action: Action::Ticket(Ticket::Artwork(snapshot.row_request(current, flat::RowAction::Blend(17)).unwrap())),
+            gate: Rc::clone(&collapsed.mount.gate),
+        };
+        let stale_opacity =
+            LayerActivation { action: Action::Step(old_handle, 1), gate: Rc::clone(&collapsed.mount.gate) };
+        let Ticket::Artwork(request) = row.activate().unwrap() else { panic!("wrong domain") };
+        assert_eq!(inspector.execute(request, flat::Context::Ready), flat::Outcome::Applied);
+        assert!(matches!(stale_opacity.activate(), Err(Error::Spent)));
+        assert_eq!(*source.1.lock().unwrap(), vec![flat::CoreCall::Blend(1, 17)]);
+
+        inspector.refresh(flat::Context::Ready).unwrap();
+        let fresh = inspector.shared_snapshot().unwrap();
+        let expanded = ids
+            .artwork(
+                stamp(owner, 2),
+                surface(300.0, true, true),
+                &fresh,
+                Some(property::artwork_detached("layers", &fresh).unwrap()),
+            )
+            .unwrap();
+        assert!(!expanded.mount.elements.keys().any(|k| k.ends_with("-blend-prev") || k.ends_with("-blend-next")));
+        let props = expanded.mount.properties.as_ref().unwrap();
+        let id = expanded.mount.id(&format!("{}-blend-17", props.id)).unwrap();
+        assert!(expanded.contribution.as_ref().unwrap().controls().any(|c| c.id == id && c.enabled));
+        assert!(!collapsed.mount.publication_live());
     }
 
     #[test]
