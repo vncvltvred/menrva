@@ -140,6 +140,22 @@ pub enum Disabled {
     Exhausted,
 }
 
+/// Discrete one-sibling movement in the actual top-first 2D stack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SiblingDirection {
+    Up,
+    Down,
+}
+
+impl SiblingDirection {
+    fn neighbor(self, index: usize) -> Option<usize> {
+        match self {
+            Self::Up => index.checked_sub(1),
+            Self::Down => index.checked_add(1),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum RowAction {
     Select,
@@ -156,6 +172,12 @@ pub enum RowAction {
     AlphaLock,
     ClippingMask,
     Reference,
+    /// Only a qualified ordinary adjacent sibling; the destination is the
+    /// original inspector's sealed RowKey, not a current numeric row index.
+    MoveSibling {
+        target: RowKey,
+        direction: SiblingDirection,
+    },
     Host(HostRoute),
 }
 
@@ -392,6 +414,19 @@ impl Snapshot {
         Ok(row)
     }
 
+    /// Derive an exact one-sibling request from the immutable original
+    /// stack, for a discrete button or keyboard alternative. No row drag,
+    /// grouping, reparenting, or automatic move across an unsupported unit.
+    pub fn sibling_move_request(&self, key: RowKey, direction: SiblingDirection) -> Result<Request, Disabled> {
+        self.row(key)?;
+        let at = *self.indices.get(&key.layer).ok_or(Disabled::Missing)?;
+        let target = direction.neighbor(at).and_then(|next| self.state.rows.get(next)).ok_or(Disabled::InvalidValue)?;
+        self.row_request(
+            key,
+            RowAction::MoveSibling { target: RowKey { panel: self.key.panel, layer: target.id }, direction },
+        )
+    }
+
     /// The same predicate gates displayed controls and issued requests.
     /// The actual core still owns all final admission and history.
     pub fn row_enabled(&self, key: RowKey, action: &RowAction) -> Result<(), Disabled> {
@@ -430,6 +465,10 @@ impl Snapshot {
             RowAction::ClippingMask => (),
             RowAction::Reference if !paint || row.filter.is_some() => return Err(Disabled::WrongKind),
             RowAction::Reference => (),
+            RowAction::MoveSibling { target, direction } => {
+                self.row(*target)?;
+                check_sibling_move(&self.state, key.layer, target.layer, *direction)?;
+            }
             RowAction::Host(route) => return Err(Disabled::HostRequired(*route)),
         }
         Ok(())
@@ -459,6 +498,90 @@ impl Snapshot {
     }
 }
 
+// Deliberately narrower than CanvasSession::drop_row. The shipping core's
+// moving unit may contain a mask, group or all picked roots. Until the actual
+// drag/structural host owns that whole unit, only two immediate ordinary
+// paint siblings are qualified. The raw adapter repeats this same predicate.
+fn check_sibling_move(
+    state: &ReadState,
+    source: u64,
+    target: u64,
+    direction: SiblingDirection,
+) -> Result<(), Disabled> {
+    const STRUCTURAL: Disabled = Disabled::HostRequired(HostRoute::DragReorder);
+    if state.model {
+        return Err(Disabled::ModelRequiresScope);
+    }
+    let (source_at, from) = state.rows.iter().enumerate().find(|(_, row)| row.id == source).ok_or(Disabled::Missing)?;
+    let (target_at, to) = state.rows.iter().enumerate().find(|(_, row)| row.id == target).ok_or(Disabled::Missing)?;
+    if source == target || direction.neighbor(target_at) == Some(source_at) {
+        // Self or already on that side of the named adjacent row.
+        return Err(Disabled::InvalidValue);
+    }
+    if from.kind != Kind::Paint || to.kind != Kind::Paint {
+        return Err(Disabled::WrongKind);
+    }
+    if from.locked || to.locked {
+        return Err(Disabled::Locked);
+    }
+    if direction.neighbor(source_at) != Some(target_at)
+        || from.parent != to.parent
+        || from.depth != to.depth
+        || state.rows.iter().any(|row| row.picked)
+        || state
+            .rows
+            .iter()
+            .any(|row| row.kind == Kind::Mask && matches!(row.parent, Some(id) if id == source || id == target))
+        || state.rows.iter().any(|row| row.parent == from.parent && row.clipped)
+    {
+        return Err(STRUCTURAL);
+    }
+    let ordinary = |row: &LayerRow| {
+        row.kind == Kind::Paint && !row.private && !row.text && row.plugin_kind.is_none() && row.filter.is_none()
+    };
+    if !ordinary(from) || !ordinary(to) {
+        return Err(STRUCTURAL);
+    }
+    // Hidden/collapsed/private/locked ancestors, or a hidden current
+    // selection, cannot be turned into structurally meaningful movement.
+    let visible_scope = |row: &LayerRow| -> Result<(), Disabled> {
+        if !row.visible || row.soloed_out || row.private {
+            return Err(STRUCTURAL);
+        }
+        let mut parent = row.parent;
+        for _ in 0..=state.rows.len() {
+            let Some(id) = parent else { return Ok(()) };
+            let group = state.rows.iter().find(|row| row.id == id).ok_or(Disabled::InvalidTree)?;
+            if group.kind != Kind::Group {
+                return Err(Disabled::InvalidTree);
+            }
+            if group.collapsed {
+                return Err(Disabled::HiddenByGroup);
+            }
+            if group.locked {
+                return Err(Disabled::Locked);
+            }
+            if !group.visible || group.soloed_out || group.private {
+                return Err(STRUCTURAL);
+            }
+            parent = group.parent;
+        }
+        Err(Disabled::InvalidTree)
+    };
+    let mut current = state.rows.iter().filter(|row| row.current);
+    let selected = current.next().ok_or(Disabled::InvalidTree)?;
+    if current.next().is_some() {
+        return Err(Disabled::InvalidTree);
+    }
+    if selected.kind != Kind::Paint {
+        return Err(STRUCTURAL);
+    }
+    visible_scope(selected)?;
+    visible_scope(from)?;
+    visible_scope(to)?;
+    Ok(())
+}
+
 /// Exact supported mutations. No 'success' fallback, host route or historical
 /// store exists in this interface. Production implementation below dispatches
 /// to the shipping core APIs; tests record calls rather than simulate painting.
@@ -478,6 +601,7 @@ pub enum CoreCall {
     AlphaLock(u64, bool),
     Clip(u64, bool),
     Reference(u64, bool),
+    MoveSibling(u64, u64, SiblingDirection),
     AddPaint,
     PickAll,
     GroupPicked,
@@ -586,6 +710,7 @@ impl<S: LayerSource> Inspector<S> {
                     RowAction::AlphaLock => CoreCall::AlphaLock(id, !row.alpha_lock),
                     RowAction::ClippingMask => CoreCall::Clip(id, !row.clipped),
                     RowAction::Reference => CoreCall::Reference(id, !row.reference),
+                    RowAction::MoveSibling { target, direction } => CoreCall::MoveSibling(id, target.layer, direction),
                     RowAction::Host(route) => return Err(Disabled::HostRequired(route)),
                 }
             }
@@ -618,8 +743,11 @@ impl<S: LayerSource> Inspector<S> {
 
 #[cfg(feature = "core-adapter")]
 mod actual {
-    use super::{BlendChoice, CoreCall, Disabled, Kind, LayerRow, LayerSource, ReadState};
-    use menrva_core::{CanvasSession, LayerInfo, LayerOption, LayerType, blend_modes};
+    use super::{
+        BlendChoice, CoreCall, Disabled, HostRoute, Kind, LayerRow, LayerSource, ReadState, SiblingDirection,
+        check_sibling_move,
+    };
+    use menrva_core::{CanvasSession, LayerInfo, LayerOption, LayerType, RowDrop, blend_modes};
 
     impl From<LayerInfo> for LayerRow {
         fn from(row: LayerInfo) -> Self {
@@ -739,6 +867,22 @@ mod actual {
                     menu(self, id, LayerOption::Reference)?;
                     self.set_layer_reference(id, on)
                 }
+                CoreCall::MoveSibling(id, target, direction) => {
+                    // The serialized inspector already compared the full
+                    // original snapshot. Recheck raw adapter admission as
+                    // well (including non-model) and the actual core unit.
+                    check_sibling_move(&self.read_layers()?, id, target, direction)?;
+                    if self.moving_with(id).as_slice() != [id] {
+                        return Err(Disabled::HostRequired(HostRoute::DragReorder));
+                    }
+                    let place = match direction {
+                        SiblingDirection::Up => RowDrop::Above { target },
+                        SiblingDirection::Down => RowDrop::Below { target },
+                    };
+                    // Core owns the trial, real history step and mutation.
+                    // The caller waits for the new actual layer readback.
+                    self.drop_row(id, place)
+                }
                 CoreCall::AddPaint => self.add_layer() != 0,
                 CoreCall::PickAll => self.pick_all_layers(),
                 CoreCall::GroupPicked => self.group_picked() != 0,
@@ -847,6 +991,154 @@ mod tests {
 
     fn key(snap: &Snapshot, layer: u64) -> RowKey {
         snap.rows().find(|row| row.key.layer == layer).unwrap().key
+    }
+
+    #[test]
+    fn sibling_movement_issues_one_exact_top_first_drop_without_optimistic_state() {
+        let source = Spy::new();
+        let mut panel = Inspector::new(&source).unwrap();
+        let snap = panel.refresh(Context::Ready).unwrap();
+        let first = key(snap, 1);
+        let second = key(snap, 2);
+        // Root layer 1 is under root layer 2: one upward swap only.
+        let move_up = snap.sibling_move_request(first, SiblingDirection::Up).unwrap();
+        let duplicate = snap.sibling_move_request(first, SiblingDirection::Up).unwrap();
+        assert!(matches!(snap.sibling_move_request(first, SiblingDirection::Down), Err(Disabled::InvalidValue)));
+        let already_above = RowAction::MoveSibling { target: first, direction: SiblingDirection::Up };
+        assert_eq!(snap.row_enabled(second, &already_above), Err(Disabled::InvalidValue));
+        let self_drop = RowAction::MoveSibling { target: second, direction: SiblingDirection::Down };
+        assert_eq!(snap.row_enabled(second, &self_drop), Err(Disabled::InvalidValue));
+        let host = RowAction::Host(HostRoute::DragReorder);
+        assert_eq!(snap.row_enabled(first, &host), Err(Disabled::HostRequired(HostRoute::DragReorder)));
+        assert_eq!(panel.execute(move_up, Context::Ready), Outcome::Applied);
+        assert_eq!(panel.execute(duplicate, Context::Ready), Outcome::Refused(Disabled::Stale));
+        assert_eq!(*locked(&source.calls), vec![CoreCall::MoveSibling(1, 2, SiblingDirection::Up)]);
+        // The spy records only the actual request; it never simulates the
+        // resulting stack. Fresh metadata must come from the real owner.
+        let snap = panel.refresh(Context::Ready).unwrap();
+        let move_down = snap.sibling_move_request(key(snap, 2), SiblingDirection::Down).unwrap();
+        assert_eq!(panel.execute(move_down, Context::Ready), Outcome::Applied);
+        assert_eq!(
+            *locked(&source.calls),
+            vec![
+                CoreCall::MoveSibling(1, 2, SiblingDirection::Up),
+                CoreCall::MoveSibling(2, 1, SiblingDirection::Down)
+            ]
+        );
+    }
+
+    #[test]
+    fn sibling_movement_refuses_foreign_keys_and_changed_selection_even_without_revision() {
+        let source = Spy::new();
+        let mut panel = Inspector::new(&source).unwrap();
+        let mut foreign = Inspector::new(&source).unwrap();
+        let foreign_target = key(foreign.refresh(Context::Ready).unwrap(), 2);
+        let snap = panel.refresh(Context::Ready).unwrap();
+        let first = key(snap, 1);
+        assert_eq!(
+            snap.row_enabled(
+                first,
+                &RowAction::MoveSibling { target: foreign_target, direction: SiblingDirection::Up }
+            ),
+            Err(Disabled::Stale)
+        );
+        let request = snap.sibling_move_request(first, SiblingDirection::Up).unwrap();
+        // Exact complete stack readback detects selection effects before
+        // entering drop_row, which otherwise moves the whole chosen unit.
+        {
+            let mut state = locked(&source.state);
+            state.rows.iter_mut().find(|row| row.id == 2).unwrap().picked = true;
+        }
+        assert_eq!(panel.execute(request, Context::Ready), Outcome::Refused(Disabled::Stale));
+        assert!(locked(&source.calls).is_empty());
+        let snap = panel.refresh(Context::Ready).unwrap();
+        assert!(matches!(
+            snap.sibling_move_request(key(snap, 1), SiblingDirection::Up),
+            Err(Disabled::HostRequired(HostRoute::DragReorder))
+        ));
+    }
+
+    #[test]
+    fn sibling_movement_qualifies_only_ordinary_single_visible_siblings() {
+        const STRUCTURAL: Disabled = Disabled::HostRequired(HostRoute::DragReorder);
+        let source = Spy::new();
+        let mut panel = Inspector::new(&source).unwrap();
+        let ordinary = || {
+            let mut state = state();
+            state.rows = vec![
+                row(6, Kind::Group, None, 0),
+                row(3, Kind::Paint, Some(6), 1),
+                row(2, Kind::Paint, Some(6), 1),
+                row(1, Kind::Paint, None, 0),
+            ];
+            state
+        };
+        type RefusalCase = (fn(&mut ReadState), Disabled);
+        let cases: [RefusalCase; 13] = [
+            (|s| s.rows[1].locked = true, Disabled::Locked),
+            (|s| s.rows[0].locked = true, Disabled::Locked),
+            (|s| s.rows[1].private = true, STRUCTURAL),
+            (|s| s.rows[0].private = true, STRUCTURAL),
+            (|s| s.rows[1].text = true, STRUCTURAL),
+            (|s| s.rows[2].filter = Some("filter".into()), STRUCTURAL),
+            (|s| s.rows[1].plugin_kind = Some("plugin.layer".into()), STRUCTURAL),
+            (|s| s.rows[1].clipped = true, STRUCTURAL),
+            (|s| s.rows[2].visible = false, STRUCTURAL),
+            (|s| s.rows[0].visible = false, STRUCTURAL),
+            (|s| s.rows[1].soloed_out = true, STRUCTURAL),
+            (|s| s.rows[2].picked = true, STRUCTURAL),
+            (
+                |s| {
+                    s.rows[3].kind = Kind::Group;
+                    s.rows[3].can_clip = false;
+                },
+                STRUCTURAL,
+            ),
+        ];
+        for (change, expected) in cases {
+            let mut current = ordinary();
+            change(&mut current);
+            *locked(&source.state) = current;
+            let snap = panel.refresh(Context::Ready).unwrap();
+            let result = snap.sibling_move_request(key(snap, 2), SiblingDirection::Up);
+            assert_eq!(result.err(), Some(expected));
+        }
+        *locked(&source.state) = ordinary();
+        let snap = panel.refresh(Context::Ready).unwrap();
+        let nested = snap.sibling_move_request(key(snap, 2), SiblingDirection::Up).unwrap();
+        assert_eq!(nested.cancel(), Outcome::Cancelled);
+        // Adjacent at the group boundary but in different parents.
+        assert!(matches!(
+            snap.sibling_move_request(key(snap, 1), SiblingDirection::Up),
+            Err(Disabled::HostRequired(HostRoute::DragReorder))
+        ));
+        assert_eq!(snap.sibling_move_request(key(snap, 3), SiblingDirection::Up).err(), Some(Disabled::WrongKind));
+        // Both moving and destination owners with a real mask are refused,
+        // including a mask above its owner outside the requested crossing.
+        let mut masked = ordinary();
+        masked.rows.insert(1, row(5, Kind::Mask, Some(3), 1));
+        *locked(&source.state) = masked;
+        let snap = panel.refresh(Context::Ready).unwrap();
+        assert_eq!(snap.sibling_move_request(key(snap, 2), SiblingDirection::Up).err(), Some(STRUCTURAL));
+        let mut masked = ordinary();
+        masked.rows.insert(2, row(5, Kind::Mask, Some(2), 1));
+        *locked(&source.state) = masked;
+        let snap = panel.refresh(Context::Ready).unwrap();
+        assert_eq!(snap.sibling_move_request(key(snap, 2), SiblingDirection::Up).err(), Some(Disabled::WrongKind));
+        assert_eq!(snap.sibling_move_request(key(snap, 2), SiblingDirection::Down).err(), Some(STRUCTURAL));
+        // A current descendant of another collapsed group is not surfaced
+        // as a visible current choice, but still must block movement.
+        let mut hidden = ordinary();
+        hidden.rows[3].current = false;
+        let mut folded = row(7, Kind::Group, None, 0);
+        folded.collapsed = true;
+        let mut selected = row(8, Kind::Paint, Some(7), 1);
+        selected.current = true;
+        hidden.rows.extend([folded, selected]);
+        *locked(&source.state) = hidden;
+        let snap = panel.refresh(Context::Ready).unwrap();
+        assert_eq!(snap.sibling_move_request(key(snap, 2), SiblingDirection::Up).err(), Some(Disabled::HiddenByGroup));
+        assert!(locked(&source.calls).is_empty());
     }
 
     #[test]
@@ -1147,4 +1439,78 @@ fn actual_unshown_core_metadata_and_request_identity() {
     assert!(session.rename_layer(second, "External core edit".into()));
     assert_eq!(inspector.execute(stale, Context::Ready), Outcome::Refused(Disabled::Stale));
     assert!(session.layers().into_iter().find(|r| r.id == second).unwrap().visible);
+}
+
+/// Actual unshown core readback; no GPU or native window needed.
+#[cfg(all(test, feature = "core-adapter"))]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn actual_sibling_move_preserves_order_selection_and_rejects_stale_original_request() {
+    use menrva_core::CanvasSession;
+    let session = CanvasSession::new(32, 32);
+    let first = session.layers().into_iter().find(|row| row.current).unwrap().id;
+    let second = session.add_layer();
+    let third = session.add_layer();
+    let get = |session: &CanvasSession| session.layers().into_iter().map(|row| row.id).collect::<Vec<_>>();
+    assert_eq!(get(&session), [third, second, first]);
+    let mut panel = Inspector::new(&session).unwrap();
+    let snap = panel.refresh(Context::Ready).unwrap();
+    let key = snap.rows().find(|r| r.key.layer() == first).unwrap().key;
+    let before = snap.revision();
+    let request = snap.sibling_move_request(key, SiblingDirection::Up).unwrap();
+    let delayed = snap.sibling_move_request(key, SiblingDirection::Up).unwrap();
+    assert_eq!(panel.execute(request, Context::Ready), Outcome::Applied);
+    assert_eq!(get(&session), [third, first, second]);
+    assert_eq!(session.info().revision, before + 1);
+    assert_eq!(session.layers().into_iter().find(|r| r.current).unwrap().id, third);
+    assert_eq!(panel.execute(delayed, Context::Ready), Outcome::Refused(Disabled::Stale));
+    let snap = panel.refresh(Context::Ready).unwrap();
+    let first = snap.rows().find(|r| r.key.layer() == first).unwrap().key;
+    let reverse = snap.sibling_move_request(first, SiblingDirection::Down).unwrap();
+    assert_eq!(panel.execute(reverse, Context::Ready), Outcome::Applied);
+    assert_eq!(get(&session), [third, second, first.layer()]);
+}
+
+/// The exact new request path, not independent history modeling. One actual
+/// editable canvas undo/redo must return precisely the readback layer states.
+#[cfg(all(test, feature = "native-viewport"))]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn actual_sibling_move_has_one_native_history_step() {
+    use menrva_core::CanvasSession;
+    let session = CanvasSession::new(32, 32);
+    let first = session.layers().into_iter().find(|row| row.current).unwrap().id;
+    let second = session.add_layer();
+    let gpu = menrva_gpu::Gpu::headless().unwrap();
+    session.use_gpu(gpu.clone());
+    session.show_in(32, 32);
+    session.fit_view();
+    struct Release(Arc<CanvasSession>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.release_canvas();
+        }
+    }
+    let _release = Release(Arc::clone(&session));
+    assert!(session.info().error.is_none());
+    assert!(session.canvas_thumbnail(16).is_some());
+    assert!(!session.info().can_undo);
+    let before = session.layers();
+    let mut panel = Inspector::new(&session).unwrap();
+    let snap = panel.refresh(Context::Ready).unwrap();
+    let key = snap.rows().find(|r| r.key.layer() == first).unwrap().key;
+    let move_up = snap.sibling_move_request(key, SiblingDirection::Up).unwrap();
+    assert_eq!(panel.execute(move_up, Context::Ready), Outcome::Applied);
+    let after = session.layers();
+    assert_eq!(after.iter().map(|row| row.id).collect::<Vec<_>>(), [first, second]);
+    assert!(session.info().can_undo);
+    panel.invalidate();
+    let _ = session.undo();
+    assert_eq!(session.layers(), before);
+    assert!(!session.info().can_undo, "the new move must own exactly one history step");
+    assert!(session.info().can_redo);
+    panel.invalidate();
+    let _ = session.redo();
+    assert_eq!(session.layers(), after);
+    assert!(!session.info().can_redo);
 }
