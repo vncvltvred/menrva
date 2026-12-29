@@ -964,22 +964,6 @@ impl CanvasSession {
         .is_some()
     }
 
-    /// For a backdrop-sensitive group, an actual already settled
-    /// full-alpha ordinary receiver and final visible output are the
-    /// sole root pixel proof. Do not settle any input for this read.
-    fn proves_opaque_group_backdrop(&self, st: &crate::State, receiver: LayerId) -> bool {
-        st.idle()
-            && !self.shared.input_waiting()
-            && !self.shared.stroke_open.load(std::sync::atomic::Ordering::Acquire)
-            && st
-                .canvas
-                .as_deref()
-                .zip(st.gpu.as_ref())
-                .is_some_and(|(c, g)| c.proves_opaque_merge_backdrop(g, receiver))
-            && !self.shared.input_waiting()
-            && !self.shared.stroke_open.load(std::sync::atomic::Ordering::Acquire)
-    }
-
     /// Replaces an unlocked group with no locked descendants with one
     /// layer showing the same; returns the new layer's id.
     pub fn flatten_group(&self, id: u64) -> Option<u64> {
@@ -1850,6 +1834,22 @@ impl crate::State {
 }
 
 impl CanvasSession {
+    /// For a backdrop-sensitive group, an actual already settled
+    /// full-alpha ordinary receiver and final visible output are the
+    /// sole root pixel proof. Do not settle any input for this read.
+    fn proves_opaque_group_backdrop(&self, st: &crate::State, receiver: LayerId) -> bool {
+        st.idle()
+            && !self.shared.input_waiting()
+            && !self.shared.stroke_open.load(std::sync::atomic::Ordering::Acquire)
+            && st
+                .canvas
+                .as_deref()
+                .zip(st.gpu.as_ref())
+                .is_some_and(|(c, g)| c.proves_opaque_merge_backdrop(g, receiver))
+            && !self.shared.input_waiting()
+            && !self.shared.stroke_open.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Optional desktop thumbnails may wait until the real stroke owner is idle.
     /// This is an admission hint, not a fence: the thumbnail's own synchronization
     /// still applies if work begins after this check. Never wait for the canvas here.
