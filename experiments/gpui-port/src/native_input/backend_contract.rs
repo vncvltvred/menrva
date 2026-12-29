@@ -97,6 +97,18 @@ mod ingress {
         }
     }
 
+    // XI1 supplies tool identity and XI2 supplies the valuators. Neither
+    // snapshot may resolve a repeated device number by reply order.
+    pub(super) fn unique_device_ids(ids: impl IntoIterator<Item = u16>) -> Result<(), Unavailable> {
+        let mut seen = std::collections::BTreeSet::new();
+        for id in ids {
+            if !seen.insert(id) {
+                return Err(DeviceChanged);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn tool(atom: &[u8]) -> Option<bool> {
         match atom {
             b"STYLUS" => Some(false),
@@ -497,6 +509,8 @@ pub mod x11 {
     fn discover(conn: &RustConnection) -> Result<BTreeMap<u16, Axes>, Unavailable> {
         let legacy = read(read(conn.xinput_list_input_devices())?.reply())?;
         let info = read(read(conn.xinput_xi_query_device(xi::Device::ALL))?.reply())?;
+        unique_device_ids(legacy.devices.iter().map(|device| u16::from(device.device_id)))?;
+        unique_device_ids(info.infos.iter().map(|device| device.deviceid))?;
         let mut devices = BTreeMap::new();
         'device: for d in info.infos {
             let id = d.deviceid;
@@ -644,6 +658,16 @@ mod tests {
         if std::env::var_os("DISPLAY").is_none() {
             assert_eq!(display(std::env::var_os("DISPLAY")), Err(MissingXDisplay));
         }
+    }
+
+    #[test]
+    fn device_identity_is_unique_within_each_discovery_reply() {
+        // The join may reuse the same number across replies. Never narrow
+        // a distinct XI2 id to the eight bits carried by XI1.
+        assert_eq!(unique_device_ids([20, 21]), Ok(()));
+        assert_eq!(unique_device_ids([276, 21, 20]), Ok(()));
+        assert_eq!(unique_device_ids([20, 21, 20]), Err(DeviceChanged));
+        assert_eq!(unique_device_ids([276, 276]), Err(DeviceChanged));
     }
 
     #[test]
