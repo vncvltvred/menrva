@@ -114,16 +114,28 @@ pub struct Comparison {
 fn normalized_amplitude(x: i32) -> f64 {
     f64::from(x) / f64::from(AMP_SCALE)
 }
+/// The analytic cosine on the exact integer sampling lattice. Reduce
+/// the phase before any floating conversion; a mathematical quarter-cycle
+/// zero must not swamp another mode decayed by many orders of magnitude.
+fn sample_cosine(wave: u32, j: usize) -> f64 {
+    const PERIOD: usize = POINTS - 1;
+    const HALF: usize = PERIOD / 2;
+    const QUARTER: usize = PERIOD / 4;
+    let phase = (wave as usize * j) % PERIOD;
+    // Cosine is even, and cos(pi-x) = -cos(x). Fold into its
+    // first quadrant so equivalent phases share exactly the same
+    // numerical magnitude as well as the exact cardinal values.
+    let folded = phase.min(PERIOD - phase);
+    match folded {
+        0 => 1.,
+        QUARTER => 0.,
+        HALF => -1.,
+        p if p < QUARTER => (TAU * (p as f64 / PERIOD as f64)).cos(),
+        p => -(TAU * ((HALF - p) as f64 / PERIOD as f64)).cos(),
+    }
+}
 fn samples(modes: [Mode; 2], coeffs: [f64; 2]) -> [f64; POINTS] {
-    std::array::from_fn(|j| {
-        if j == 0 || j == POINTS - 1 {
-            coeffs[0] + coeffs[1]
-        } else {
-            let x = j as f64 / (POINTS - 1) as f64;
-            coeffs[0] * (TAU * f64::from(modes[0].wave) * x).cos()
-                + coeffs[1] * (TAU * f64::from(modes[1].wave) * x).cos()
-        }
-    })
+    std::array::from_fn(|j| coeffs[0] * sample_cosine(modes[0].wave, j) + coeffs[1] * sample_cosine(modes[1].wave, j))
 }
 fn rms(coeffs: [f64; 2]) -> f64 {
     coeffs[0].hypot(coeffs[1]) / std::f64::consts::SQRT_2
@@ -234,6 +246,62 @@ mod tests {
         assert_eq!(opposite.histories[1].points, combined.points.map(|p| -p));
         assert_eq!(opposite.histories[1].energy_remaining, combined.energy_remaining);
     }
+    #[test]
+    fn harmonic_exact_phase_lattice_cardinal_nodes_preserve_small_surviving_mode() {
+        let period = POINTS - 1;
+        for wave in 1..=MAX_MODE {
+            for j in 0..POINTS {
+                let phase = (wave as usize * j) % period;
+                let value = sample_cosine(wave, j);
+                let opposite = sample_cosine(wave, period - j);
+                assert_eq!(value.to_bits(), opposite.to_bits());
+                match phase {
+                    0 => assert_eq!(value.to_bits(), 1_f64.to_bits()),
+                    32 | 96 => assert_eq!(value.to_bits(), 0_f64.to_bits()),
+                    64 => assert_eq!(value.to_bits(), (-1_f64).to_bits()),
+                    _ => assert!(value.abs() < 1. && value != 0.),
+                }
+                let half_shift = sample_cosine(wave, (j + period / 2) % period);
+                assert_eq!(half_shift, if wave % 2 == 1 { -value } else { value });
+            }
+        }
+        let input = Input {
+            modes: [Mode { wave: 1, amplitude: 25_000 }, Mode { wave: 8, amplitude: 25_000 }],
+            gravity: 0,
+            duration: 768,
+        };
+        let r = compare(input).unwrap();
+        assert_eq!(r.histories[0], r.histories[1]);
+        let h = r.histories[0];
+        assert_eq!(h.modes[1].exponent, Ratio::new(48, 1));
+        let remaining = h.modes[1].amplitude;
+        close(remaining, 3.5629102068523375e-23);
+        for j in [32, 96] {
+            assert_eq!(r.initial_points[j].to_bits(), 0.025_f64.to_bits());
+            assert_eq!(h.points[j].to_bits(), remaining.to_bits());
+            assert!(h.points[j] > 0.);
+        }
+        assert_eq!(h.points[0].to_bits(), h.points[128].to_bits());
+        close(h.energy_remaining + h.loss, h.energy_initial);
+        assert!(h.points[..128].iter().sum::<f64>().abs() < 1e-13);
+
+        // Full sign inversion changes only the signed profiles, never
+        // the rate, remaining factor, RMS or excess energy accounting.
+        let inverted =
+            compare(Input { modes: input.modes.map(|m| Mode { amplitude: -m.amplitude, ..m }), ..input }).unwrap();
+        assert_eq!(inverted.initial_points, r.initial_points.map(|p| -p));
+        assert_eq!(inverted.histories[0].points, h.points.map(|p| -p));
+        assert_eq!(inverted.histories[0].energy_initial, h.energy_initial);
+        assert_eq!(inverted.histories[0].energy_remaining, h.energy_remaining);
+        assert_eq!(inverted.histories[0].loss, h.loss);
+        assert_eq!(inverted.histories[0].rms_remaining, h.rms_remaining);
+        for j in [32, 96] {
+            assert_eq!(inverted.histories[0].points[j].to_bits(), (-remaining).to_bits());
+        }
+        assert_eq!(compare(Input { duration: 769, ..input }), Err(Error::Exponent));
+        eprintln!("HARMONIC INTEGER CARDINAL PHASE EXECUTED exact surviving mode, endpoint, sign and unchanged energy");
+    }
+
     #[test]
     fn exact_amplitude_exponent_refusal_and_flat_controls() {
         let base = Input {

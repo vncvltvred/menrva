@@ -231,6 +231,7 @@ impl HarmonicLevelingPanel {
             number(ui, tr("Dissipated excess energy"), h.loss);
         }
         ui.small(tr("The linear periodic zero mode never changes; normalized mean thickness is exactly one. Distinct integer harmonics make the amplitude-squared energy and RMS integrals independent of phase cross terms. Shorter waves have a capillary rate proportional to harmonic number to the fourth power; normal gravity adds a rate proportional to its square."));
+        ui.small(tr("Periodic sample phases are reduced on the integer grid: exact quarter-cycle cosine nodes are zero, so they do not conceal another small surviving mode."));
         if i.gravity == 0 {
             ui.small(tr("Zero normal gravity: both evaluated histories coincide."));
         }
@@ -434,5 +435,62 @@ mod tests {
         assert_eq!(lines[0].points, lines[1].points);
         assert_eq!(lines[1].points, lines[2].points);
         assert!(p.evaluated.histories.iter().all(|h| h.loss == 0.));
+
+        // Actual controls produce the capillary exponent boundary where
+        // an approximate quarter-cycle node previously concealed the
+        // very small second mode in both the graph data and TSV.
+        set(&mut p, 1, 25_000, &mut frame);
+        set(&mut p, 2, 8, &mut frame);
+        set(&mut p, 3, 25_000, &mut frame);
+        set(&mut p, 4, 0, &mut frame);
+        set(&mut p, 5, 768, &mut frame);
+        evaluate(&mut p, &mut frame);
+        assert!(p.notice.is_none());
+        let positive = p.evaluated;
+        let remaining = positive.histories[0].modes[1].amplitude;
+        assert!(remaining > 0. && (remaining - 3.5629102068523375e-23).abs() < 5e-35);
+        let sampled = |text: &str| {
+            let mut rows = text.lines().skip_while(|l| !l.starts_with("position_over_period\t"));
+            let _ = rows.next().expect("actual evaluated sample output");
+            rows.map(|line| {
+                let mut f = line.split('\t').map(|v| v.parse::<f64>().unwrap());
+                let row: [f64; 4] = std::array::from_fn(|_| f.next().unwrap());
+                assert!(f.next().is_none());
+                row
+            })
+            .collect::<Vec<_>>()
+        };
+        let text = copy(&mut p, &mut frame);
+        let rows = sampled(&text);
+        assert_eq!(rows.len(), lab::POINTS);
+        for (j, row) in rows.iter().enumerate() {
+            assert_eq!(row[0], j as f64 / (lab::POINTS - 1) as f64);
+            assert_eq!(row[1].to_bits(), positive.initial_points[j].to_bits());
+            assert_eq!(row[2].to_bits(), positive.histories[0].points[j].to_bits());
+            assert_eq!(row[3].to_bits(), positive.histories[1].points[j].to_bits());
+        }
+        for j in [32, 96] {
+            assert_eq!(rows[j][2].to_bits(), remaining.to_bits());
+            assert_eq!(rows[j][3].to_bits(), remaining.to_bits());
+        }
+        assert_eq!(rows[0][2].to_bits(), rows[128][2].to_bits());
+        set(&mut p, 1, -25_000, &mut frame);
+        set(&mut p, 3, -25_000, &mut frame);
+        evaluate(&mut p, &mut frame);
+        let negative = p.evaluated;
+        assert_eq!(negative.histories[0].points, positive.histories[0].points.map(|p| -p));
+        assert_eq!(negative.histories[0].energy_remaining, positive.histories[0].energy_remaining);
+        assert_eq!(negative.histories[0].loss, positive.histories[0].loss);
+        let neg_text = copy(&mut p, &mut frame);
+        let rows = sampled(&neg_text);
+        for j in [32, 96] {
+            assert_eq!(rows[j][2].to_bits(), (-remaining).to_bits());
+        }
+        set(&mut p, 5, 769, &mut frame);
+        evaluate(&mut p, &mut frame);
+        assert_eq!(p.notice, Some(Error::Exponent));
+        assert_eq!(p.evaluated, negative);
+        assert_eq!(copy(&mut p, &mut frame), neg_text);
+        eprintln!("NATIVE HARMONIC INTEGER PHASE EXACT SMALL SIGNED TSV AND REFUSED DRAFT EXECUTED");
     }
 }
