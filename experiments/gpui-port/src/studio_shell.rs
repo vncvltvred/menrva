@@ -1571,3 +1571,59 @@ mod waiting_tests {
         assert_eq!(wait.update(None), None);
     }
 }
+
+/// A read-only pair can be exposed only alongside its real canvas.
+/// The scientific workspace can collapse its secondary colour inspector.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct StudyDock {
+    pub inspector: Option<Panel>,
+    pub science: bool,
+}
+impl StudyDock {
+    pub fn measured(plan: LayoutPlan, page: Page) -> Option<Self> {
+        if page != Page::Work || plan.canvas_width == 0 || plan.canvas_height == 0 {
+            return None;
+        }
+        let shown = |panel| {
+            matches!(
+                plan.placement(panel),
+                menrva_gpui_experiment::layout::Placement::Left | menrva_gpui_experiment::layout::Placement::Right
+            )
+        };
+        let inspector = match (shown(Panel::Colour), shown(Panel::Brush)) {
+            (true, true) => return None,
+            (true, false) => Some(Panel::Colour),
+            (false, true) => Some(Panel::Brush),
+            (false, false) => None,
+        };
+        let science = shown(Panel::ScientificStudy);
+        (science || inspector.is_some()).then_some(Self { inspector, science })
+    }
+    pub fn panels(self) -> impl Iterator<Item = Panel> {
+        self.inspector.into_iter().chain(self.science.then_some(Panel::ScientificStudy))
+    }
+}
+
+#[cfg(test)]
+mod study_dock_tests {
+    use super::*;
+    #[test]
+    fn only_the_actual_visible_study_docks_are_mounted() {
+        let expected = |layout, inspector, width| {
+            let plan = ShellLayout { layout, inspector }.plan(width, 800);
+            StudyDock::measured(plan, Page::Work).into_iter().flat_map(StudyDock::panels).collect::<Vec<_>>()
+        };
+        assert_eq!(expected(Layout::Studio, Inspector::Colour, 1400), [Panel::Colour]);
+        assert_eq!(expected(Layout::BrushMaterial, Inspector::Layers, 1400), [Panel::Brush]);
+        assert_eq!(expected(Layout::ScientificStudy, Inspector::Layers, 1400), [Panel::Colour, Panel::ScientificStudy]);
+        assert_eq!(expected(Layout::ScientificStudy, Inspector::Layers, 1100), [Panel::ScientificStudy]);
+        assert!(expected(Layout::ScientificStudy, Inspector::Layers, 700).is_empty());
+        assert!(expected(Layout::Canvas, Inspector::Brush, 2000).is_empty());
+    }
+    #[test]
+    fn modal_and_full_screen_drawer_cannot_authorize_reads() {
+        let plan = ShellLayout { layout: Layout::ScientificStudy, inspector: Inspector::Colour }.plan(1700, 900);
+        assert!(StudyDock::measured(plan, Page::Chooser).is_none());
+        assert!(StudyDock::measured(plan, Page::Drawer(Panel::Colour)).is_none());
+    }
+}

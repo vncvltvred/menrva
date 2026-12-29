@@ -206,6 +206,8 @@ impl Studio {
     }
 
     fn remeasure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(all(feature = "native-viewport", unix))]
+        self.end_study(cx);
         self.geometry_generation = self.geometry_generation.saturating_add(1);
         #[cfg(feature = "native-viewport")]
         if let Some(link) = &mut self.canvas {
@@ -221,6 +223,12 @@ impl Studio {
     }
 
     fn availability(&self, panel: Panel) -> Availability {
+        #[cfg(all(feature = "native-viewport", unix))]
+        if matches!(panel, Panel::Colour | Panel::Brush | Panel::ScientificStudy) {
+            // A full-screen drawer replaces the scene. It cannot stand in for
+            // an authenticated dock on an acknowledged canvas.
+            return Availability::Unavailable("Choose the corresponding workspace layout");
+        }
         #[cfg(all(feature = "native-viewport", unix))]
         if panel == Panel::Layers && self.layer_available() {
             return Availability::Available;
@@ -311,7 +319,7 @@ impl Studio {
                     #[cfg(feature = "native-viewport")]
                     if id.owner != self.owner {
                         #[cfg(unix)]
-                        if self.layer_activation(id, window, cx) {
+                        if self.study_activation(id, window, cx) || self.layer_activation(id, window, cx) {
                             return;
                         }
                         self.panel_event(id, native::PanelEvent::Activate, window, cx);
@@ -486,6 +494,10 @@ impl Studio {
         }
         if panel == Panel::Files {
             return self.gallery.clone().map(IntoElement::into_any_element);
+        }
+        #[cfg(all(feature = "native-viewport", unix))]
+        if matches!(panel, Panel::Colour | Panel::Brush | Panel::ScientificStudy) {
+            return self.study_panel(panel);
         }
         #[cfg(all(feature = "native-viewport", unix))]
         if panel == Panel::Layers
@@ -1070,7 +1082,9 @@ pub mod native {
                 return None;
             }
             #[cfg(unix)]
-            if panel == Panel::Layers && self.canvas.as_ref()?.host.layer_port().is_some() {
+            if matches!(panel, Panel::Layers | Panel::Colour | Panel::Brush | Panel::ScientificStudy)
+                && self.canvas.as_ref()?.host.layer_port().is_some()
+            {
                 return None;
             }
             let link = self.canvas.as_ref().filter(|l| l.gate.status() == Status::Connected)?;
@@ -2211,6 +2225,8 @@ pub mod native {
         }
 
         pub(super) fn close(&mut self, cx: &mut Context<Self>) {
+            #[cfg(unix)]
+            self.end_study(cx);
             let Some(link) = &mut self.canvas else { return };
             let cancel = link.gate.start_close();
             if let Err(error) = link.withdraw_layout() {
@@ -2456,6 +2472,7 @@ pub mod native {
             }
 
             fn driver_failed(&mut self, worker: Owner, failed_bind: bool, window: &mut Window, cx: &mut Context<Self>) {
+                self.end_study(cx);
                 self.document_task = None;
                 let mut connection = self.canvas.take();
                 if let Some(link) = &mut connection {
@@ -2775,6 +2792,7 @@ pub mod native {
         }
         enum Signal {
             Layer(layer::Job),
+            Study(StudyKey),
             Frame(Job),
             Control(Control),
             Wake,
@@ -2785,7 +2803,9 @@ pub mod native {
             pane: Option<Pane>,
             queued_layer: Option<layer::Job>,
             layer_block: Option<&'static str>,
-            observed: Option<Box<Snapshot>>,
+            observed: Option<Rc<Snapshot>>,
+            study: Option<StudyKey>,
+            actions: Rc<RefCell<ActionView>>,
             draw: Option<Job>,
             control: Option<Control>,
             wake: FrameWake<SessionToken>,
@@ -2793,9 +2813,11 @@ pub mod native {
             fault: Option<&'static str>,
         }
         impl Port {
-            fn new(token: SessionToken) -> Self {
+            fn new(token: SessionToken, actions: &Rc<RefCell<ActionView>>) -> Self {
                 Self {
                     token,
+                    study: None,
+                    actions: actions.clone(),
                     observed: None,
                     draw: None,
                     layers: layer::LayerController::new(token),
@@ -2817,6 +2839,7 @@ pub mod native {
                 if self.token != token || self.control.is_some() {
                     self.fault = Some("Conflicting document transition");
                 } else {
+                    self.study = None;
                     self.layers.retire();
                     self.pane = None;
                     self.control = Some(command);
@@ -2842,6 +2865,9 @@ pub mod native {
         pub(crate) struct InspectorHost {
             active: panels::MountedPanels<SessionToken, SessionToken>,
             bound: Option<BoundFrame<gpui::FocusHandle>>,
+            study: Option<Study>,
+            refused: Option<StudySite>,
+            rows: RefCell<Vec<(Panel, gpui::Div)>>,
         }
 
         #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2979,26 +3005,169 @@ pub mod native {
                     }
                 }
             }
+            fn paint_updates(
+                &mut self,
+                key: StudyKey,
+                cx: &mut Context<Self>,
+            ) -> Result<Vec<panels::Update<SessionToken, SessionToken>>, study::focus::FocusError> {
+                use study::focus::FocusError;
+                let Some(entity) = self.pair(key) else { return Ok(Vec::new()) };
+                let reading = self.reading(key).ok_or(FocusError::Stale)?;
+                let link = self.canvas.as_mut().ok_or(FocusError::Stale)?;
+                entity.update(cx, |v, c| v.validate(reading.host(&mut link.view), c)).map_err(FocusError::Host)?;
+                let presentation = entity.read(cx);
+                let mut updates = Vec::new();
+                for panel in key.site.panels.panels() {
+                    if presentation.element(panel).is_some() {
+                        continue;
+                    }
+                    if self.inspector.active.paint(panel).is_some_and(|v| v.current(presentation)) {
+                        updates.push(panels::Update::Retain(panel));
+                        continue;
+                    }
+                    self.epoch = self.epoch.checked_add(1).ok_or(FocusError::Stale)?;
+                    let stamp = PanelStamp { owner: OwnerEpoch(self.epoch), publication: self.epoch };
+                    let tab = if panel == Panel::ScientificStudy { 100_000 } else { 200 };
+                    let mounted = presentation.prepare(reading.host(&mut link.view), panel, stamp, tab, cx)?;
+                    updates.push(panels::Update::Paint(mounted));
+                }
+                Ok(updates)
+            }
+
+            fn render_study(&mut self, key: StudyKey, cx: &Context<Self>) -> Result<(), study::focus::FocusError> {
+                use study::focus::{FocusError, Route};
+                let Some(entity) = self.pair(key) else { return Ok(()) };
+                let reading = self.reading(key).ok_or(FocusError::Stale)?;
+                let link = self.canvas.as_mut().ok_or(FocusError::Stale)?;
+                let presentation = entity.read(cx);
+                let bound = self.inspector.bound.as_ref().ok_or(FocusError::Stale)?;
+                let mut rendered = Vec::new();
+                for panel in key.site.panels.panels() {
+                    let element = if let Some(wait) = presentation.element(panel) {
+                        wait
+                    } else {
+                        let view = self.inspector.active.paint(panel).ok_or(FocusError::Stale)?;
+                        let admitted = bound.panel(panel).ok_or(FocusError::Stale)?;
+                        let route =
+                            Route { focus: &self.focus, access: Self::access, dispatch: Rc::new(Self::dispatch), cx };
+                        view.render(presentation, reading.host(&mut link.view), admitted, route)?
+                    };
+                    rendered.push((panel, element));
+                }
+                // Publish both or neither. Each dock consumes its element once.
+                *self.inspector.rows.get_mut() = rendered;
+                Ok(())
+            }
+
+            pub(crate) fn study_panel(&self, panel: Panel) -> Option<AnyElement> {
+                self.canvas.as_ref()?.host.layer_port()?;
+                let mut elements = self.inspector.rows.borrow_mut();
+                if let Some(i) = elements.iter().position(|(p, _)| *p == panel) {
+                    let (_, child) = elements.swap_remove(i);
+                    return Some(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(div().text_xs().child("Read-only preview"))
+                            .child(child)
+                            .into_any_element(),
+                    );
+                }
+                let status =
+                    if self.inspector.study.is_some() { "Waiting for the study…" } else { "Study unavailable" };
+                Some(div().id(("study-status", panel as usize)).role(Role::Status).child(status).into_any_element())
+            }
+
+            pub(crate) fn study_activation(&mut self, id: FocusId, w: &Window, cx: &mut Context<Self>) -> bool {
+                let Some(key) = self.inspector.study.as_ref().map(|s| s.key) else { return false };
+                let Some(view) = key
+                    .site
+                    .panels
+                    .panels()
+                    .filter_map(|p| self.inspector.active.paint(p))
+                    .find(|v| v.stamp().owner == id.owner)
+                else {
+                    return false;
+                };
+                if !self.current_study(key, w) {
+                    self.refuse_study(key, cx);
+                    return true;
+                }
+                let Ok(Some(panels::Routed::Paint(activated))) =
+                    panels::native::route_activation(&mut self.inspector.active, &self.focus, HostIntent::Activate(id))
+                else {
+                    return true;
+                };
+                let (Some(entity), Some(reading), Some(link)) =
+                    (self.pair(key), self.reading(key), self.canvas.as_mut())
+                else {
+                    self.refuse_study(key, cx);
+                    return true;
+                };
+                let result = entity.update(cx, |v, c| view.activate(v, reading.host(&mut link.view), activated, c));
+                if let Err(error) = result {
+                    self.study_error(key, error, cx);
+                }
+                cx.notify();
+                true
+            }
+
+            fn study_error(&mut self, key: StudyKey, error: study::focus::FocusError, cx: &mut Context<Self>) {
+                if matches!(error, study::focus::FocusError::Host(study::Error::View(_)))
+                    && let Some(link) = self.canvas.as_mut().filter(|l| l.token == key.site.token)
+                {
+                    link.fault("Study renderer lost");
+                }
+                self.refuse_study(key, cx);
+            }
+
             pub(crate) fn install_panels(
                 &mut self,
                 dock: &DockPlan,
                 entries: Vec<PanelControl>,
                 w: &Window,
-                cx: &Context<Self>,
+                cx: &mut Context<Self>,
             ) -> bool {
                 let surface =
                     panels::Surface { plan: dock.layout_plan(), drawer: self.nav.feature, selection_width: None };
-                let updates = self.publish_layers(dock, w).into_iter().collect();
-                self.inspector.bound = None;
-                let panels = &mut self.inspector.active;
-                if panels.reconcile(surface, self.focus.scope(), entries, updates).is_ok() {
-                    self.inspector.bound = panels::native::install(panels, &mut self.focus, self.frame, cx).ok();
-                    if self.inspector.bound.is_some() {
-                        return true;
+                self.inspector.rows.get_mut().clear();
+                let mut updates: Vec<_> = self.publish_layers(dock, w).into_iter().collect();
+                let key = self.sync_study(dock, w, cx);
+                if let Some(key) = key {
+                    match self.paint_updates(key, cx) {
+                        Ok(next) => updates.extend(next),
+                        Err(error) => self.study_error(key, error, cx),
                     }
                 }
-                panels.fail_closed();
+                let pair = key.and_then(|k| self.pair(k));
+                self.inspector.bound = None;
+                let panels = &mut self.inspector.active;
+                let result = if let Some(pair) = &pair {
+                    panels.reconcile_with_paint(surface, self.focus.scope(), entries, updates, pair.read(cx))
+                } else {
+                    panels.reconcile(surface, self.focus.scope(), entries, updates)
+                };
+                if result.is_ok() {
+                    self.inspector.bound = panels::native::install(panels, &mut self.focus, self.frame, cx).ok();
+                    if self.inspector.bound.is_some() {
+                        if let Some(key) = key
+                            && let Err(error) = self.render_study(key, cx)
+                        {
+                            self.study_error(key, error, cx);
+                        } else {
+                            return true;
+                        }
+                    }
+                }
+                self.inspector.active.fail_closed();
                 self.focus.cancel();
+                if let Some(key) = key {
+                    self.refuse_study(key, cx);
+                }
                 if let Some(LayerPort(port)) = self.canvas.as_ref().and_then(|link| link.host.layer_port()) {
                     port.borrow_mut().hide_layers();
                 }
@@ -3136,6 +3305,289 @@ pub mod native {
             }
         }
 
+        use menrva_gpui_experiment::{
+            document_worker::Ticket as WorkerTicket, paint_controls::study_view as study, paint_study_worker as reads,
+            panel_chrome::PanelTokens, panel_focus_contribution::PanelStamp,
+        };
+        use studio_shell::StudyDock;
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        struct StudySite {
+            token: SessionToken,
+            panels: StudyDock,
+            layout: u64,
+            geometry: u64,
+            colors: PanelTokens,
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        struct StudyKey {
+            site: StudySite,
+            incarnation: NonZeroU64,
+        }
+
+        struct Study {
+            key: StudyKey,
+            pair: Option<Pair>,
+        }
+
+        struct Pair {
+            entity: gpui::Entity<study::Presentation>,
+            _subscriptions: [Subscription; 2],
+        }
+
+        // Short-lived borrows of the live inspector identity. Do not carry a
+        // stage or a read across an await or retain a mutable mailbox borrow
+        // during an entity callback.
+        struct Reading {
+            stage: Rc<PaintStage>,
+            snapshot: Rc<Snapshot>,
+            actions: Rc<RefCell<ActionView>>,
+            focus: reads::Focus,
+        }
+        impl Reading {
+            fn host<'a>(&'a self, viewport: &'a mut NativeViewport) -> study::Host<'a> {
+                study::Host {
+                    snapshot: &self.snapshot,
+                    work: HostWork::Settled,
+                    actions: &self.actions,
+                    stage: &self.stage,
+                    viewport,
+                    focus: self.focus,
+                }
+            }
+        }
+
+        impl Studio {
+            fn study_site(&self, dock: &DockPlan, w: &Window) -> Option<StudySite> {
+                if self.focus.scope() != Scope::Workspace
+                    || !w.is_window_active()
+                    || !w.is_visible()
+                    || w.has_active_prompt()
+                    || self.services.busy()
+                    || self.save.is_some()
+                    || self.selecting.is_some()
+                {
+                    return None;
+                }
+                let panels = StudyDock::measured(dock.layout_plan(), self.nav.page())?;
+                let link = self.canvas.as_ref()?;
+                if link.gate.status() != Status::Connected
+                    || link.retired
+                    || link.stage.is_none()
+                    || link.view.acknowledged().is_none()
+                    || !link.host.commands_idle(link.token)
+                {
+                    return None;
+                }
+                let LayerPort(port) = link.host.layer_port()?;
+                let p = port.borrow();
+                if p.queued_layer.is_some() || p.layers.pending() || p.token != link.token {
+                    return None;
+                }
+                Some(StudySite {
+                    token: link.token,
+                    panels,
+                    layout: self.layout_generation,
+                    geometry: self.geometry_generation,
+                    colors: self.settings.theme.tokens().panel_tokens(),
+                })
+            }
+            fn current_study(&self, key: StudyKey, w: &Window) -> bool {
+                self.inspector.study.as_ref().is_some_and(|s| s.key == key)
+                    && self.dock_plan(w).and_then(|d| self.study_site(&d, w)) == Some(key.site)
+            }
+            fn reading(&self, key: StudyKey) -> Option<Reading> {
+                let link = self.canvas.as_ref()?;
+                if link.token != key.site.token || !self.inspector.study.as_ref().is_some_and(|s| s.key == key) {
+                    return None;
+                }
+                let LayerPort(port) = link.host.layer_port()?;
+                let p = port.borrow();
+                let snapshot = p.observed.clone()?;
+                if p.token != link.token
+                    || snapshot.stamp.token() != link.token
+                    || snapshot.phase != Phase::Active
+                    || snapshot.busy.queued != (0, 0)
+                    || p.control.is_some()
+                    || p.fault.is_some()
+                {
+                    return None;
+                }
+                // The reader validates the first reference against actual
+                // material. No pixel is selected on the user's behalf.
+                let focus = reads::Focus {
+                    panel: if key.site.panels.inspector == Some(Panel::Brush) {
+                        reads::Panel::Brush
+                    } else {
+                        reads::Panel::Colour
+                    },
+                    reference_index: 0,
+                    chosen_pixel: None,
+                };
+                Some(Reading { stage: link.stage.clone()?, snapshot, actions: p.actions.clone(), focus })
+            }
+            fn pair(&self, key: StudyKey) -> Option<gpui::Entity<study::Presentation>> {
+                let current = self.inspector.study.as_ref().filter(|s| s.key == key)?;
+                Some(current.pair.as_ref()?.entity.clone())
+            }
+            pub(crate) fn end_study(&mut self, cx: &mut Context<Self>) {
+                self.inspector.rows.get_mut().clear();
+                let Some(current) = self.inspector.study.take() else { return };
+                if let Some(LayerPort(port)) = self.canvas.as_ref().and_then(|l| l.host.layer_port()) {
+                    let mut p = port.borrow_mut();
+                    if p.study == Some(current.key) {
+                        p.study = None;
+                    }
+                }
+                if let Some(pair) = current.pair {
+                    drop(pair._subscriptions);
+                    pair.entity.update(cx, |v, c| v.close(c));
+                }
+            }
+            fn refuse_study(&mut self, key: StudyKey, cx: &mut Context<Self>) {
+                if self.inspector.study.as_ref().is_some_and(|s| s.key == key) {
+                    self.end_study(cx);
+                    self.inspector.refused = Some(key.site);
+                    cx.notify();
+                }
+            }
+            fn request_study(&self, key: StudyKey) {
+                if let Some(LayerPort(port)) = self.canvas.as_ref().and_then(|l| l.host.layer_port()) {
+                    let mut p = port.borrow_mut();
+                    if p.token == key.site.token && p.control.is_none() && p.fault.is_none() && p.study.is_none() {
+                        p.study = Some(key);
+                        p.signal();
+                    }
+                }
+            }
+            fn sync_study(&mut self, dock: &DockPlan, w: &Window, cx: &mut Context<Self>) -> Option<StudyKey> {
+                let visible = self.study_site(dock, w);
+                if self.inspector.refused != visible {
+                    self.inspector.refused = None;
+                }
+                if self.inspector.study.as_ref().map(|s| s.key.site) != visible {
+                    self.end_study(cx);
+                }
+                let site = visible?;
+                if self.inspector.refused.is_some() {
+                    return None;
+                }
+                if let Some(current) = &self.inspector.study {
+                    return Some(current.key);
+                }
+                self.epoch = self.epoch.checked_add(1)?;
+                let key = StudyKey { site, incarnation: self.epoch };
+                self.inspector.study = Some(Study { key, pair: None });
+                self.request_study(key);
+                Some(key)
+            }
+            fn study_request(&mut self, key: StudyKey, w: &Window, cx: &mut Context<Self>) -> Option<study::Outgoing> {
+                if !self.current_study(key, w) {
+                    return None;
+                }
+                let reading = self.reading(key)?;
+                if let Some(entity) = self.pair(key) {
+                    let viewport = &mut self.canvas.as_mut()?.view;
+                    return entity.update(cx, |v, c| v.next(reading.host(viewport), c)).ok().flatten();
+                }
+                let link = self.canvas.as_mut()?;
+                let witness = match reading.stage.publication_binding(&mut link.view) {
+                    Ok(witness) => witness,
+                    Err(_) => {
+                        link.fault("Study renderer unavailable");
+                        return None;
+                    }
+                };
+                let (presentation, outgoing) =
+                    study::Presentation::open(reading.host(&mut link.view), witness, key.site.colors).ok()?;
+                let entity = cx.new(|_| presentation);
+                let redraw = cx.observe(&entity, move |s, source, c| {
+                    if s.pair(key).as_ref() == Some(&source) {
+                        c.notify();
+                    }
+                });
+                let event = cx.subscribe(&entity, move |s, source, ready: &study::Ready, c| {
+                    if s.pair(key).as_ref() != Some(&source) {
+                        return;
+                    }
+                    match ready {
+                        study::Ready::Work => s.request_study(key),
+                        study::Ready::Closed => s.refuse_study(key, c),
+                    }
+                    c.notify();
+                });
+                self.inspector.study.as_mut()?.pair = Some(Pair { entity, _subscriptions: [redraw, event] });
+                cx.notify();
+                Some(outgoing)
+            }
+            fn publish_study(
+                &mut self,
+                key: StudyKey,
+                worker: &mut Worker<Job>,
+                ticket: WorkerTicket,
+                reply: reads::Reply,
+                w: &Window,
+                cx: &mut Context<Self>,
+            ) -> bool {
+                if !self.current_study(key, w) {
+                    return false;
+                }
+                let (Some(entity), Some(reading)) = (self.pair(key), self.reading(key)) else { return false };
+                let Some(link) = self.canvas.as_mut() else { return false };
+                // The original worker ticket is consumed on this turn. No
+                // command, frame, or detached publication can intervene.
+                match worker.publish_for_stage(ticket, &reading.stage, &mut link.view, |viewport| {
+                    entity.update(cx, |v, c| v.accept(reading.host(viewport), reply, c))
+                }) {
+                    Ok(Some(Ok(()))) => true,
+                    Err(_) | Ok(Some(Err(study::Error::View(_)))) => {
+                        link.fault("Study renderer lost");
+                        false
+                    }
+                    _ => false,
+                }
+            }
+        }
+
+        impl Driver<'_> {
+            async fn drive_study(
+                &mut self,
+                port: &Rc<RefCell<Port>>,
+                token: SessionToken,
+                key: StudyKey,
+            ) -> ResultOf<()> {
+                if key.site.token != token || !self.update(|s, w, _| s.current_study(key, w))? {
+                    return self.update(|s, _, c| s.refuse_study(key, c));
+                }
+                // Always acquire the actual active snapshot before preparing a
+                // request. Cover, close and replacement can run while waiting.
+                self.observe(port, token).await?;
+                let next = self.update(|s, w, c| s.study_request(key, w, c))?;
+                let Some(command) = next.filter(|o| o.token() == token).and_then(|o| o.command::<Request<Job>>().ok())
+                else {
+                    return self.update(|s, _, c| s.refuse_study(key, c));
+                };
+                let ticket = self.worker.ticket();
+                let reply = match self.transfer(Some(token), command).await? {
+                    Outcome::Ran(Ok(Event::PaintStudy(reply))) => reply,
+                    Outcome::Returned(..) | Outcome::Ran(Err(_)) => {
+                        return self.update(|s, _, c| s.refuse_study(key, c));
+                    }
+                    _ => return Err(Protocol("Unexpected study receipt")),
+                };
+                let worker = &mut *self.worker;
+                self.ui
+                    .update_in(self.cx, |s, w, c| {
+                        if !s.publish_study(key, worker, ticket, *reply, w, c) {
+                            s.refuse_study(key, c);
+                        }
+                        c.notify();
+                    })
+                    .map_err(|_| Protocol("Window was released"))
+            }
+        }
+
         struct Bridge {
             port: Rc<RefCell<Port>>,
             input: NativeInput,
@@ -3241,7 +3693,7 @@ pub mod native {
 
         struct Driver<'a> {
             worker: &'a mut Worker<Job>,
-            actions: ActionView,
+            actions: Rc<RefCell<ActionView>>,
             pool: StagingPool,
             retired: Option<runtime::Retired>,
             attached: bool,
@@ -3340,6 +3792,9 @@ pub mod native {
                         if let Some(command) = p.control.take() {
                             return Ok(Signal::Control(command));
                         }
+                        if let Some(key) = p.study.take() {
+                            return Ok(Signal::Study(key));
+                        }
                         if p.wake.take(token, Instant::now(), false) {
                             return Ok(Signal::Wake);
                         }
@@ -3356,6 +3811,7 @@ pub mod native {
                         let mut p = port.borrow_mut();
                         if p.available()
                             || p.queued_layer.is_some()
+                            || p.study.is_some()
                             || due != p.wake.deadline()
                             || timer.as_mut().poll(cx).is_ready()
                         {
@@ -3384,7 +3840,9 @@ pub mod native {
                         Ok(Event::Drained { drain, .. }) => {
                             // The old presentation is retiring. Only inspect the
                             // receipt, never mark a retired frame as current.
-                            if drain.applied > 0 && self.actions.snapshot(token).is_some_and(|s| s.token != token) {
+                            if drain.applied > 0
+                                && self.actions.borrow().snapshot(token).is_some_and(|s| s.token != token)
+                            {
                                 return Err(Protocol("Foreign action receipt"));
                             }
                             match drain.stop {
@@ -3419,7 +3877,7 @@ pub mod native {
                 if snapshot.stamp.token() != token || snapshot.phase != Phase::Active || port.borrow().token != token {
                     return Err(Protocol("Stale document receipt"));
                 }
-                port.borrow_mut().observed = Some(snapshot);
+                port.borrow_mut().observed = Some(Rc::from(snapshot));
                 Ok(())
             }
 
@@ -3490,10 +3948,10 @@ pub mod native {
                 }
                 // A failed device bind never attached an action source. Such
                 // a connection can only cancel a close and stay stopped.
-                if self.attached && !self.actions.resumed(previous, next, &source) {
+                if self.attached && !self.actions.borrow_mut().resumed(previous, next, &source) {
                     return Err(Protocol("Action owner rejected the resumed identity"));
                 }
-                *port.borrow_mut() = Port::new(next);
+                *port.borrow_mut() = Port::new(next, &self.actions);
                 if self.attached {
                     self.observe(port, next).await?;
                 }
@@ -3543,7 +4001,7 @@ pub mod native {
                         return Err(error);
                     }
                 };
-                let port = Rc::new(RefCell::new(Port::new(token)));
+                let port = Rc::new(RefCell::new(Port::new(token, &self.actions)));
                 let host = Box::new(Bridge { port: Rc::clone(&port), input });
                 let mut link = Connection::prepared(host, token, view);
                 let binding = self.issue(Some(token), Work::Frame(Request::bind(token))).await?;
@@ -3552,7 +4010,7 @@ pub mod native {
                     Event::Frame(Receipt::Bound { token: t, session, binding }) if t == token => {
                         // This host has no qualified physical reader yet. Keep the
                         // brush cursor explicitly disabled, never guess proximity.
-                        if !self.actions.attach(token, &session, CursorPolicy::Hidden) {
+                        if !self.actions.borrow_mut().attach(token, &session, CursorPolicy::Hidden) {
                             return Err(Protocol("Action owner rejected the renderer identity"));
                         }
                         self.attached = true;
@@ -3589,6 +4047,7 @@ pub mod native {
                 loop {
                     match self.wait(&port, token).await? {
                         Signal::Layer(job) => self.drive_layer(&port, token, job).await?,
+                        Signal::Study(key) => self.drive_study(&port, token, key).await?,
                         Signal::Wake => self.update(|s, w, c| s.request_frame(token, w, c))?,
                         Signal::Frame(job) => {
                             port.borrow_mut().wake.replace(token, None);
@@ -3781,7 +4240,7 @@ pub mod native {
                             Ok(worker) => {
                                 Driver {
                                     worker,
-                                    actions,
+                                    actions: Rc::new(RefCell::new(actions)),
                                     pool,
                                     retired: None,
                                     attached: false,
