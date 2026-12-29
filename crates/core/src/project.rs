@@ -258,6 +258,19 @@ impl CanvasSession {
     }
 }
 
+/// Exact optional companion receipt written only by the first-save
+/// writer. Normal committed-artwork opening ignores this recovery field.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FirstSaveReferenceMember {
+    /// The actual numeric temporary owned by that save, if it needed one.
+    ordinal: Option<u64>,
+    size: u64,
+    sha256: [u8; 32],
+}
+
+type FirstSaveReferences = [Option<FirstSaveReferenceMember>; crate::reference_window::MOST_REFERENCE_WINDOWS];
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ArtworkFile {
     format: String,
@@ -310,6 +323,10 @@ struct ArtworkFile {
     /// layers, `reference-2.png` and on).
     #[serde(default, deserialize_with = "menrva_engine::document::or_default", skip_serializing_if = "Vec::is_empty")]
     references: Vec<menrva_engine::reference_window::ReferenceWindow>,
+    /// First-save-only recovery authority for the optional Reference
+    /// files; normal committed documents do not interpret this field.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    first_save_references: Option<FirstSaveReferences>,
     /// The kind of artwork it is, if a plugin makes it (`<id>.<key>`): the plugin's data is beside
     /// it in `plugin-data.bin`, and the layers are what it drew.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -985,6 +1002,7 @@ impl crate::State {
             model: model.as_ref().map(|m| m.saved.clone()),
             reference: Some(self.reference_window.clone()).filter(|w| !w.is_unused()),
             references: self.more_references.iter().map(|m| m.window.clone()).collect(),
+            first_save_references: None,
             // (opened with its plugin off, it stays the plugin's: its kind and data kept as they were)
             plugin: self
                 .plugin_artwork
@@ -2206,7 +2224,16 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
     // (what it writes beside isn't taken for a save cut short meanwhile)
     let _saving = SavingInto::begin(dir);
     fs::create_dir_all(dir.join("layers")).map_err(|e| file_error(crate::message!("making the folder"), e))?;
-    let first_ordinal = new_save_ordinal(dir).map_err(|e| file_error(crate::message!("saving"), e))?;
+    let first_save = new_save_ordinal(dir).map_err(|e| file_error(crate::message!("saving"), e))?;
+    let first_ordinal = first_save.unwrap_or(0);
+    // An unavailable reference from an existing original is not an
+    // explicit absent slot in a new first-save generation either.
+    if first_save.is_some() && (keep_reference_picture || keep_more_pictures.iter().any(|keep| *keep)) {
+        return Err(file_error(
+            crate::message!("writing the reference picture"),
+            crate::tr("This file could not be read."),
+        ));
+    }
     // Everything new is written beside its place first and only then put in place, the document
     // last: a save cut short while writing (the slow part) leaves the last one as it was. Written
     // in place one by one, a save after a crop cut short left layers of the new size beside a
@@ -2440,6 +2467,12 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
                 }
                 file.outside.push((layer.id, hash));
             }
+        }
+        if let Some(first) = first_save {
+            file.first_save_references = Some(
+                first_save_reference_inventory(dir, first, &reference_picture, &more_pictures, &staged)
+                    .map_err(|e| file_error(crate::message!("writing the reference picture"), e))?,
+            );
         }
         let doc = dir.join("artwork.json");
         let write_document = |file: &ArtworkFile| {
@@ -4703,9 +4736,9 @@ fn next_write() -> Option<u64> {
 /// First-save recovery selects numeric ordinals, not wall-clock times. A new
 /// interrupted attempt after a restart must be later than all existing
 /// numeric evidence, including files with other destination names.
-fn new_save_ordinal(dir: &Path) -> std::io::Result<u64> {
+fn new_save_ordinal(dir: &Path) -> std::io::Result<Option<u64>> {
     match fs::symlink_metadata(dir.join("artwork.json")) {
-        Ok(_) => return Ok(0),
+        Ok(_) => return Ok(None),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
         Err(e) => return Err(e),
     }
@@ -4719,7 +4752,77 @@ fn new_save_ordinal(dir: &Path) -> std::io::Result<u64> {
             }
         }
     }
-    Ok(after)
+    Ok(Some(after))
+}
+
+fn first_save_reference_path(dir: &Path, slot: usize) -> PathBuf {
+    if slot == 0 {
+        dir.join(crate::reference_window::REFERENCE_PICTURE)
+    } else {
+        dir.join(crate::reference_window::more_picture(slot - 1))
+    }
+}
+
+fn first_save_reference_slot(dir: &Path, path: &Path) -> Option<usize> {
+    use crate::reference_window::{MOST_REFERENCE_WINDOWS, REFERENCE_PICTURE, more_picture};
+    if path.parent() != Some(dir) {
+        return None;
+    }
+    let name = path.file_name()?.to_str()?;
+    if name == REFERENCE_PICTURE {
+        return Some(0);
+    }
+    let n = name.strip_prefix("reference-")?.strip_suffix(".png")?.parse::<usize>().ok()?;
+    ((2..=MOST_REFERENCE_WINDOWS).contains(&n) && name == more_picture(n - 2)).then(|| n - 1)
+}
+
+fn first_save_reference_inventory(
+    dir: &Path,
+    first: u64,
+    primary: &Option<Arc<Vec<u8>>>,
+    more: &[Option<Arc<Vec<u8>>>],
+    staged: &[StagedFile],
+) -> std::io::Result<FirstSaveReferences> {
+    use sha2::{Digest as _, Sha256};
+    let invalid = || std::io::Error::other("invalid first-save Reference member"); // i18n: literal — internal recovery diagnostic
+    if more.len() >= crate::reference_window::MOST_REFERENCE_WINDOWS {
+        return Err(invalid());
+    }
+    let mut references: FirstSaveReferences = std::array::from_fn(|_| None);
+    for (slot, picture) in std::iter::once(primary).chain(more).enumerate() {
+        let Some(picture) = picture else { continue };
+        let to = first_save_reference_path(dir, slot);
+        let ordinal = staged
+            .iter()
+            .find(|file| file.to == to)
+            .map(|file| {
+                let name = file.tmp.path.file_name().and_then(|n| n.to_str()).ok_or_else(invalid)?;
+                let (base, n) = staged_for(name).ok_or_else(invalid)?;
+                if n < first || file.tmp.path.with_file_name(base) != to {
+                    return Err(invalid());
+                }
+                Ok(n)
+            })
+            .transpose()?;
+        let member = FirstSaveReferenceMember {
+            ordinal,
+            size: picture.len() as u64,
+            sha256: Sha256::digest(picture.as_slice()).into(),
+        };
+        if ordinal.is_none() {
+            // A previous partial publication can have supplied the final
+            // name without a new temporary. It must be the admitted bytes.
+            native_backup::verify_first_save_reference(&to, member.size, member.sha256)
+                .map_err(std::io::Error::other)?;
+        }
+        references[slot] = Some(member);
+    }
+    for (slot, member) in references.iter().enumerate() {
+        if member.is_none() {
+            verify_absent_reference(&first_save_reference_path(dir, slot))?;
+        }
+    }
+    Ok(references)
 }
 
 /// A completed staged member's observed identity; no cleanup-on-Drop, so an
@@ -5008,6 +5111,9 @@ mod artwork_stage_tests {
         let old = [140u8, 30, 50, 255].repeat(64);
         let new = [30u8, 50, 140, 255].repeat(64);
         let source = painted("Older recovery", &old); // i18n: literal — native fixture title
+        let old_reference = root.0.join("older-reference.png");
+        write_png(&old_reference, 2, 2, &[140u8, 30, 50, 255].repeat(4), &[]).unwrap();
+        source.set_reference_picture(fs::read(&old_reference).unwrap());
         source.save(older.to_string_lossy().into_owned()).unwrap();
         let id = source.shared.lock().doc.current();
         drop(source);
@@ -5019,9 +5125,12 @@ mod artwork_stage_tests {
         // largest ordinal is for a different member from our new layer.
         let old_layer = dir.join("layers").join(format!("{}.png.900.tmp", id.0));
         let old_marker = dir.join("artwork.json.901.tmp");
+        let old_reference = dir.join("reference.png.899.tmp");
+        let old_reference_bytes = fs::read(older.join(crate::reference_window::REFERENCE_PICTURE)).unwrap();
+        fs::write(&old_reference, &old_reference_bytes).unwrap();
         fs::write(&old_layer, &old_png).unwrap();
         fs::write(&old_marker, &old_doc).unwrap();
-        assert_eq!(new_save_ordinal(&dir).unwrap(), 902);
+        assert_eq!(new_save_ordinal(&dir).unwrap(), Some(902));
         let changed = painted("Newer recovery", &new); // i18n: literal — native fixture title
         assert_eq!(changed.shared.lock().doc.current(), id);
         let path = dir.to_string_lossy().into_owned();
@@ -5052,11 +5161,170 @@ mod artwork_stage_tests {
         assert_eq!(layer_png(&fs::read(layer_path(&dir, id)).unwrap(), 8, 8).unwrap(), new);
         let opened = CanvasSession::open(path).unwrap();
         assert_eq!(opened.name(), expected_name);
+        assert_eq!(opened.reference_picture(), None);
+        assert!(!dir.join(crate::reference_window::REFERENCE_PICTURE).exists());
         assert!(opened.prepare_offscreen());
         assert_eq!(opened.canvas_thumbnail(8).unwrap().rgba, new);
         opened.release_canvas();
         assert_eq!(fs::read(&old_layer).unwrap(), old_png);
         assert_eq!(fs::read(&old_marker).unwrap(), old_doc);
+        assert_eq!(fs::read(&old_reference).unwrap(), old_reference_bytes);
+        crate::storage::simulated::fresh();
+    }
+
+    #[test]
+    fn first_save_reference_generation_preserves_present_picture_through_actual_prefix_and_conflict_refusal() {
+        let _one = crate::storage::simulated::ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        crate::storage::simulated::fresh();
+        let root = Scratch::new();
+        let older = root.0.join("reference-older");
+        let older_picture = root.0.join("old-reference.png");
+        let newer_picture = root.0.join("new-reference.png");
+        write_png(&older_picture, 2, 2, &[150u8, 20, 30, 255].repeat(4), &[]).unwrap();
+        write_png(&newer_picture, 2, 2, &[20u8, 50, 150, 255].repeat(4), &[]).unwrap();
+        let old = painted("Older reference owner", &[150u8, 20, 30, 255].repeat(64)); // i18n: literal — native fixture title
+        old.set_reference_picture(fs::read(&older_picture).unwrap());
+        old.save(older.to_string_lossy().into_owned()).unwrap();
+        drop(old);
+        let old_doc = fs::read(older.join("artwork.json")).unwrap();
+        let old_ref = fs::read(older.join(crate::reference_window::REFERENCE_PICTURE)).unwrap();
+
+        for (present, prefix) in [(true, false), (true, true), (false, false)] {
+            let dir = root.0.join(format!("generation-{present}-{prefix}"));
+            fs::create_dir_all(dir.join("layers")).unwrap();
+            let old_marker = dir.join("artwork.json.901.tmp");
+            let old_evidence = dir.join("reference.png.899.tmp");
+            fs::write(&old_marker, &old_doc).unwrap();
+            fs::write(&old_evidence, &old_ref).unwrap();
+            let session = painted("Selected generation", &[20u8, 50, 150, 255].repeat(64)); // i18n: literal — native fixture title
+            if present {
+                session.set_reference_picture(fs::read(&newer_picture).unwrap());
+            }
+            let expected = session.reference_picture();
+            let path = dir.to_string_lossy().into_owned();
+            let final_reference = dir.join(crate::reference_window::REFERENCE_PICTURE);
+            let to = final_reference.clone();
+            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                with_before_flush(
+                    move |staged| {
+                        if prefix {
+                            // Interrupt the actual normal writer after
+                            // moving this reference into its final name,
+                            // but before publishing its document.
+                            let index = staged.iter().position(|file| file.to == to).unwrap();
+                            assert!(index + 1 < staged.len());
+                            cut_short::after(Some(index));
+                        } else {
+                            cut_short::after(Some(0));
+                            cut_short::step();
+                        }
+                    },
+                    || session.save(path.clone()),
+                )
+            }))
+            .unwrap_err();
+            assert!(ended.is::<cut_short::Ended>());
+            cut_short::after(None);
+            drop(session);
+            assert!(!dir.join("artwork.json").exists());
+            assert_eq!(fs::read(&old_evidence).unwrap(), old_ref);
+            if prefix {
+                assert_eq!(fs::read(&final_reference).unwrap(), *expected.as_ref().unwrap());
+            } else {
+                assert!(!final_reference.exists());
+            }
+
+            if !present {
+                // An explicitly absent newer slot cannot authorize
+                // erasure of a previously promoted older final.
+                fs::write(&final_reference, &old_ref).unwrap();
+                assert!(first_save_available(&dir).is_err());
+                assert!(finish_first_save(&dir).is_err());
+                assert!(!dir.join("artwork.json").exists());
+                assert_eq!(fs::read(&final_reference).unwrap(), old_ref);
+                let displaced = root.0.join("explicitly-resolved-older-picture");
+                fs::rename(&final_reference, &displaced).unwrap();
+                assert_eq!(fs::read(displaced).unwrap(), old_ref);
+            } else if !prefix {
+                // Interrupt actual first-save recovery immediately after
+                // publishing the selected Reference member; its staged
+                // evidence stays available for an exact subsequent retry.
+                let plan = first_save_plan(&dir).unwrap().unwrap();
+                let index = plan.files.iter().position(|file| file.to == final_reference).unwrap();
+                let source = plan.files[index].tmp.clone();
+                let marker = plan.document.clone();
+                let selected = fs::read(&marker).unwrap();
+                let displaced = root.0.join("displaced-marker");
+                fs::rename(&marker, &displaced).unwrap();
+                fs::write(&marker, &old_doc).unwrap();
+                assert!(publish_first_save_plan(&dir, plan).is_err());
+                assert!(!final_reference.exists());
+                assert!(!dir.join("artwork.json").exists());
+                assert_eq!(fs::read(&marker).unwrap(), old_doc);
+                assert_eq!(fs::read(&displaced).unwrap(), selected);
+                fs::remove_file(&marker).unwrap();
+                fs::rename(&displaced, &marker).unwrap();
+                cut_short::after(Some(index));
+                let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| finish_first_save(&dir)));
+                cut_short::after(None);
+                assert!(failed.err().is_some_and(|e| e.is::<cut_short::Ended>()));
+                assert!(source.is_file());
+                assert_eq!(fs::read(&source).unwrap(), *expected.as_ref().unwrap());
+                assert_eq!(fs::read(&final_reference).unwrap(), *expected.as_ref().unwrap());
+                assert!(!dir.join("artwork.json").exists());
+            }
+            assert!(finish_first_save(&dir).unwrap());
+            let reopened = CanvasSession::open(path).unwrap();
+            assert_eq!(reopened.reference_picture(), expected);
+            assert_eq!(fs::read(&old_marker).unwrap(), old_doc);
+            assert_eq!(fs::read(&old_evidence).unwrap(), old_ref);
+            drop(reopened);
+        }
+        crate::storage::simulated::fresh();
+    }
+
+    #[test]
+    fn lone_legacy_first_save_reference_keeps_compatibility_but_multiple_unbound_attempts_refuse() {
+        let _one = crate::storage::simulated::ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        crate::storage::simulated::fresh();
+        let root = Scratch::new();
+        let seed_dir = root.0.join("legacy-seed");
+        let picture = root.0.join("legacy-reference.png");
+        write_png(&picture, 2, 2, &[150u8, 20, 30, 255].repeat(4), &[]).unwrap();
+        let seed = painted("Legacy reference", &[150u8, 20, 30, 255].repeat(64)); // i18n: literal — native fixture title
+        seed.set_reference_picture(fs::read(&picture).unwrap());
+        seed.save(seed_dir.to_string_lossy().into_owned()).unwrap();
+        let id = seed.shared.lock().doc.current();
+        let expected = seed.reference_picture();
+        drop(seed);
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&fs::read(seed_dir.join("artwork.json")).unwrap()).unwrap();
+        document.as_object_mut().unwrap().remove("first_save_references");
+        let document = serde_json::to_vec(&document).unwrap();
+        let pixels = fs::read(layer_path(&seed_dir, id)).unwrap();
+        for multiple in [false, true] {
+            let dir = root.0.join(format!("legacy-{multiple}"));
+            fs::create_dir_all(dir.join("layers")).unwrap();
+            let picture = dir.join("reference.png.899.tmp");
+            let layer = dir.join("layers").join(format!("{}.png.900.tmp", id.0));
+            let marker = dir.join("artwork.json.901.tmp");
+            fs::write(&picture, expected.as_ref().unwrap()).unwrap();
+            fs::write(&layer, &pixels).unwrap();
+            fs::write(&marker, &document).unwrap();
+            if multiple {
+                fs::write(dir.join("artwork.json.898.tmp"), &document).unwrap();
+                assert!(finish_first_save(&dir).is_err());
+                assert!(!dir.join("artwork.json").exists());
+                assert_eq!(fs::read(&picture).unwrap(), *expected.as_ref().unwrap());
+                assert_eq!(fs::read(&layer).unwrap(), pixels);
+                assert_eq!(fs::read(&marker).unwrap(), document);
+            } else {
+                assert!(finish_first_save(&dir).unwrap());
+                let reopened = CanvasSession::open(dir.to_string_lossy().into_owned()).unwrap();
+                assert_eq!(reopened.reference_picture(), expected);
+                drop(reopened);
+            }
+        }
         crate::storage::simulated::fresh();
     }
 }
@@ -5118,6 +5386,17 @@ pub(crate) fn whole_document_checked(path: &Path) -> std::io::Result<bool> {
     Ok(serde_json::from_slice::<serde_json::Value>(&bytes).ok().is_some_and(|j| j.get("document").is_some()))
 }
 
+/// Capture the exact marker whose optional inventory is being admitted.
+fn read_first_save_document(path: &Path) -> std::io::Result<Option<(serde_json::Value, crate::storage::OwnedPath)>> {
+    #[cfg(test)]
+    recovery_read_hook::reading(path)?;
+    let (bytes, owner) = native_backup::read_first_save_document(path).map_err(std::io::Error::other)?;
+    Ok(serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .filter(|j| j.get("document").is_some())
+        .map(|j| (j, owner)))
+}
+
 #[cfg(test)]
 pub(crate) mod recovery_read_hook {
     use std::{
@@ -5161,7 +5440,32 @@ pub(crate) mod recovery_read_hook {
 
 struct FirstSavePlan {
     document: PathBuf,
+    document_owner: crate::storage::OwnedPath,
     files: Vec<FirstSaveMember>,
+    /// Existing exact optional bytes (including a previously moved prefix)
+    /// and the explicitly absent slots of this selected generation.
+    reference_proofs: Vec<crate::storage::OwnedPath>,
+    absent_references: Vec<PathBuf>,
+}
+
+fn verify_absent_reference(path: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+        // A final older picture may itself be the only earlier evidence.
+        // Refuse rather than erasing it or pretending it is this save's.
+        Ok(_) => Err(std::io::Error::other("ambiguous existing Reference picture in first save")), // i18n: literal — internal recovery diagnostic
+    }
+}
+
+fn verify_first_save_references(proofs: &[crate::storage::OwnedPath], absent: &[PathBuf]) -> std::io::Result<()> {
+    for proof in proofs {
+        proof.verify()?;
+    }
+    for path in absent {
+        verify_absent_reference(path)?;
+    }
+    Ok(())
 }
 
 struct FirstSaveMember {
@@ -5223,27 +5527,68 @@ fn first_save_plan(dir: &Path) -> std::io::Result<Option<FirstSavePlan>> {
     for (tmp, _, n) in candidates.into_iter().rev() {
         // Only a successfully read malformed document permits trying an
         // older save. An unavailable newest record may be complete.
-        if whole_document_checked(tmp)? {
-            newest_doc = Some((tmp.to_path_buf(), *n));
+        if let Some((document, document_owner)) = read_first_save_document(tmp)? {
+            let references = document
+                .get("first_save_references")
+                .map(|value| serde_json::from_value::<FirstSaveReferences>(value.clone()))
+                .transpose()
+                .map_err(std::io::Error::other)?;
+            newest_doc = Some((tmp.to_path_buf(), *n, references, document_owner));
             break;
         }
     }
-    let Some((doc_tmp, last)) = newest_doc else {
+    let Some((doc_tmp, last, references, document_owner)) = newest_doc else {
         // An earlier version's: its document alone left, whole.
         if let [(tmp, name)] = left.as_slice()
             && name.starts_with("artwork.")
             && staged_for(name).is_none()
-            && whole_document_checked(tmp)?
+            && let Some((_, document_owner)) = read_first_save_document(tmp)?
         {
-            return Ok(Some(FirstSavePlan { document: tmp.to_path_buf(), files: Vec::new() }));
+            return Ok(Some(FirstSavePlan {
+                document: tmp.to_path_buf(),
+                document_owner,
+                files: Vec::new(),
+                reference_proofs: Vec::new(),
+                absent_references: Vec::new(),
+            }));
         }
         return Ok(None);
     };
+    // The preceding marker is evidence of an older attempt, and such
+    // optional members cannot belong to the selected newer document.
+    // Legacy singleton recovery stays compatible; visibly multiple
+    // legacy attempts cannot authorize an unbound optional picture.
+    let previous_marker = staged.iter().filter(|(_, to, n)| *to == doc && *n < last).map(|(_, _, n)| *n).max();
+    let legacy_ambiguous = references.is_none()
+        && (previous_marker.is_some() || {
+            let mut names = std::collections::HashSet::new();
+            staged.iter().filter(|(_, to, n)| *to != doc && *n <= last).any(|(_, to, _)| !names.insert(to))
+        });
+    let mut reference_proofs = Vec::new();
+    let mut absent_references = Vec::new();
+    if legacy_ambiguous {
+        // Do not accidentally adopt a formerly promoted optional picture
+        // from one of the older attempts. A legacy document has no exact
+        // inventory with which to admit those existing final bytes.
+        for slot in 0..crate::reference_window::MOST_REFERENCE_WINDOWS {
+            let path = first_save_reference_path(dir, slot);
+            verify_absent_reference(&path)?;
+            absent_references.push(path);
+        }
+    }
     // the rest of that save (written before its document), the latest for each place
     let mut rest: Vec<(&PathBuf, &PathBuf, u64, bool)> = Vec::new();
     for (tmp, to, n) in &staged {
         if *to == doc || *n > last {
             continue;
+        }
+        if first_save_reference_slot(dir, to).is_some() {
+            if references.is_some() || previous_marker.is_some_and(|older| *n <= older) {
+                continue;
+            }
+            if legacy_ambiguous {
+                return Err(std::io::Error::other("unbound Reference picture in multiple legacy first-save attempts")); // i18n: literal — internal recovery diagnostic
+            }
         }
         match rest.iter_mut().find(|(_, t, _, _)| *t == to) {
             Some(kept) if kept.2 < *n => *kept = (tmp, to, *n, true),
@@ -5259,7 +5604,47 @@ fn first_save_plan(dir: &Path) -> std::io::Result<Option<FirstSavePlan>> {
         let existing = crate::gallery::check_first_save_member(tmp, to)?;
         files.push(FirstSaveMember { tmp: tmp.to_path_buf(), to: to.to_path_buf(), keep_evidence, existing });
     }
-    Ok(Some(FirstSavePlan { document: doc_tmp, files }))
+    if let Some(references) = references {
+        for (slot, member) in references.into_iter().enumerate() {
+            let to = first_save_reference_path(dir, slot);
+            let Some(member) = member else {
+                verify_absent_reference(&to)?;
+                absent_references.push(to);
+                continue;
+            };
+            if let Some(ordinal) = member.ordinal {
+                if ordinal >= last {
+                    return Err(std::io::Error::other("invalid Reference member ordinal for selected first save")); // i18n: literal — internal recovery diagnostic
+                }
+                let mut candidates = staged.iter().filter(|(_, target, n)| *target == to && *n == ordinal);
+                if let Some((tmp, target, _)) = candidates.next() {
+                    if candidates.next().is_some() {
+                        return Err(std::io::Error::other("ambiguous selected Reference member ordinal")); // i18n: literal — internal recovery diagnostic
+                    }
+                    reference_proofs.push(
+                        native_backup::verify_first_save_reference(tmp, member.size, member.sha256)
+                            .map_err(std::io::Error::other)?,
+                    );
+                    let existing = crate::gallery::check_first_save_member(tmp, target)?;
+                    files.push(FirstSaveMember {
+                        tmp: tmp.to_path_buf(),
+                        to: target.to_path_buf(),
+                        keep_evidence: true,
+                        existing,
+                    });
+                    continue;
+                }
+            }
+            // Normal publication may already have moved this member
+            // before an interruption. Only exact admitted final bytes
+            // can stand for its missing temporary, never an older one.
+            reference_proofs.push(
+                native_backup::verify_first_save_reference(&to, member.size, member.sha256)
+                    .map_err(std::io::Error::other)?,
+            );
+        }
+    }
+    Ok(Some(FirstSavePlan { document: doc_tmp, document_owner, files, reference_proofs, absent_references }))
 }
 
 /// Preflight Gallery maintenance while it is still entirely observational.
@@ -5273,6 +5658,12 @@ pub(crate) fn first_save_available(dir: &Path) -> std::io::Result<bool> {
 /// False means no eligible save; an I/O refusal means that could not be told or done.
 pub(crate) fn finish_first_save(dir: &Path) -> std::io::Result<bool> {
     let Some(plan) = first_save_plan(dir)? else { return Ok(false) };
+    publish_first_save_plan(dir, plan)
+}
+
+fn publish_first_save_plan(dir: &Path, plan: FirstSavePlan) -> std::io::Result<bool> {
+    plan.document_owner.verify()?;
+    verify_first_save_references(&plan.reference_proofs, &plan.absent_references)?;
     let mut retained = Vec::new();
     for member in plan.files {
         if let Some(evidence) = member.existing {
@@ -5288,6 +5679,8 @@ pub(crate) fn finish_first_save(dir: &Path) -> std::io::Result<bool> {
     for evidence in &retained {
         evidence.verify()?;
     }
+    plan.document_owner.verify()?;
+    verify_first_save_references(&plan.reference_proofs, &plan.absent_references)?;
     if let Some(evidence) = crate::gallery::publish_first_save_member(&plan.document, &dir.join("artwork.json"), false)?
     {
         retained.push(evidence);

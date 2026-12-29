@@ -316,6 +316,53 @@ pub(super) fn read_exact_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
     let before = fs::symlink_metadata(path)?;
     read_admitted_exact_file(path, &before, limit)
 }
+
+/// Recovery's admitted document is also a named member. Its parsed
+/// receipt and the later marker publication must refer to this exact file.
+pub(super) fn read_first_save_document(path: &Path) -> Result<(Vec<u8>, crate::storage::OwnedPath)> {
+    let before = fs::symlink_metadata(path)?;
+    let source = OpenedSavedFile::open(path, &before, before.len())?;
+    let owner = crate::storage::OwnedPath::from_open_file(path, &source.file)?;
+    owner.verify()?;
+    let bytes = read_opened_exact_file(source, before.len())?;
+    owner.verify()?;
+    Ok((bytes, owner))
+}
+
+/// An explicit first-save optional Reference member has a stored exact
+/// length and SHA-256. Reuse the actual no-follow file admission and EOF
+/// checks, with one bounded streaming window and a retained named owner.
+pub(super) fn verify_first_save_reference(
+    path: &Path,
+    size: u64,
+    expected: [u8; 32],
+) -> Result<crate::storage::OwnedPath> {
+    #[cfg(test)]
+    super::recovery_read_hook::reading(path)?;
+    let before = fs::symlink_metadata(path)?;
+    let mut source = OpenedSavedFile::open(path, &before, size)?;
+    if source.opened.len() != size {
+        return Err(NativeBackupError::Changed);
+    }
+    let owner = crate::storage::OwnedPath::from_open_file(path, &source.file)?;
+    owner.verify()?;
+    let mut remaining = size;
+    let mut hash = Sha256::new();
+    let mut output = vec![0; remaining.min(VERIFY_FILE_WINDOW as u64) as usize];
+    while remaining != 0 {
+        let n = remaining.min(output.len() as u64) as usize;
+        source.file.read_exact(&mut output[..n])?;
+        hash.update(&output[..n]);
+        remaining -= n as u64;
+    }
+    source.finish_exact(size)?;
+    owner.verify()?;
+    let actual: [u8; 32] = hash.finalize().into();
+    if actual != expected {
+        return Err(NativeBackupError::Changed);
+    }
+    Ok(owner)
+}
 pub(super) fn ordinary_document(doc: &Document) -> bool {
     let (w, h) = (doc.width(), doc.height());
     w > 0
