@@ -1595,30 +1595,37 @@ impl ScienceStudio {
         }
         pane = pane.child(self.note(REFERENCE_PAIR_BASIS));
         if let Some(bands) = pair.mode.bands() {
+            // Fit the eleven-step run in the standard Study dock. In a
+            // narrower dock let the last two chips wrap together.
+            let width = if bands == 11 { 28. } else { 32. };
             let mut scale = row();
+            let mut end = div().flex().min_w_0().flex_wrap().gap_1();
             for i in 0..bands {
                 let Some((label, code)) = reference::neutral(pair.mode, i) else {
                     return pane.child(self.note("Neutral scale unavailable for this pair."));
                 };
-                scale = scale.child(
-                    column()
-                        .gap_1()
-                        .child(
-                            div()
-                                .w(gpui::px(32.))
-                                .h(gpui::px(16.))
-                                .border_1()
-                                .border_color(rgb(self.colors.divider))
-                                .bg(rgb(code)),
-                        )
-                        .child(self.note(label)),
-                );
+                let chip = column()
+                    .gap_1()
+                    .child(
+                        div()
+                            .w(gpui::px(width))
+                            .h(gpui::px(16.))
+                            .border_1()
+                            .border_color(rgb(self.colors.divider))
+                            .bg(rgb(code)),
+                    )
+                    .child(self.note(label));
+                if i < bands.saturating_sub(2) {
+                    scale = scale.child(chip);
+                } else {
+                    end = end.child(chip);
+                }
             }
             let limits =
                 "Boundaries lie halfway between Munsell values. RGB steps are uneven. No surface value was measured.";
             pane = pane
                 .child(self.note("Pair only · approximate Munsell neutral model · nominal sRGB"))
-                .child(scale)
+                .child(scale.child(end))
                 .child(self.note(limits));
         }
         pane
