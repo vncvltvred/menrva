@@ -121,13 +121,38 @@ impl TransmissiveBacking {
         if !reflectance.is_finite() || !(0. ..=1.).contains(&reflectance) {
             return Err(Error::Backing);
         }
-        // Reject, never silently clip invalid declarations. This comparison
-        // also catches tiny positive T at exact R=1 despite rounding R+T.
-        if !transmission.is_finite() || !(0. ..=1. - reflectance).contains(&transmission) {
+        if !transmission.is_finite()
+            || !(0. ..=1.).contains(&transmission)
+            || Self::remaining(reflectance, transmission) < 0.
+        {
+            // Strict declarations, not the tolerance used to check
+            // computed energy closure. Never silently clip either input.
             return Err(Error::Passive);
         }
         Ok(Self { reflectance, transmission })
     }
+
+    // Symmetric signed remainder. If the larger share is >=1/2,
+    // subtracting it from 1 is exact by Sterbenz's lemma; the second
+    // subtraction cannot hide the sign of a represented excess, even
+    // at the least subnormal. Otherwise both shares are <1/2 and the
+    // sign is necessarily passive.
+    fn remaining(reflectance: f64, transmission: f64) -> f64 {
+        (1. - reflectance.max(transmission)) - reflectance.min(transmission)
+    }
+
+    /// Greatest representable passive transmission for this exact
+    /// reflectance. If the rounded complement is above the true
+    /// remaining share, its immediate predecessor is the maximum.
+    /// This is an explicit maximum action, not clipping declarations.
+    pub fn maximum_transmission(reflectance: f64) -> Result<Self, Error> {
+        let rounded = 1. - reflectance;
+        match Self::new(reflectance, rounded) {
+            Err(Error::Passive) if rounded > 0. => Self::new(reflectance, rounded.next_down()),
+            result => result,
+        }
+    }
+
     pub fn reflectance(self) -> f64 {
         self.reflectance
     }
@@ -135,7 +160,7 @@ impl TransmissiveBacking {
         self.transmission
     }
     pub fn absorption(self) -> f64 {
-        (1. - self.reflectance) - self.transmission
+        Self::remaining(self.reflectance, self.transmission)
     }
 }
 
@@ -609,6 +634,58 @@ mod tests {
             assert!(TransmissiveBacking::new(r, t).is_err());
         }
         eprintln!("WET STRATA TRANSMISSION EXECUTED passive terminal and independent exact split");
+    }
+
+    #[test]
+    fn wet_strata_terminal_passivity_and_maximum_are_symmetric_at_representable_boundary() {
+        let small = 2_f64.powi(-54);
+        let near_one = 1_f64.next_down();
+        let least = f64::from_bits(1);
+        // Literal former direction-sensitive comparison and absorption.
+        assert_eq!(1. - small, 1.);
+        assert!(1. <= 1. - small);
+        assert_eq!((1. - small) - near_one, 2. * small);
+        for excess in [small, least] {
+            assert_eq!(TransmissiveBacking::new(excess, 1.), Err(Error::Passive));
+            assert_eq!(TransmissiveBacking::new(1., excess), Err(Error::Passive));
+        }
+        let clear = Port::new(0., 0., 1.).unwrap();
+        for (r, t, loss) in [
+            (small, near_one, small),
+            (near_one, small, small),
+            (0.25, 0.75, 0.),
+            (0.75, 0.25, 0.),
+            (0., 1., 0.),
+            (1., 0., 0.),
+            (least, near_one, 1. - near_one),
+            (near_one, least, 1. - near_one),
+        ] {
+            let b = TransmissiveBacking::new(r, t).unwrap();
+            assert_eq!(b.reflectance().to_bits(), r.to_bits());
+            assert_eq!(b.transmission().to_bits(), t.to_bits());
+            assert_eq!(b.absorption().to_bits(), loss.to_bits());
+            assert_eq!(TransmissiveBacking::new(t, r).unwrap().absorption().to_bits(), loss.to_bits());
+            let f = trace_transmission(&[clear], b).unwrap();
+            assert_eq!((f.reflected, f.loss, f.backing_loss, f.rear_exit), (r, [0.; 2], loss, t));
+            assert!(f.residual <= EPS);
+        }
+        // The explicit maximum does not return an invalid rounded-up
+        // complement, and the next representable transmission is refused.
+        for r in [0., least, small, 0.1, 0.25, 0.3, 0.5, near_one, 1.] {
+            let b = TransmissiveBacking::maximum_transmission(r).unwrap();
+            let t = b.transmission();
+            assert_eq!(b.reflectance().to_bits(), r.to_bits());
+            assert_eq!(TransmissiveBacking::new(r, t), Ok(b));
+            assert!(TransmissiveBacking::new(r, t.next_up()).is_err());
+            let f = trace_transmission(&[clear], b).unwrap();
+            assert_eq!((f.reflected, f.backing_loss, f.rear_exit), (r, b.absorption(), t));
+        }
+        assert_eq!(TransmissiveBacking::maximum_transmission(small).unwrap().transmission(), near_one);
+        assert_eq!(TransmissiveBacking::maximum_transmission(small).unwrap().absorption(), small);
+        assert_eq!(TransmissiveBacking::maximum_transmission(least).unwrap().transmission(), near_one);
+        assert_eq!(TransmissiveBacking::maximum_transmission(f64::NAN), Err(Error::Backing));
+        assert_eq!(TransmissiveBacking::maximum_transmission(-0.1), Err(Error::Backing));
+        eprintln!("WET STRATA TERMINAL STRICT SYMMETRIC REPRESENTABLE PASSIVITY AND MAXIMUM EXECUTED");
     }
 
     #[test]

@@ -3,7 +3,9 @@
 
 use egui::{Color32, Ui};
 use menrva_core::{
-    CanvasSession, pigment_mixture as mix, spectral_palette, tr,
+    CanvasSession,
+    munsell::spectral::sampled_metric_text,
+    pigment_mixture as mix, spectral_palette, tr,
     wet_optics::{CapturedCell, StackView, Study, TransmissionStackView, TransmissionStudy, TransmissiveBacking},
 };
 
@@ -193,16 +195,23 @@ impl Panel {
                 {
                     self.passive_max_rect = Some(maximum.rect);
                 }
-                if maximum.clicked() {
-                    self.backing_transmission = 1. - self.backing;
+                if maximum.clicked()
+                    && let Ok(terminal) = TransmissiveBacking::maximum_transmission(self.backing)
+                {
+                    self.backing_transmission = terminal.transmission();
                     changed = true;
                 }
                 let terminal = TransmissiveBacking::new(self.backing, self.backing_transmission).ok();
                 if let Some(t) = terminal {
-                    ui.small(format!("{} {:.3}", tr("Declared backing absorption"), t.absorption()));
+                    ui.small(format!(
+                        "{} {}",
+                        tr("Declared backing absorption"),
+                        sampled_metric_text(t.absorption(), 3)
+                    ));
                 } else {
                     ui.colored_label(ui.visuals().warn_fg_color,tr("Backing reflectance plus transmission must not exceed one. Reduce one of the declared fractions."));
                 }
+                ui.small(tr("Maximum passive transmission is the greatest representable value that does not exceed the remaining share; a small numerical absorption can remain."));
                 ui.small(tr("Front illumination only; light that exits behind this virtual backing does not return. These declared diffuse fractions are not a measured transparent substrate or a change to canvas compositing."));
                 terminal
             } else {
@@ -283,13 +292,13 @@ impl Panel {
                 r.added.thickness
             ));
             ui.small(format!(
-                "{} {:.4} · {} {:.4} · {} {:.4}",
+                "{} {} · {} {} · {} {}",
                 tr("Neutral backing reflectance"),
-                r.backing.reflectance(),
+                sampled_metric_text(r.backing.reflectance(), 4),
                 tr("Neutral backing transmission"),
-                r.backing.transmission(),
+                sampled_metric_text(r.backing.transmission(), 4),
                 tr("Declared backing absorption"),
-                r.backing.absorption()
+                sampled_metric_text(r.backing.absorption(), 4)
             ));
             transmission_stack_ui(ui, tr("Captured film only"), &r.only);
             transmission_stack_ui(ui, tr("Hypothetical stratum above capture"), &r.above);
@@ -541,6 +550,32 @@ mod tests {
         click(&ctx, &mut p, &s, r);
         let max_result = p.transmission_result.as_ref().unwrap();
         assert!(max_result.above.backing_absorption.iter().all(|&a| a == 0.));
+        // Old asymmetric admission accepted this exact over-budget
+        // declaration. The actual compare remains disabled without
+        // rewriting the user's values, and explicit Maximum chooses
+        // the greatest representable *valid* complement.
+        let tiny = 2_f64.powi(-54);
+        p.backing = tiny;
+        p.backing_transmission = 1.;
+        frame(&ctx, &mut p, &s, vec![]);
+        let r = p.compare_rect.unwrap();
+        click(&ctx, &mut p, &s, r);
+        assert!(p.result.is_none() && p.transmission_result.is_none());
+        assert_eq!((p.backing, p.backing_transmission), (tiny, 1.));
+        let at = p.passive_max_rect.unwrap();
+        click(&ctx, &mut p, &s, at);
+        assert_eq!(p.backing, tiny);
+        assert_eq!(p.backing_transmission, 1_f64.next_down());
+        let at = p.compare_rect.unwrap();
+        click(&ctx, &mut p, &s, at);
+        let terminal = p.transmission_result.as_ref().unwrap().backing;
+        assert_eq!(terminal.reflectance(), tiny);
+        assert_eq!(terminal.transmission(), 1_f64.next_down());
+        assert_eq!(terminal.absorption(), tiny);
+        assert_eq!(
+            p.transmission_result.as_deref(),
+            Some(&p.capture.as_ref().unwrap().study_transmission(p.stock, terminal).unwrap())
+        );
         let mode = p.transmission_rect.unwrap();
         click(&ctx, &mut p, &s, mode);
         assert!(!p.transmissive);
