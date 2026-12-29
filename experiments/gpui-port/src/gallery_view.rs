@@ -281,16 +281,36 @@ struct SelectionReveal {
 #[cfg(any(feature = "core-adapter", test))]
 impl SelectionReveal {
     fn capture(view: &GalleryView) -> Option<Self> {
-        let row = view.rows().find(|row| row.selected)?;
-        Some(Self { page: row.token.page, id: row.artwork.id().clone() })
+        let id = view.selected()?;
+        let cell = view.cells.iter().find(|cell| cell.row.id() == id)?;
+        if view.requires_review() && cell.review.is_none() && !matches!(cell.preview, Preview::Pending) {
+            return None;
+        }
+        Some(Self { page: view.page.clone(), id: id.clone() })
     }
 
-    fn resolve(self, view: &GalleryView) -> Option<usize> {
+    fn resolve(&self, view: &GalleryView) -> Option<usize> {
         if !Arc::ptr_eq(&self.page, &view.page) {
             return None;
         }
         // A refused review can leave gaps in the underlying page slots.
         view.rows().position(|row| row.selected && row.artwork.id() == &self.id)
+    }
+
+    /// Wait only for this page's still-selected pending review. Rejection,
+    /// handoff, page retirement and selection changes retire the request.
+    fn poll(slot: &mut Option<Self>, view: &GalleryView) -> Option<usize> {
+        let request = slot.take()?;
+        if !Arc::ptr_eq(&request.page, &view.page) || view.selected() != Some(&request.id) {
+            return None;
+        }
+        let position = request.resolve(view);
+        if position.is_none()
+            && view.cells.iter().any(|cell| cell.row.id() == &request.id && matches!(cell.preview, Preview::Pending))
+        {
+            *slot = Some(request);
+        }
+        position
     }
 }
 
@@ -791,6 +811,7 @@ pub mod native {
                 let _ = this.update(cx, |pane, cx| {
                     pane.reading = false;
                     if pane.view.publish(result) {
+                        pane.reveal = SelectionReveal::capture(&pane.view);
                         pane.schedule(cx);
                     }
                     cx.notify();
@@ -872,6 +893,9 @@ pub mod native {
 
         fn select(&mut self, token: &RowToken, cx: &mut Context<Self>) -> bool {
             let accepted = self.view.select(token);
+            if accepted {
+                self.reveal = None;
+            }
             if accepted || self.view.requires_review() {
                 cx.notify();
             }
@@ -954,8 +978,14 @@ pub mod native {
             let mut list = div().id("gallery-list").flex().flex_col().flex_1().min_h_0();
             let status = self.view.status_message(self.reading);
             if !status.is_empty() {
-                let notice =
-                    div().id("gallery-status").role(Role::Status).min_h_0().overflow_y_scroll().py_2().child(status);
+                let notice = div()
+                    .id("gallery-status")
+                    .role(Role::Status)
+                    .aria_label(status.clone())
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .py_2()
+                    .child(status);
                 // Keep long messages scrollable without displacing all artwork.
                 list = list.child(if self.view.rows().next().is_some() {
                     notice.max_h(gpui::relative(0.5))
@@ -1037,12 +1067,13 @@ pub mod native {
                         ),
                 );
             }
-            if let Some(index) = self.reveal.take().and_then(|request| request.resolve(&self.view)) {
+            if let Some(index) = SelectionReveal::poll(&mut self.reveal, &self.view) {
                 self.list_scroll.scroll_to_item(index);
             }
             let mut footer = controls("gallery-pagination");
             if let Some(label) = self.view.page_label() {
-                footer = footer.child(div().id("gallery-count").role(Role::Status).child(label));
+                footer =
+                    footer.child(div().id("gallery-count").role(Role::Status).aria_label(label.clone()).child(label));
             }
             for button in browse::pager(&self.view) {
                 footer = footer.child(Self::browse_button(t, button, cx));
@@ -1184,6 +1215,14 @@ mod tests {
         assert!(view.show_page(0));
         assert!(view.rows().any(|row| row.selected));
         assert_eq!(same_id.resolve(&view), None);
+        refresh(&mut view);
+        let mut restored = SelectionReveal::capture(&view);
+        assert_eq!(SelectionReveal::poll(&mut restored, &view), Some(1));
+        assert!(restored.is_none());
+        let cancelled = view.refresh();
+        view.cancel_refresh();
+        assert!(!view.publish(cancelled.read()));
+        assert!(SelectionReveal::capture(&view).is_none());
         Ok(())
     }
 
@@ -1639,6 +1678,76 @@ mod reviewed_tests {
         assert!(snapshot(&view)?.rows().is_empty());
         assert!(current.resolve(&snapshot(&view)?, &key).is_none());
         assert!(view.take_open(&token).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn reviewed_reveal_waits_for_the_matching_publication_once() -> io::Result<()> {
+        let root = Library::new()?;
+        root.add("a")?;
+        root.add("b")?;
+        fs::write(root.0.join("order.txt"), "a\nb\n")?;
+        let mut view = root.view();
+        let _ = admit(&mut view)?;
+        let token = admit(&mut view)?;
+        assert!(view.select(&token));
+        let selected = view.selected().cloned();
+        assert!(view.set_filter(Filter { sort: Sort::Title, ..Filter::default() }));
+        let mut reveal = SelectionReveal::capture(&view);
+        assert!(reveal.is_some() && view.rows().next().is_none());
+        assert_eq!(SelectionReveal::poll(&mut reveal, &view), None);
+        let _ = admit(&mut view)?;
+        assert_eq!(SelectionReveal::poll(&mut reveal, &view), None);
+        assert!(reveal.is_some());
+        let _ = admit(&mut view)?;
+        assert_eq!(SelectionReveal::poll(&mut reveal, &view), Some(1));
+        assert_eq!(SelectionReveal::poll(&mut reveal, &view), None);
+        assert_eq!(view.selected(), selected.as_ref());
+
+        let mut retired = SelectionReveal::capture(&view);
+        refresh(&mut view);
+        assert_eq!(SelectionReveal::poll(&mut retired, &view), None);
+        assert!(retired.is_none());
+        let mut refreshed = SelectionReveal::capture(&view);
+        assert!(refreshed.is_some());
+        let _ = admit(&mut view)?;
+        let _ = admit(&mut view)?;
+        assert_eq!(SelectionReveal::poll(&mut refreshed, &view), Some(1));
+        assert_eq!(view.selected(), selected.as_ref());
+        assert!(view.rows().any(|row| row.can_open));
+        Ok(())
+    }
+
+    #[test]
+    fn reviewed_reveal_retires_on_new_selection_or_failed_review() -> io::Result<()> {
+        let root = Library::new()?;
+        root.add("a")?;
+        let member = root.add("b")?;
+        fs::write(root.0.join("order.txt"), "a\nb\n")?;
+        let mut view = root.view();
+        let _ = admit(&mut view)?;
+        let token = admit(&mut view)?;
+        assert!(view.select(&token));
+        refresh(&mut view);
+        let mut pending = SelectionReveal::capture(&view);
+        assert!(pending.is_some());
+        let first = admit(&mut view)?;
+        assert!(view.select(&first));
+        assert_eq!(SelectionReveal::poll(&mut pending, &view), None);
+        assert!(pending.is_none());
+        let second = admit(&mut view)?;
+        assert!(view.select(&second));
+        assert_eq!(SelectionReveal::poll(&mut pending, &view), None);
+        refresh(&mut view);
+        let mut failed = SelectionReveal::capture(&view);
+        let _ = admit(&mut view)?;
+        let late = job(&mut view)?.read();
+        assert!(failed.is_some());
+        replace_marker(&member)?;
+        assert!(!view.publish_thumbnail(late));
+        assert_eq!(SelectionReveal::poll(&mut failed, &view), None);
+        assert!(failed.is_none() && SelectionReveal::capture(&view).is_none());
+        assert!(!view.rows().any(|row| row.selected));
         Ok(())
     }
 
