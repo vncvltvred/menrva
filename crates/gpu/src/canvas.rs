@@ -3733,39 +3733,42 @@ struct WetGroupPlan {
 /// but each candidate stamp's geometry is built once, in original stamp order.
 /// An oversized first stamp still forms a one-stamp group for the existing
 /// tiled fallback. No pass width, plot resolution, arithmetic or shader changes.
-fn wet_group_plan(stamps: &[PacedStamp], full: IRect, mut fits: impl FnMut(IRect) -> bool) -> WetGroupPlan {
-    debug_assert!(!stamps.is_empty());
-    let limit = stamps.len().min(WET_PASS_MOST).max(1);
+fn wet_group_plan(stamps: &[PacedStamp], full: IRect, mut fits: impl FnMut(IRect) -> bool) -> Option<WetGroupPlan> {
+    if stamps.is_empty() {
+        return None;
+    }
+    let limit = stamps.len().min(WET_PASS_MOST);
     let mut prefix = [IRect::EMPTY; WET_PASS_MOST + 1];
     let mut boxes = [IRect::EMPTY; WET_PASS_MOST];
     let mut evaluated = 0;
     let mut reach = |n: usize| {
         while evaluated < n {
-            let s = &stamps[evaluated].0;
-            boxes[evaluated] = wet_stamp_box(s, full);
-            prefix[evaluated + 1] =
-                prefix[evaluated].union(smudge::plot_reach(s, 1, None, full)).union(boxes[evaluated]);
+            let s = &stamps.get(evaluated)?.0;
+            let bbox = wet_stamp_box(s, full);
+            *boxes.get_mut(evaluated)? = bbox;
+            let joined = prefix.get(evaluated)?.union(smudge::plot_reach(s, 1, None, full)).union(bbox);
+            *prefix.get_mut(evaluated + 1)? = joined;
             evaluated += 1;
         }
-        prefix[n]
+        prefix.get(n).copied()
     };
     let (mut good, mut bad) = (1, limit + 1);
     while good + 1 < bad {
         let mid = good + (bad - good) / 2;
-        if fits(reach(mid)) {
+        if fits(reach(mid)?) {
             good = mid;
         } else {
             bad = mid;
         }
     }
-    let selected = reach(good);
-    WetGroupPlan {
+    let selected = reach(good)?;
+    Some(WetGroupPlan {
         count: good,
         reach: selected,
         boxes,
         #[cfg(test)]
         evaluated,
-    }
+    })
 }
 
 /// The usual native stroke has only one symmetry copy. Borrow that input
@@ -13537,12 +13540,7 @@ impl Canvas {
                     }
                     self.dirty = self.full();
                 }
-                op @ (Op::Record(..) | Op::RecordChosen(_)) => {
-                    let (before, removed) = match op {
-                        Op::Record(before, removed) => (before, removed),
-                        Op::RecordChosen(before) => (before, Vec::new()),
-                        _ => unreachable!(),
-                    };
+                Op::Record(before, removed) => {
                     let stores = self.retire_oil_stores(removed);
                     self.push_step(Step {
                         made: 0,
@@ -13552,6 +13550,19 @@ impl Canvas {
                         selection: None,
                         flip: None,
                         stores,
+                    });
+                    self.dirty = self.full();
+                    history_changed = true;
+                }
+                Op::RecordChosen(before) => {
+                    self.push_step(Step {
+                        made: 0,
+                        name: None,
+                        doc: Some(before),
+                        pixels: Vec::new(),
+                        selection: None,
+                        flip: None,
+                        stores: Vec::new(),
                     });
                     self.dirty = self.full();
                     history_changed = true;
@@ -14710,7 +14721,11 @@ impl Canvas {
                     let Some(rest) = list.get(*done..).filter(|rest| !rest.is_empty()) else { continue };
                     // at most the most a pass takes, and a pass whose stamps reach further than a
                     // window holds laid as several
-                    let plan = wet_group_plan(rest, full, |reach| self.fits_window(reach));
+                    let Some(plan) = wet_group_plan(rest, full, |reach| self.fits_window(reach)) else {
+                        self.smudge_refused = true;
+                        self.smudge_untold = true;
+                        return;
+                    };
                     let group = rest.get(..plan.count).unwrap_or_default();
                     *done += group.len().max(1);
                     let n = group.len();
@@ -14746,7 +14761,7 @@ impl Canvas {
                     // each stamp as the plots read it and as it lays itself, and its own uniform
                     let mut list: WetPass = bytemuck::Zeroable::zeroed();
                     let mut own = Vec::with_capacity(n);
-                    for (k, (s, w, paced)) in group.iter().enumerate() {
+                    for (k, ((s, w, paced), &bbox)) in group.iter().zip(&plan.boxes).enumerate() {
                         let [grade_by, _, _, wet_jitter_by, charge_by, dilution_by, wet_pull_by, _] = *w;
                         // the mixture varies from stamp to stamp by the wetness jitter
                         let jitter = 1.0 - style.wet_jitter * wet_jitter_by * unit_hash(carry.stamps);
@@ -14765,7 +14780,6 @@ impl Canvas {
                             (mixture, final_mixture(mixture, pull, grade, (k, n), first), 1.0)
                         };
                         let [r, g, b] = stamp_paint(s, style);
-                        let bbox = plan.boxes[k];
                         let mut uniform = SmudgeUniform {
                             dither: dither_key(carry.stamps),
                             ..wet(s, bbox, u32::try_from(k).unwrap_or(0))
@@ -19830,7 +19844,8 @@ impl Canvas {
             return false;
         }
         let opaque = |rgba: &[u8], count: usize| {
-            rgba.len() == count.saturating_mul(4) && rgba.chunks_exact(4).all(|p| p[3] == 255)
+            rgba.len() == count.saturating_mul(4)
+                && rgba.as_chunks::<4>().0.iter().all(|&[_, _, _, alpha]| alpha == 255)
         };
         let texture_opaque = |texture: &wgpu::Texture| {
             let row = padded_row(self.width).max(1);
@@ -20219,13 +20234,8 @@ impl Canvas {
         read_texture(gpu, &layer.texture, self.width, self.height)
     }
 
-    /// A bind group of four textures (layer, stroke, clip base, backdrop) plus the grains.
-    fn quad(&self, gpu: &Gpu, views: [&wgpu::TextureView; 4]) -> wgpu::BindGroup {
-        let [a, b, c, d] = views;
-        self.quad_masked(gpu, [a, b, c, d], &self.stroke_view, &self.stroke_view)
-    }
-
-    /// As [`Self::quad`], with the layer's mask and the mask of the base it is clipped to.
+    /// A bind group of four textures (layer, stroke, clip base, backdrop) plus the grains,
+    /// the layer's mask and the mask of the base it is clipped to.
     fn quad_masked(
         &self,
         gpu: &Gpu,
@@ -23135,7 +23145,7 @@ impl FullGrains {
         }
         let before = self.held.len();
         self.held.sort_unstable_by_key(|slot| std::cmp::Reverse(slot.2));
-        let newest = self.held[FULL_GRAINS_HELD - 1].2;
+        let Some(&(_, _, newest, _)) = self.held.get(FULL_GRAINS_HELD - 1) else { return false };
         self.held.retain(|slot| slot.2 >= newest || live.contains(&slot.0));
         self.held.len() != before
     }
@@ -26326,6 +26336,7 @@ mod tests {
                 (s, [0.; 8], Paced { time_ms: i as f64, distance: i as f32, copy: 0 })
             })
             .collect();
+        assert!(wet_group_plan(&[], full, |_| false).is_none());
         let mut old_total = 0usize;
         let mut now_total = 0usize;
         for limit in [0u64, 500, 8000, 125000, u64::MAX] {
@@ -26348,7 +26359,7 @@ mod tests {
                 let old =
                     smudge::longest(0, rest.len().min(WET_PASS_MOST) as u32, |_, n| fits(prior(n as usize))) as usize;
                 let expected = prior(old);
-                let got = wet_group_plan(rest, full, fits);
+                let got = wet_group_plan(rest, full, fits).unwrap();
                 assert_eq!((got.count, got.reach), (old, expected));
                 for i in 0..old {
                     assert_eq!(got.boxes[i], wet_stamp_box(&rest[i].0, full));
@@ -27265,7 +27276,7 @@ mod tests {
         assert_eq!(c.full_image_bytes(), bytes, "queued commit retains exact source");
         c.render_finished(&gpu, &mut doc);
         let first = c.read_layer(&gpu, layer).unwrap();
-        assert!(first.chunks_exact(4).any(|p| p[3] > 0));
+        assert!(first.as_chunks::<4>().0.iter().any(|&[_, _, _, a]| a > 0));
         let steps = c.steps_made();
         let sent = crate::work_sent_here();
         c.let_go_of_full_images();
@@ -27490,7 +27501,7 @@ mod tests {
             assert_eq!(canvas.full_images_held(), (FULL_GRAINS_HELD, FULL_GRAINS_HELD));
             assert_eq!(canvas.undo_steps(), 3);
             let layer = canvas.read_layer(&gpu, id).unwrap();
-            assert!(layer.chunks_exact(4).any(|p| p[3] > 0), "dual brush made no paint");
+            assert!(layer.as_chunks::<4>().0.iter().any(|&[_, _, _, a]| a > 0), "dual brush made no paint");
             assert_eq!(gpu.errors(), 0);
             layer
         };
@@ -27617,7 +27628,7 @@ mod tests {
             assert!(canvas.rule_passed().0 > 0, "actual rule compute must have processed pixels");
             canvas.read_layer(device, doc.current()).unwrap()
         };
-        let total = |v: &[u8]| v.chunks_exact(4).map(|p| u64::from(p[3])).sum::<u64>();
+        let total = |v: &[u8]| v.as_chunks::<4>().0.iter().map(|&[_, _, _, a]| u64::from(a)).sum::<u64>();
         for rendering in [Rendering::Gradual, Rendering::Capped] {
             let cases = [
                 (false, 0.0, 1.0, 0.0),

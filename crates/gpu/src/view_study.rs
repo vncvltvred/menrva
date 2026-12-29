@@ -110,7 +110,7 @@ impl ViewStudy {
         }
         let [lr, lg, lb] = rgb.map(|n| decode(f64::from(n) / 255.0));
         if let Some(n) = self.bands() {
-            let y = 0.2126390058715104 * lr + 0.7151686787677560 * lg + 0.0721923153607337 * lb;
+            let y = 0.2126390058715104 * lr + 0.715_168_678_767_756 * lg + 0.0721923153607337 * lb;
             return self.reference(band_at(y, n)).map_or(rgb, |(_, value)| [value; 3]);
         }
         self.matrix().map_or(rgb, |m| m.map(|[r, g, b]| encode8(r * lr + g * lg + b * lb)))

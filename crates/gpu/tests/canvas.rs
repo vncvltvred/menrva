@@ -4241,7 +4241,7 @@ fn issue_64_pressure_safe_bleed_native_dry_wet_and_old_backend() {
             assert_eq!(full, plain, "{name} wet={wet}: full pressure exact native paint");
             let low = draw(true, 1.0, 0.25, 0.0, false);
             assert_eq!(pixel(&low, 64, 32, 32), pixel(&plain, 64, 32, 32), "opaque core not eaten");
-            let sum = |v: &[u8]| v.chunks_exact(4).map(|p| u64::from(p[3])).sum::<u64>();
+            let sum = |v: &[u8]| v.as_chunks::<4>().0.iter().map(|&[_, _, _, a]| u64::from(a)).sum::<u64>();
             assert!(
                 sum(&low) > 0 && sum(&low) < sum(&plain),
                 "{name} wet={wet}: real soft rim remains pressure responsive"
