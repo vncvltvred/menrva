@@ -165,6 +165,24 @@ impl PreferenceFeedback {
             Self::Blocked => Some("Saved workspace could not be read; changes remain in this session"),
         }
     }
+
+    /// Brief visible status when the host has measured a narrow footer.
+    /// The complete existing message remains the accessible label. This
+    /// never changes publication state or substitutes for host error priority.
+    pub const fn compact_text(self) -> Option<&'static str> {
+        match self {
+            Self::Quiet => None,
+            Self::NotSaved => Some("Workspace not saved"),
+            Self::DurabilityUnconfirmed => Some("Saved; durability unsure"),
+            Self::RestoredFallback => Some("Settings fallback"),
+            Self::Blocked => Some("Settings unreadable"),
+        }
+    }
+
+    /// Display density is independent of the exact underlying outcome.
+    pub const fn visible_text(self, compact: bool) -> Option<&'static str> {
+        if compact { self.compact_text() } else { self.text() }
+    }
 }
 
 /// Both triggers fit into compact chrome; the list is a separate temporary
@@ -276,7 +294,18 @@ pub mod native {
 
     /// Put actual save feedback in caller-owned status chrome, not over the canvas.
     pub fn feedback(status: PreferenceFeedback, colours: WorkspaceColours) -> Option<impl IntoElement> {
-        status.text().map(|message| {
+        feedback_with_density(status, colours, false)
+    }
+
+    /// The caller chooses compact only after resolving available footer
+    /// space and competing real worker/document messages. Do not hide a
+    /// failed save behind an unrelated status; retain the full semantic label.
+    pub fn feedback_with_density(
+        status: PreferenceFeedback,
+        colours: WorkspaceColours,
+        compact: bool,
+    ) -> Option<impl IntoElement> {
+        status.text().zip(status.visible_text(compact)).map(|(message, visible)| {
             div()
                 .id("workspace-preference-feedback")
                 .role(Role::Status)
@@ -284,7 +313,7 @@ pub mod native {
                 .aria_label(message)
                 .text_xs()
                 .text_color(rgb(colours.ink))
-                .child(message)
+                .child(visible)
         })
     }
 
@@ -451,6 +480,27 @@ mod tests {
                 assert_eq!(geometry.drawer_width, width.min(380));
                 assert_eq!(geometry.drawer_height, height.min(480));
             }
+        }
+    }
+
+    #[test]
+    fn compact_preference_status_never_drops_or_conflates_a_reported_outcome() {
+        use PreferenceFeedback::*;
+        assert_eq!(Quiet.visible_text(true), None);
+        assert_eq!(Quiet.visible_text(false), None);
+        let outcomes = [
+            (NotSaved, "Workspace not saved", "Workspace changes not saved"),
+            (DurabilityUnconfirmed, "Saved; durability unsure", "Workspace saved; durability unconfirmed"),
+            (RestoredFallback, "Settings fallback", "Unknown saved workspace setting; using a safe default"),
+            (Blocked, "Settings unreadable", "Saved workspace could not be read; changes remain in this session"),
+        ];
+        let mut unique = std::collections::BTreeSet::new();
+        for (status, brief, full) in outcomes {
+            assert_eq!(status.text(), Some(full));
+            assert_eq!(status.visible_text(false), Some(full));
+            assert_eq!(status.visible_text(true), Some(brief));
+            assert!(brief.len() < full.len());
+            assert!(unique.insert(brief));
         }
     }
 
