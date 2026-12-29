@@ -94,7 +94,7 @@ pub struct Row {
     pub label: &'static str,
     pub category: &'static str,
     pub description: &'static str,
-    /// Default desktop shortcut hint, not a claim about live user bindings.
+    /// Classic desktop catalog metadata, not a qualified native binding.
     pub shortcut: &'static str,
     pub selected: bool,
     pub available: Result<(), Disabled>,
@@ -109,9 +109,8 @@ impl Row {
     }
     pub fn accessible_description(&self) -> String {
         let mut text = format!("{} · {}", self.category, self.description);
-        if !self.shortcut.is_empty() {
-            text.push_str(&format!(" Default shortcut: {}.", self.shortcut));
-        }
+        // The native host has no admitted command-shortcut route. A catalog
+        // default is not an accelerator and must not be announced as one.
         if let Err(reason) = self.available {
             text.push_str(&format!(" Unavailable: {}.", reason.label()));
         }
@@ -737,9 +736,7 @@ pub mod native {
                 } else {
                     top = top.child(title.flex_1());
                 }
-                if !row.shortcut.is_empty() {
-                    top = top.child(div().flex_shrink_0().text_xs().text_color(rgb(colours.muted)).child(row.shortcut));
-                }
+                // Do not render catalog defaults as live accelerators.
                 let detail = format!("{} · {}", row.category, row.description);
                 let mut option = div()
                     .id(stable.clone())
@@ -904,7 +901,8 @@ mod tests {
         assert!(s.rows().iter().all(|r| r.available.is_err()));
         let r = find(&s, "adjust.balance")?;
         assert!(r.accessible_description().contains("Not available in this native host"));
-        assert!(r.accessible_description().contains("Default shortcut: Ctrl/⌘ B"));
+        assert_eq!(r.shortcut, "Ctrl/⌘ B");
+        assert!(!r.accessible_description().contains(r.shortcut));
         assert_eq!(s.activate_control(s.row_id(r), Origin::Pointer), Err(Error::Disabled(Disabled::HostUnavailable)));
         p.set_query(7, t, "nonexistent", Focus::Search)?;
         let empty = make(&p, &host, t, 2, canvas(), SearchEditor::Ready)?;
@@ -924,7 +922,11 @@ mod tests {
         assert_eq!(ids.len(), 98);
         assert_eq!(all.controls().len(), 98);
         assert_eq!(all.controls().iter().filter(|c| c.enabled).count(), 3);
-        let save_id = all.row_id(find(&all, "file.save")?);
+        let save = find(&all, "file.save")?;
+        assert!(save.available.is_ok());
+        assert_eq!(save.shortcut, "Ctrl/⌘ S");
+        assert_eq!(save.accessible_description(), format!("{} · {}", save.category, save.description));
+        let save_id = all.row_id(save);
         p.set_query(7, t, "save artwork", Focus::Search)?;
         let filtered = make(&p, &host, t, 2, canvas(), SearchEditor::Ready)?;
         assert_eq!(filtered.row_id(find(&filtered, "file.save")?), save_id);

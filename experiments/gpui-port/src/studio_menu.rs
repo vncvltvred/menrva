@@ -366,6 +366,7 @@ pub struct Row {
     pub target: Target,
     pub label: &'static str,
     pub description: &'static str,
+    /// Classic desktop catalog metadata, not a qualified native binding.
     pub shortcut: &'static str,
     pub checked: Check,
     pub available: Result<(), MenuDisabled>,
@@ -378,9 +379,8 @@ impl Row {
     }
     pub fn explanation(&self) -> String {
         let mut text = self.description.to_owned();
-        if !self.shortcut.is_empty() {
-            text.push_str(&format!(" Default shortcut: {}.", self.shortcut));
-        }
+        // Command availability does not qualify a native accelerator. Keep
+        // classic defaults as catalog metadata, out of the current UI.
         if self.checked == Check::Unknown {
             text.push_str(" Current state unconfirmed.");
         }
@@ -1304,6 +1304,10 @@ mod tests {
         }
         assert_eq!(ids.len(), 96);
         assert!(palette::CATALOG.iter().all(|r| ids.contains(r.id.as_str())));
+        let save = row(&s, "file.save")?;
+        assert!(save.available.is_ok());
+        assert_eq!(save.shortcut, "Ctrl/⌘ S");
+        assert_eq!(save.explanation(), save.description);
         let file = s.menu(Group::File).ok_or(Error::MissingCommand)?;
         let first = file.sections.first().ok_or(Error::MissingCommand)?;
         assert_eq!(
@@ -1332,7 +1336,10 @@ mod tests {
                 .all(|r| r.available.is_err() && r.ticket().is_none())
         );
         assert_eq!(row(&s, "history.undo")?.available, Err(MenuDisabled::Palette(Disabled::NoUndo)));
-        assert!(row(&s, "file.save")?.explanation().contains("Not available in this native host"));
+        let save = row(&s, "file.save")?;
+        assert_eq!(save.shortcut, "Ctrl/⌘ S");
+        assert!(save.explanation().contains("Not available in this native host"));
+        assert!(!save.explanation().contains(save.shortcut));
         h = all_host();
         let c = Context { document_open: false, ..context()? };
         let gallery = gate.publish(c, NativeCapability::StoredOnly, false, &h)?;
