@@ -68,7 +68,7 @@ pub struct GradientSampler<'a> {
 
 impl<'a> GradientSampler<'a> {
     pub fn new(gradient: &'a GradientInfo) -> Self {
-        let stops = if gradient.stops.windows(2).all(|pair| pair[0].position.total_cmp(&pair[1].position).is_le()) {
+        let stops = if gradient.stops.array_windows::<2>().all(|[a, b]| a.position.total_cmp(&b.position).is_le()) {
             Cow::Borrowed(gradient.stops.as_slice())
         } else {
             let mut ordered = gradient.stops.clone();
@@ -488,7 +488,12 @@ impl Gradients {
         if edit.expected.rgb == rgb {
             return true;
         }
-        kept.entries[edit.index as usize].stops[edit.stop as usize].rgb = rgb;
+        let Some(stop) =
+            kept.entries.get_mut(edit.index as usize).and_then(|gradient| gradient.stops.get_mut(edit.stop as usize))
+        else {
+            return false;
+        };
+        stop.rgb = rgb;
         kept.changed();
         edit.expected.rgb = rgb;
         edit.generation = kept.generation;

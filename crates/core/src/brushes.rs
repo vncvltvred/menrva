@@ -2421,7 +2421,7 @@ mod tests {
         let misses = s.shared.lock().drawn_previews.missed;
         let full = s.studio_preview(cw, ch).expect("real full Studio Preview card");
         check(&full, (cw, ch));
-        assert!(full.rgba.chunks_exact(4).any(|p| p[3] != 0));
+        assert!(full.rgba.as_chunks::<4>().0.iter().any(|p| p[3] != 0));
         let scaled = s.studio_part_preview(false, 680, 222).expect("existing high-quality native part route");
         check(&scaled, (680, 222));
         {
@@ -2439,7 +2439,7 @@ mod tests {
         let brush = Brush { hardness: 0.47, ..Brush::round_pen() };
         let drawn = s.drawn_preview(brush.clone(), cw, ch).expect("real retained preview");
         check(&drawn, (cw, ch));
-        assert!(drawn.rgba.chunks_exact(4).any(|p| p[3] != 0));
+        assert!(drawn.rgba.as_chunks::<4>().0.iter().any(|p| p[3] != 0));
         let memory = s.drawn_preview(brush.clone(), cw, ch).expect("actual retained preview memory hit");
         check(&memory, (cw, ch));
         assert_eq!(drawn.rgba, memory.rgba);
@@ -2883,7 +2883,7 @@ mod tests {
         let current = s.drawn_preview(brush.clone(), cw, ch).expect("replacement device's actual full preview");
         let again = s.drawn_preview(brush, cw, ch).unwrap();
         assert_eq!(current.rgba, again.rgba);
-        assert!(current.rgba.chunks_exact(4).any(|pixel| pixel[3] != 0));
+        assert!(current.rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0));
         written();
         let png = kept_on_disk(&dir, new_key).unwrap();
         assert_eq!(crate::drawn_previews::unpacked(cw, ch, &png).unwrap(), current.rgba);

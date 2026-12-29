@@ -8234,7 +8234,7 @@ impl LegacyImportWrites {
             let owner = writer.owned_path(&path)?;
             self.outputs.push((parent.clone(), leaf, owner));
             result?;
-            self.outputs.last().unwrap().2.verify()?;
+            self.outputs.last().ok_or(std::io::ErrorKind::InvalidData)?.2.verify()?;
             parent.verify()?;
             importing.verify()
         }

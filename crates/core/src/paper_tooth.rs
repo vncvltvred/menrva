@@ -211,7 +211,7 @@ impl Map {
             return Err(Error::Dimensions);
         }
         let mut pixels = Vec::with_capacity(CELLS);
-        for rows in tile.chunks_exact(NATIVE_SIDE * 2) {
+        for rows in tile.as_chunks::<{ NATIVE_SIDE * 2 }>().0 {
             let (a, b) = rows.split_at(NATIVE_SIDE);
             for (&[x, y], &[z, w]) in a.as_chunks::<2>().0.iter().zip(b.as_chunks::<2>().0) {
                 let sum = u32::from(x) + u32::from(y) + u32::from(z) + u32::from(w);

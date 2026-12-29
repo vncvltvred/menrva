@@ -95,7 +95,7 @@ impl TipRecipe {
         // not on a pixel edge. Centered integer coordinates (-1023..1023).
         const N: usize = menrva_engine::textures::TEXTURE_SIZE;
         assert_eq!(N, 256, "native source contract changed");
-        let mut out = vec![0; N * N];
+        let mut out = Vec::with_capacity(N * N);
         for py in 0..N {
             for px in 0..N {
                 let mut covered = 0u16;
@@ -108,7 +108,7 @@ impl TipRecipe {
                         }
                     }
                 }
-                out[py * N + px] = ((covered * 255 + 8) / 16) as u8;
+                out.push(((covered * 255 + 8) / 16) as u8);
             }
         }
         out
@@ -129,7 +129,7 @@ mod tests {
             let pixels = recipe.raster();
             assert_eq!(pixels, recipe.raster());
             assert_eq!(pixels.len(), 256 * 256);
-            assert!(pixels.iter().any(|&v| v == 255));
+            assert!(pixels.contains(&255));
             assert!(pixels.iter().any(|&v| v > 0 && v < 255));
             for edge in 0..256 {
                 assert_eq!(pixels[edge], 0);

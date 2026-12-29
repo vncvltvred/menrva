@@ -4857,7 +4857,7 @@ pub(crate) fn write_atomically(
 fn next_write() -> Option<u64> {
     use std::sync::atomic::Ordering::Relaxed;
     static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    WRITES.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1)).ok()
+    WRITES.try_update(Relaxed, Relaxed, |n| n.checked_add(1)).ok()
 }
 
 /// First-save recovery selects numeric ordinals, not wall-clock times. A new
