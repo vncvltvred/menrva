@@ -4,10 +4,7 @@
 //! receipts may become one-shot requests to the qualified action owner.
 
 use crate::focus_accessibility::{Control, FocusId, Origin, OwnerEpoch, Role as FocusRole, Scope};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    num::NonZeroU64,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_PLUGINS: usize = 8192;
 const MAX_ACTIONS: usize = 65_536;
@@ -2242,6 +2239,7 @@ pub mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::num::NonZeroU64;
     struct Qualified {
         status: Qualification,
         trusted: bool,
