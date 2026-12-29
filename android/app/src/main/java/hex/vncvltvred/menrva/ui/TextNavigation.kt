@@ -39,3 +39,17 @@ internal class TextNavigation(private val startedAt: Long, private val slop: Flo
         else -> TextBackgroundTap.REDO
     }
 }
+
+/** A tentative single-contact text press becomes either manipulation or viewport navigation. */
+internal enum class TextContactOwner { TENTATIVE, NAVIGATION, MANIPULATION, FROZEN }
+
+internal fun textContactOwner(owner: TextContactOwner, secondFinger: Boolean, pastSlop: Boolean): TextContactOwner =
+    when (owner) {
+        TextContactOwner.TENTATIVE -> when {
+            secondFinger -> TextContactOwner.NAVIGATION
+            pastSlop -> TextContactOwner.MANIPULATION
+            else -> owner
+        }
+        TextContactOwner.MANIPULATION -> if (secondFinger) TextContactOwner.FROZEN else owner
+        TextContactOwner.NAVIGATION, TextContactOwner.FROZEN -> owner
+    }

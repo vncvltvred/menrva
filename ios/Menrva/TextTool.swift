@@ -1,6 +1,5 @@
 import SwiftUI
 import UIKit
-import UIKit.UIGestureRecognizerSubclass
 
 /// Fingers tapped outside the text's box this quickly undo or redo, as on the canvas, moving no
 /// further than this.
@@ -710,22 +709,7 @@ struct TextEditing: View {
     let model: CanvasModel
     let screen: CGSize
 
-    /// How many fingers came down, for what they do outside the box.
-    @State private var fingers = FingerCounter()
     @State private var sheetExpanded = false
-    /// What a touch took, as the core decided; how far it has gone.
-    @State private var press = TextPress.outside
-    @State private var touching = false
-    @State private var dragging = false
-    @State private var last = CGPoint.zero
-    /// Where and when the touch began, and whether the text has followed it (past the slop).
-    @State private var start = CGPoint.zero
-    @State private var downAt = Date()
-    @State private var moving = false
-    /// Quick taps on the text one after another: how many, and when and where the last was let go.
-    @State private var taps = 0
-    @State private var lastUp = Date.distantPast
-    @State private var lastAt = CGPoint.zero
 
     private func boxCorners(_ tool: TextTool, _ info: TextInfo) -> [CGPoint] {
         let b = tool.bounds(info)
@@ -733,95 +717,6 @@ struct TextEditing: View {
             CGPoint(x: b.minX, y: b.minY), CGPoint(x: b.maxX, y: b.minY),
             CGPoint(x: b.maxX, y: b.maxY), CGPoint(x: b.minX, y: b.maxY),
         ].map { tool.toWindow($0) }
-    }
-
-    private func touched(_ drag: DragGesture.Value, _ tool: TextTool) {
-        // (a touch taken away, as the Pencil's handwriting does, never ends: the next one begins anew)
-        if !touching || drag.startLocation != start {
-            touching = true
-            dragging = false
-            moving = false
-            start = drag.startLocation
-            downAt = Date()
-            last = drag.startLocation
-            press = tool.press(at: drag.startLocation)
-        }
-        switch press {
-        case .handle, .side:
-            if !dragging, hypot(drag.translation.width, drag.translation.height) > 8 {
-                dragging = tool.beginDrag(press, from: drag.startLocation)
-            }
-            if dragging {
-                tool.drag(press, to: drag.location)
-            }
-        case .text:
-            // a touch on the text brings the keyboard back if it was put away; dragged past the
-            // slop the text follows, let go before that it is a tap that chooses letters
-            tool.keyboard = true
-            if !moving, hypot(drag.translation.width, drag.translation.height) > editTapSlop {
-                moving = true
-            }
-            if moving {
-                tool.move(from: last, to: drag.location)
-                last = drag.location
-            }
-        case .outside:
-            // A drag on the background navigates the canvas; only a tap commits.
-            // Multi-finger taps remain the responsibility of FingerCounter.
-            guard fingers.most <= 1 else { return }
-            if !moving, hypot(drag.translation.width, drag.translation.height) > editTapSlop {
-                moving = true
-            }
-            if moving {
-                let pixels = model.pixels
-                let dx = (drag.location.x - last.x) * pixels
-                let dy = (drag.location.y - last.y) * pixels
-                if dx != 0 || dy != 0 {
-                    model.session.viewGesture(
-                        pivotX: Float(last.x * pixels), pivotY: Float(last.y * pixels),
-                        panX: Float(dx), panY: Float(dy), scale: 1, rotation: 0
-                    )
-                    model.refreshView()
-                }
-                last = drag.location
-            }
-        }
-    }
-
-    /// A tap on the text, counted on from the last: one puts the caret there, two choose the word,
-    /// three all of it.
-    private func tappedText(_ tool: TextTool) {
-        let now = Date()
-        guard now.timeIntervalSince(downAt) <= longestTap else { return }
-        let again = (1 ... 2).contains(taps) && downAt.timeIntervalSince(lastUp) <= tapsApart
-            && hypot(start.x - lastAt.x, start.y - lastAt.y) <= tapsReach
-        taps = again ? taps + 1 : 1
-        lastUp = now
-        lastAt = start
-        tool.tap(at: start, taps: taps)
-    }
-
-    private func letGo(_ tool: TextTool) {
-        touching = false
-        switch press {
-        case .handle, .side:
-            if dragging {
-                tool.endDrag(press)
-            } else {
-                // a tap on a handle or a dot is a tap on the text
-                tool.keyboard = true
-                tappedText(tool)
-            }
-        case .text:
-            if !moving, fingers.most <= 1 {
-                tappedText(tool)
-            }
-        case .outside:
-            // A stationary, quick tap commits; a background drag keeps editing.
-            if fingers.most <= 1, !moving, Date().timeIntervalSince(downAt) <= editTapSeconds {
-                tool.end(keep: true)
-            }
-        }
     }
 
     /// Text the keyboard or the style sheet covers is brought up over it.
@@ -832,32 +727,13 @@ struct TextEditing: View {
         }
     }
 
-    /// Two fingers tapped outside the box undo and three redo inside it (a width changed goes back a
-    /// step at a time), as on the canvas.
-    private func tapped(_ most: Int, at: CGPoint, _ tool: TextTool) {
-        guard case .outside = tool.press(at: Interface.shared.point(at)) else { return }
-        if most == 2 {
-            model.undoByPerson()
-        } else if most >= 3 {
-            model.redoByPerson()
-        }
-    }
-
     var body: some View {
         let tool = model.text
         if let info = tool.info {
             ZStack(alignment: .bottom) {
-                Color.clear
-                    .contentShape(Rectangle())
-                    .gesture(
-                        DragGesture(minimumDistance: 0)
-                            .onChanged { touched($0, tool) }
-                            .onEnded { _ in letGo(tool) }
-                    )
+                TextTouchSurface(model: model)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 TextBox(model: model, tool: tool, info: info, corners: boxCorners(tool, info))
-                FingerCatcher(counter: fingers) { most, at in tapped(most, at: at, tool) }
-                    .frame(width: 1, height: 1)
-                    .allowsHitTesting(false)
                 TextInputHost(tool: tool, onUndo: { model.undo() }, onRedo: { model.redo() })
                     .frame(width: 1, height: 1)
                     .opacity(0.01)
@@ -879,100 +755,272 @@ struct TextEditing: View {
     }
 }
 
-/// Counts the fingers of a touch over whatever it is on, taking nothing from it: SwiftUI's drags hear
-/// one. It never begins: all it does is say how many there were and whether they tapped.
-final class FingerCounter: UIGestureRecognizer {
-    /// The most fingers down in the touch under way, or the last.
-    private(set) var most = 0
-    private var down: [ObjectIdentifier: CGPoint] = [:]
-    private var moved = false
-    private var began = Date()
-    private var first = CGPoint.zero
-    /// All let go of a tap of `most` fingers, the first at this place on the window.
-    var onTap: (Int, CGPoint) -> Void = { _, _ in }
+/// The ownership transition is irreversible within one contact sequence.
+enum TextContactOwner: Equatable {
+    case tentative, background, navigation, manipulation, frozen
 
-    override func touchesBegan(_ touches: Set<UITouch>, with _: UIEvent) {
-        if down.isEmpty {
-            most = 0
-            moved = false
-            began = Date()
-            first = touches.first?.location(in: nil) ?? .zero
+    func next(secondFinger: Bool, pastSlop: Bool) -> Self {
+        switch self {
+        case .tentative:
+            if secondFinger { return .navigation }
+            return pastSlop ? .manipulation : self
+        case .manipulation:
+            return secondFinger ? .frozen : self
+        case .background, .navigation, .frozen:
+            return self
         }
-        for touch in touches {
-            down[ObjectIdentifier(touch)] = touch.location(in: nil)
-        }
-        most = max(most, down.count)
-    }
-
-    override func touchesMoved(_ touches: Set<UITouch>, with _: UIEvent) {
-        for touch in touches {
-            if let from = down[ObjectIdentifier(touch)] {
-                let at = touch.location(in: nil)
-                moved = moved || hypot(at.x - from.x, at.y - from.y) > editTapSlop
-            }
-        }
-    }
-
-    override func touchesEnded(_ touches: Set<UITouch>, with _: UIEvent) {
-        touches.forEach { down[ObjectIdentifier($0)] = nil }
-        guard down.isEmpty else { return }
-        state = .failed
-        if !moved, Date().timeIntervalSince(began) <= editTapSeconds {
-            onTap(most, first)
-        }
-    }
-
-    override func touchesCancelled(_: Set<UITouch>, with _: UIEvent) {
-        down = [:]
-        state = .failed
     }
 }
 
-/// Puts a `FingerCounter` on the window while it is shown.
-private struct FingerCatcher: UIViewRepresentable {
-    let counter: FingerCounter
-    let onTap: (Int, CGPoint) -> Void
+/// Pure centroid and span step, also used by the native touch surface's regression tests.
+struct TextViewportStep {
+    let pivot: CGPoint
+    let pan: CGPoint
+    let zoom: CGFloat
 
-    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
-        func gestureRecognizer(_: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith _: UIGestureRecognizer) -> Bool {
-            true
+    static func between(_ previous: [CGPoint], _ current: [CGPoint]) -> Self? {
+        guard previous.count == current.count, (1 ... 2).contains(previous.count),
+              (previous + current).allSatisfy({ $0.x.isFinite && $0.y.isFinite }) else { return nil }
+        let oldSum = previous.reduce(CGPoint.zero) { CGPoint(x: $0.x + $1.x, y: $0.y + $1.y) }
+        let newSum = current.reduce(CGPoint.zero) { CGPoint(x: $0.x + $1.x, y: $0.y + $1.y) }
+        let count = CGFloat(previous.count)
+        let pivot = CGPoint(x: oldSum.x / count, y: oldSum.y / count)
+        let pan = CGPoint(x: (newSum.x - oldSum.x) / count, y: (newSum.y - oldSum.y) / count)
+        var zoom: CGFloat = 1
+        if previous.count == 2 {
+            let span = hypot(previous[1].x - previous[0].x, previous[1].y - previous[0].y)
+            if span > 0.001 {
+                zoom = hypot(current[1].x - current[0].x, current[1].y - current[0].y) / span
+            }
+        }
+        guard [pivot.x, pivot.y, pan.x, pan.y, zoom].allSatisfy({ $0.isFinite }), zoom > 0 else { return nil }
+        return Self(pivot: pivot, pan: pan, zoom: zoom)
+    }
+}
+
+/// A local hit surface, not a window-wide recognizer. Only touches beginning on the
+/// text canvas enter here; the inspector, keyboard and other chrome keep their own input.
+private struct TextTouchSurface: UIViewRepresentable {
+    let model: CanvasModel
+
+    final class Surface: UIView {
+        weak var model: CanvasModel?
+        private var owner = TextContactOwner.tentative
+        private var editID: UInt64?
+        private var tapEditID: UInt64?
+        private var press = TextPress.outside
+        private var primary: ObjectIdentifier?
+        private var origins: [ObjectIdentifier: CGPoint] = [:]
+        private var points: [ObjectIdentifier: CGPoint] = [:]
+        private var peak = 0
+        private var moved = false
+        private var dragging = false
+        private var beganAt: TimeInterval = 0
+        private var start = CGPoint.zero
+        private var last = CGPoint.zero
+        private var taps = 0
+        private var lastUp: TimeInterval = -Double.infinity
+        private var lastAt = CGPoint.zero
+
+        private var liveModel: CanvasModel? {
+            guard let model, let editID, model.session.editingText() == editID, model.text.info != nil else { return nil }
+            return model
+        }
+
+        private func finishManipulation() {
+            if dragging, let model = liveModel {
+                model.text.endDrag(press)
+            }
+            dragging = false
+        }
+
+        func cancelEditTouch() {
+            finishManipulation()
+            origins.removeAll()
+            points.removeAll()
+            editID = nil
+            primary = nil
+            owner = .frozen
+            taps = 0
+        }
+
+        override func touchesBegan(_ touches: Set<UITouch>, with _: UIEvent?) {
+            guard let model, model.text.info != nil else { cancelEditTouch(); return }
+            if points.isEmpty {
+                guard let first = touches.min(by: { $0.timestamp < $1.timestamp }) else { return }
+                editID = model.session.editingText()
+                guard editID != nil else { return }
+                if tapEditID != editID {
+                    taps = 0
+                    tapEditID = editID
+                }
+                primary = ObjectIdentifier(first)
+                start = first.location(in: self)
+                last = start
+                beganAt = first.timestamp
+                moved = false
+                dragging = false
+                peak = 0
+                press = model.text.press(at: start)
+                owner = press == .outside ? .background : .tentative
+                if owner == .background { taps = 0 }
+            } else if liveModel == nil {
+                cancelEditTouch()
+                return
+            }
+            for touch in touches {
+                let id = ObjectIdentifier(touch)
+                let at = touch.location(in: self)
+                origins[id] = at
+                points[id] = at
+            }
+            peak = max(peak, points.count)
+            if points.count > 1 {
+                taps = 0
+                // History taps require background contacts; a finger on text turns this into navigation.
+                if owner == .background, points.values.contains(where: { model.text.press(at: $0) != .outside }) {
+                    owner = .navigation
+                }
+                let next = owner.next(secondFinger: true, pastSlop: false)
+                if next == .frozen { finishManipulation() }
+                owner = next
+            }
+        }
+
+        /// Only a stable set of one or two contacts moves the view. Adding or lifting
+        /// a finger never changes the pivot or span in the same gesture step.
+        private func navigationStep(before: [ObjectIdentifier: CGPoint], model: CanvasModel) {
+            guard moved, points.count == before.count, (1 ... 2).contains(points.count),
+                  Set(points.keys) == Set(before.keys) else { return }
+            guard let step = TextViewportStep.between(Array(before.values), Array(points.values)) else { return }
+            let pixels = model.pixels
+            let values = [step.pivot.x * pixels, step.pivot.y * pixels, step.pan.x * pixels, step.pan.y * pixels, step.zoom]
+            guard values.allSatisfy({ Float($0).isFinite }),
+                  step.pan != .zero || step.zoom != 1 else { return }
+            model.session.viewGesture(
+                pivotX: Float(step.pivot.x * pixels), pivotY: Float(step.pivot.y * pixels),
+                panX: Float(step.pan.x * pixels), panY: Float(step.pan.y * pixels),
+                scale: Float(step.zoom), rotation: 0
+            )
+            model.refreshView()
+        }
+
+        private func advance(_ touches: Set<UITouch>) {
+            guard let model = liveModel else { cancelEditTouch(); return }
+            let before = points
+            for touch in touches {
+                let id = ObjectIdentifier(touch)
+                guard let origin = origins[id], points[id] != nil else { continue }
+                let at = touch.location(in: self)
+                points[id] = at
+                moved = moved || hypot(at.x - origin.x, at.y - origin.y) > editTapSlop
+            }
+            let tool = model.text
+            if owner == .tentative, let primary, let at = points[primary] {
+                let threshold: CGFloat
+                switch press {
+                case .handle, .side: threshold = 8
+                case .text, .outside: threshold = editTapSlop
+                }
+                if hypot(at.x - start.x, at.y - start.y) > threshold {
+                    owner = owner.next(secondFinger: false, pastSlop: true)
+                    taps = 0
+                    switch press {
+                    case .handle, .side:
+                        dragging = tool.beginDrag(press, from: start)
+                    case .text:
+                        tool.keyboard = true
+                        dragging = true
+                    case .outside:
+                        break
+                    }
+                }
+            }
+            switch owner {
+            case .background, .navigation:
+                navigationStep(before: before, model: model)
+            case .manipulation:
+                if dragging, let primary, let at = points[primary] {
+                    switch press {
+                    case .handle, .side: tool.drag(press, to: at)
+                    case .text:
+                        if at != last { tool.move(from: last, to: at) }
+                    case .outside: break
+                    }
+                    last = at
+                }
+            case .tentative, .frozen:
+                break
+            }
+        }
+
+        override func touchesMoved(_ touches: Set<UITouch>, with _: UIEvent?) {
+            advance(touches)
+        }
+
+        override func touchesEnded(_ touches: Set<UITouch>, with _: UIEvent?) {
+            guard liveModel != nil else { cancelEditTouch(); return }
+            advance(touches)
+            for touch in touches {
+                let id = ObjectIdentifier(touch)
+                origins[id] = nil
+                points[id] = nil
+            }
+            guard points.isEmpty, let model = liveModel else { return }
+            let now = touches.map(\.timestamp).max() ?? beganAt
+            let tool = model.text
+            switch owner {
+            case .tentative:
+                if !moved, now - beganAt <= longestTap {
+                    tool.keyboard = true
+                    let again = (1 ... 2).contains(taps) && beganAt - lastUp <= tapsApart
+                        && hypot(start.x - lastAt.x, start.y - lastAt.y) <= tapsReach
+                    taps = again ? taps + 1 : 1
+                    lastUp = now
+                    lastAt = start
+                    tool.tap(at: start, taps: taps)
+                }
+            case .background:
+                if !moved, now - beganAt <= editTapSeconds {
+                    switch peak {
+                    case 1: tool.end(keep: true)
+                    case 2: model.undoByPerson()
+                    case 3 ... Int.max: model.redoByPerson()
+                    default: break
+                    }
+                }
+            case .manipulation:
+                finishManipulation()
+            case .navigation, .frozen:
+                break
+            }
+            editID = nil
+            primary = nil
+        }
+
+        override func touchesCancelled(_: Set<UITouch>, with _: UIEvent?) {
+            cancelEditTouch()
         }
     }
 
-    final class Host: UIView {
-        var counter: FingerCounter?
+    func makeUIView(context _: Context) -> Surface {
+        let view = Surface()
+        view.backgroundColor = .clear
+        view.isMultipleTouchEnabled = true
+        view.model = model
+        return view
+    }
 
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            guard let counter else { return }
-            counter.view?.removeGestureRecognizer(counter)
-            window?.addGestureRecognizer(counter)
+    func updateUIView(_ view: Surface, context _: Context) {
+        if view.model !== model {
+            view.cancelEditTouch()
+            view.model = model
         }
     }
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator()
-    }
-
-    func makeUIView(context: Context) -> Host {
-        let host = Host()
-        host.isUserInteractionEnabled = false
-        counter.cancelsTouchesInView = false
-        counter.delaysTouchesBegan = false
-        counter.delaysTouchesEnded = false
-        counter.delegate = context.coordinator
-        host.counter = counter
-        return host
-    }
-
-    func updateUIView(_: Host, context _: Context) {
-        counter.onTap = onTap
-    }
-
-    static func dismantleUIView(_ host: Host, coordinator _: Coordinator) {
-        if let counter = host.counter {
-            counter.view?.removeGestureRecognizer(counter)
-        }
+    static func dismantleUIView(_ view: Surface, coordinator _: ()) {
+        view.cancelEditTouch()
+        view.model = nil
     }
 }
 

@@ -9,6 +9,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.AwaitPointerEventScope
+import androidx.compose.ui.input.pointer.PointerEvent
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
@@ -102,71 +103,94 @@ internal fun Modifier.textTouches(text: TouchedText, density: Float, sideReachDp
         }
         val handle = text.handleAt(down.position, HANDLE_REACH_DP * density, sideReach)
         val side = if (handle == null) text.sideAt(down.position, sideReach) else null
-        if (handle != null || side != null) {
-            down.consume()
-            var dragging = false
-            val upAt = follow(down) { at ->
-                if (!dragging && (at - down.position).getDistance() > viewConfiguration.touchSlop) {
-                    dragging = if (handle != null) text.beginHandle(handle, down.position) else side != null && text.beginSide(side, down.position)
-                }
-                if (dragging) if (handle != null) text.dragHandle(at) else text.dragSide(at)
-            }
-            // a tap on a handle or a dot is a tap on the text
-            if (!dragging) {
-                text.touched()
-                upAt?.let { tapped(it) }
-            } else if (side != null) {
-                text.endSide()
-            }
-            return@awaitEachGesture
-        }
-        if (!text.holds(down.position)) {
+        val onText = handle != null || side != null || text.holds(down.position)
+        fun touchesText(at: Offset) = text.holds(at) ||
+            text.handleAt(at, HANDLE_REACH_DP * density, sideReach) != null ||
+            text.sideAt(at, sideReach) != null
+        if (!onText || currentEvent.changes.count { it.pressed } > 1) {
             taps.count = 0
-            outside(down, text)
+            background(down, text, currentEvent, tapActions = !onText, touchesText = { touchesText(it) })
             return@awaitEachGesture
         }
-        text.touched()
-        // dragged past the slop, the text follows; let go before that, a tap chooses letters
+        down.consume()
         var last = down.position
-        var moving = false
-        while (true) {
-            val c = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
-            if (!c.pressed) {
-                if (!moving) tapped(c.uptimeMillis)
-                break
+        var dragging = false
+        var owner = TextContactOwner.TENTATIVE
+        try {
+            while (true) {
+                val e = awaitPointerEvent()
+                if (e.changes.any { it.isConsumed }) break
+                val c = e.changes.firstOrNull { it.id == down.id } ?: break
+                val previous = owner
+                owner = textContactOwner(
+                    previous,
+                    secondFinger = e.changes.any { it.id != down.id && it.pressed },
+                    pastSlop = (c.position - down.position).getDistance() > viewConfiguration.touchSlop,
+                )
+                when (owner) {
+                    TextContactOwner.NAVIGATION -> {
+                        taps.count = 0
+                        background(down, text, e, tapActions = false, touchesText = { touchesText(it) })
+                        break
+                    }
+                    TextContactOwner.FROZEN -> {
+                        taps.count = 0
+                        e.changes.forEach { it.consume() }
+                        break
+                    }
+                    else -> Unit
+                }
+                if (previous == TextContactOwner.TENTATIVE && owner == TextContactOwner.MANIPULATION) {
+                    taps.count = 0
+                    dragging = when {
+                        handle != null -> text.beginHandle(handle, down.position)
+                        side != null -> text.beginSide(side, down.position)
+                        else -> {
+                            text.touched()
+                            true
+                        }
+                    }
+                }
+                if (dragging) {
+                    when {
+                        handle != null -> text.dragHandle(c.position)
+                        side != null -> text.dragSide(c.position)
+                        c.position != last -> text.move(last, c.position)
+                    }
+                    last = c.position
+                }
+                c.consume()
+                if (!c.pressed) {
+                    if (owner == TextContactOwner.TENTATIVE) {
+                        text.touched()
+                        tapped(c.uptimeMillis)
+                    }
+                    break
+                }
             }
-            moving = moving || (c.position - down.position).getDistance() > viewConfiguration.touchSlop
-            if (moving) {
-                text.move(last, c.position)
-                last = c.position
-            }
-            c.consume()
+        } finally {
+            if (dragging && side != null) text.endSide()
         }
-    }
-}
-
-/** [moved] told of each place the finger of [down] goes, its last too; when it was let go (ms), none if it was taken away. */
-private suspend fun AwaitPointerEventScope.follow(down: PointerInputChange, moved: (Offset) -> Unit): Long? {
-    while (true) {
-        val c = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: return null
-        // before looking whether it lifted: a finger's lift can carry its last move
-        moved(c.position)
-        c.consume()
-        if (!c.pressed) return c.uptimeMillis
     }
 }
 
 /**
- * A touch starting outside the box owns navigation until all fingers lift.
+ * A touch starting outside the box, or a pre-edit multi-touch, owns navigation until all fingers lift.
  * Only an unmoved, quick tap can commit text or undo/redo; changing finger count
  * never turns a drag into an edit, and an interrupted gesture never commits.
  */
-private suspend fun AwaitPointerEventScope.outside(down: PointerInputChange, text: TouchedText) {
+private suspend fun AwaitPointerEventScope.background(
+    down: PointerInputChange,
+    text: TouchedText,
+    first: PointerEvent,
+    tapActions: Boolean,
+    touchesText: (Offset) -> Boolean,
+) {
     val navigation = TextNavigation(down.uptimeMillis, viewConfiguration.touchSlop)
     val from = mutableMapOf(down.id to down.position)
-    down.consume()
+    var e = first
+    var canTap = tapActions
     while (true) {
-        val e = awaitPointerEvent()
         if (e.changes.any { it.isConsumed }) {
             navigation.cancel()
             return
@@ -175,6 +199,7 @@ private suspend fun AwaitPointerEventScope.outside(down: PointerInputChange, tex
         var furthest = 0f
         var lastAt = down.uptimeMillis
         for (c in e.changes) {
+            if (canTap && c.pressed && !c.previousPressed && touchesText(c.position)) canTap = false
             val at = from.getOrPut(c.id) { c.position }
             furthest = maxOf(furthest, (c.position - at).getDistance())
             lastAt = maxOf(lastAt, c.uptimeMillis)
@@ -193,7 +218,9 @@ private suspend fun AwaitPointerEventScope.outside(down: PointerInputChange, tex
         }
         e.changes.forEach { it.consume() }
         if (count == 0) break
+        e = awaitPointerEvent()
     }
+    if (!canTap) return
     when (navigation.finish()) {
         TextBackgroundTap.COMMIT -> text.end()
         TextBackgroundTap.UNDO -> text.undo()

@@ -48,4 +48,17 @@ class TextNavigationTest {
         assertFalse(invalid.observe(0, 0f, 30))
         assertEquals(TextBackgroundTap.NONE, invalid.finish())
     }
+    @Test
+    fun ownershipNeverRetargetsAnActiveManipulationOrNavigation() {
+        val pending = TextContactOwner.TENTATIVE
+        assertEquals(pending, textContactOwner(pending, false, false))
+        val manipulation = textContactOwner(pending, false, true)
+        assertEquals(TextContactOwner.MANIPULATION, manipulation)
+        val navigation = textContactOwner(pending, true, true)
+        assertEquals(TextContactOwner.NAVIGATION, navigation)
+        assertEquals(navigation, textContactOwner(navigation, false, true))
+        val frozen = textContactOwner(manipulation, true, true)
+        assertEquals(TextContactOwner.FROZEN, frozen)
+        assertEquals(frozen, textContactOwner(frozen, false, true))
+    }
 }

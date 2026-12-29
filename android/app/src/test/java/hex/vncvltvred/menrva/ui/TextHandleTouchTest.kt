@@ -157,6 +157,45 @@ class TextHandleTouchTest {
     }
 
     @Test
+    fun secondFingerBeforeManipulationNavigatesEvenOverTheTextOrHandle() {
+        show()
+        for (origin in listOf(Offset(450f, 250f), start, left)) {
+            did.clear()
+            navigationZoom = 1f
+            compose.onNodeWithTag("text").performTouchInput {
+                down(0, origin)
+                down(1, origin + Offset(30f, 80f))
+                updatePointerTo(0, origin - Offset(30f, 30f))
+                updatePointerTo(1, origin + Offset(60f, 110f))
+                move()
+                up(1)
+                up(0)
+            }
+            compose.waitForIdle()
+            assertEquals(listOf("navigated"), did.toList())
+            assertTrue(navigationZoom > 1f)
+        }
+    }
+
+    @Test
+    fun secondFingerAfterSideManipulationFinishesSideWithoutRetargeting() {
+        show()
+        did.clear()
+        compose.onNodeWithTag("text").performTouchInput {
+            down(0, left)
+            moveTo(0, left - Offset(40f, 0f))
+            down(1, left + Offset(80f, 0f))
+            updatePointerTo(0, left - Offset(80f, 0f))
+            updatePointerTo(1, left + Offset(120f, 0f))
+            move()
+            up(1)
+            up(0)
+        }
+        compose.waitForIdle()
+        assertEquals(listOf("side LEFT", "side done"), did.toList())
+    }
+
+    @Test
     fun elsewhereTheTextMovesItsSideIsDraggedAndATapOutsideEndsIt() {
         show()
         assertEquals(listOf("touched", "moved"), drag(Offset(450f, 250f), Offset(60f, 30f)))
