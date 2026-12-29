@@ -31,3 +31,5 @@ pub mod workspace_controls;
 pub mod panel_chrome;
 
 pub mod shortcut_binding;
+
+pub mod frame_publisher;
