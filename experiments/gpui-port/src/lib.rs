@@ -106,3 +106,6 @@ pub mod gallery_finder;
 
 #[cfg(feature = "core-adapter")]
 pub mod plugin_command_admission;
+
+#[cfg(feature = "core-adapter")]
+pub mod studio_action_host;
