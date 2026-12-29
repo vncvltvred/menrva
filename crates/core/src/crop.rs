@@ -259,6 +259,8 @@ impl CanvasSession {
         st.opened_crop = None;
         st.selection = None;
         st.feather_base = None;
+        st.settle_shapes();
+        st.show_selection();
         // Keep the last save as a version too, even after this crop leaves the undo history.
         self.shared.previous_due.store(crate::previous::DUE_CROP, std::sync::atomic::Ordering::Relaxed);
         st.view = Some(st.fitted_view());
@@ -441,6 +443,11 @@ impl CanvasSession {
         }
         st.selection = None;
         st.feather_base = None;
+        st.settle_shapes();
+        // The restored native canvas may still have the pre-crop GPU
+        // selection bound. The crop policy clears the active selection
+        // on both sides; retained masks keep their original owner.
+        st.show_selection();
         st.view = Some(st.fitted_view());
         st.reconfigure = true;
         // the files saved are the other canvas's, at its size: every layer is saved again

@@ -1415,11 +1415,11 @@ pub(crate) struct State {
     snap_pending: Option<Vec<menrva_engine::document::LayerId>>,
     /// What is selected, if anything, and selections kept to load again.
     selection: Option<menrva_engine::selection::Mask>,
-    saved_selections: Vec<menrva_engine::selection::Mask>,
+    saved_selections: Vec<selection::RetainedSelection>,
     /// Kept selections deleted, each with the undo step that deleted it, to come back on undo.
     saved_selection_steps: Vec<selection::SavedSelectionStep>,
     /// The selection last made, which a long press on the selection tool's button selects again.
-    last_selection: Option<menrva_engine::selection::Mask>,
+    last_selection: Option<selection::RetainedSelection>,
     pub(crate) selection_display: selection::SelectionDisplay,
     /// The table showing a canvas with a profile of its own on the screen, and what it was made for.
     pub(crate) display_lut: Option<((usize, menrva_engine::profile::Profile), menrva_gpu::DisplayLut)>,
@@ -2181,6 +2181,7 @@ impl State {
             self.doc.layers().iter().filter(opened).map(|l| (l.id, (c.id(), c.layer_version(l.id)))).collect()
         };
         self.layers_unread(unread);
+        self.bind_retained_selection_canvas(c.id());
         self.canvas = Some(c);
         if !self.restore_opened_history(hashes) {
             self.put_opened_stores(hashes);

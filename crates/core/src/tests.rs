@@ -26880,12 +26880,191 @@ fn kept_selections_delete_by_place_and_the_rest_close_up() {
 /// not the step before it, which stays; redo deletes it again; the undo after that is the one
 /// before.
 #[test]
+fn actual_saved_selection_crop_coordinate_owner_and_equal_area_refuse_before_changing_active_mask() {
+    use crate::SelectionJoin;
+    use crate::history_size_tests::{gpu, new_canvas};
+    use menrva_engine::geom::Vec2;
+    let g = gpu().expect("native kept selection crop ownership requires GPU"); // i18n: literal
+    for (w, h, shift) in [(80, 80, false), (125, 80, false), (100, 100, true)] {
+        let s = new_canvas(&g, 100, 100);
+        no_streamline(&s);
+        let owner = s.shared.lock().doc.current();
+        s.select_shape(false, 8., 8., 28., 28., SelectionJoin::Add);
+        let original = s.shared.lock().selection.clone().unwrap();
+        let original_canvas = s.shared.lock().canvas.as_ref().unwrap().id();
+        assert_eq!(s.save_selection(), 1);
+        let snap = || {
+            let mut st = s.shared.lock();
+            st.flush();
+            let (c, gpu) = (st.canvas.as_ref().unwrap(), st.gpu.as_ref().unwrap());
+            (
+                c.id(),
+                st.doc.clone(),
+                st.selection.clone(),
+                c.selection().map(|p| p.to_vec()),
+                st.selection_version,
+                c.history_at(),
+                st.revision,
+                c.read_layer(gpu, owner).unwrap(),
+            )
+        };
+        let outside = |x: f32, y: f32| {
+            let pos = s.shared.lock().view.unwrap().to_screen().apply(Vec2::new(x, y));
+            s.set_brush_size(0.025);
+            s.set_color(1., 0., 0.);
+            let before = snap();
+            s.stroke_begin(PointerKind::Finger, vec![sample(pos.x, pos.y, 100.)]);
+            s.stroke_end(vec![]);
+            let after = snap();
+            assert_eq!(after.7, before.7, "paint outside an actual active selection must not change the raster");
+            assert_eq!((&after.2, &after.3), (&before.2, &before.3));
+        };
+        // The last case is an equal-dimensional coordinate translation,
+        // not just an equal-area shape. Both dispose of the native
+        // coordinate owner without deleting the saved original mask.
+        assert!(s.crop_canvas(if shift { 5. } else { 0. }, 0., 100., 100., 0., !shift, w, h));
+        assert_eq!((s.info().width, s.info().height), (w, h));
+        let cropped = snap();
+        assert_ne!(cropped.0, original_canvas);
+        assert!(cropped.2.is_none() && cropped.3.is_none());
+        assert!(!s.load_selection(0));
+        assert!(!s.reload_selection());
+        assert_eq!(snap(), cropped);
+        assert_eq!(s.saved_selection_count(), 1);
+
+        if w == 80 {
+            // No new selection was made: both the saved and last mask
+            // return to their actual former coordinate owner on Undo.
+            assert!(s.undo().is_some());
+            let uncropped = snap();
+            assert_eq!(uncropped.0, original_canvas);
+            assert!(uncropped.2.is_none() && uncropped.3.is_none());
+            assert!(s.reload_selection());
+            assert_eq!(snap().2, Some(original.clone()));
+            assert_eq!(snap().3, Some(original.data.clone()));
+        } else {
+            let view = s.shared.lock().view.unwrap().to_screen();
+            let a = view.apply(Vec2::new(8., 8.));
+            let b = view.apply(Vec2::new(28., 28.));
+            s.select_shape(false, a.x, a.y, b.x, b.y, SelectionJoin::Add);
+            let fresh = snap();
+            assert_eq!(fresh.2.as_ref().map(|m| (m.width, m.height)), Some((w, h)));
+            assert_eq!(fresh.3, fresh.2.as_ref().map(|m| m.data.clone()));
+            assert!(!s.load_selection(0));
+            assert_eq!(snap(), fresh);
+            outside(w as f32 * 0.75, h as f32 * 0.75);
+            for _ in 0..16 {
+                if !s.shared.lock().canvas.as_ref().unwrap().can_undo() {
+                    break;
+                }
+                assert!(s.undo().is_some());
+            }
+            assert!(!s.shared.lock().canvas.as_ref().unwrap().can_undo());
+            assert!(s.undo().is_some());
+            assert_eq!(snap().0, original_canvas);
+            assert!(s.redo().is_some());
+            let recropped = snap();
+            assert_eq!(recropped.0, cropped.0);
+            assert!(!s.load_selection(0));
+            assert_eq!(snap(), recropped);
+            assert!(s.undo().is_some());
+            assert_eq!(snap().0, original_canvas);
+            assert!(snap().2.is_none() && snap().3.is_none());
+            assert!(s.load_selection(0));
+            assert_eq!(snap().2, Some(original.clone()));
+            assert_eq!(snap().3, Some(original.data.clone()));
+        }
+        assert!(s.has_selection());
+        outside(75., 75.);
+        assert_eq!(s.saved_selection_count(), 1);
+        assert_eq!(g.errors(), 0);
+    }
+}
+
+#[test]
+fn actual_saved_selection_delete_history_receipt_cannot_alias_a_crop_canvas_step() {
+    use crate::SelectionJoin;
+    use crate::history_size_tests::{gpu, new_canvas};
+    use menrva_engine::geom::Vec2;
+    use std::sync::Arc;
+    let g = gpu().expect("native saved selection deletion history owner requires GPU"); // i18n: literal
+    let s = new_canvas(&g, 100, 100);
+    let kept = || s.shared.lock().saved_selections.iter().map(|m| Arc::clone(&m.mask)).collect::<Vec<_>>();
+    s.select_shape(false, 8., 8., 28., 28., SelectionJoin::Add);
+    assert_eq!(s.save_selection(), 1);
+    s.select_none();
+    s.select_shape(false, 50., 50., 72., 72., SelectionJoin::Add);
+    assert_eq!(s.save_selection(), 2);
+    let initial = kept();
+    let old_canvas = s.shared.lock().canvas.as_ref().unwrap().id();
+    s.delete_saved_selection(0);
+    assert!(Arc::ptr_eq(&kept()[0], &initial[1]));
+    let collision = s.shared.lock().canvas.as_ref().unwrap().undo_step().unwrap();
+    assert!(s.crop_canvas(0., 0., 80., 80., 0., false, 0, 0));
+    let current = s.shared.lock().canvas.as_ref().unwrap().id();
+    assert_ne!(current, old_canvas);
+    let view = s.shared.lock().view.unwrap().to_screen();
+    let a = view.apply(Vec2::new(8., 8.));
+    let b = view.apply(Vec2::new(28., 28.));
+    let select = || s.select_shape(false, a.x, a.y, b.x, b.y, SelectionJoin::Add);
+    for _ in 0..collision {
+        if s.has_selection() {
+            s.select_none();
+        } else {
+            select();
+        }
+    }
+    assert_eq!(s.shared.lock().canvas.as_ref().unwrap().undo_step(), Some(collision));
+    assert!(s.undo().is_some());
+    assert_eq!(kept().len(), 1);
+    assert!(Arc::ptr_eq(&kept()[0], &initial[1]));
+    assert!(s.redo().is_some());
+    assert_eq!(kept().len(), 1);
+    if !s.has_selection() {
+        select();
+    }
+    s.save_selection();
+    let fresh = kept()[1].clone();
+    // Deleting a retained old list entry is allowed, but the deletion
+    // belongs to the actual current canvas's history independently.
+    s.delete_saved_selection(0);
+    assert_eq!(kept().len(), 1);
+    assert!(Arc::ptr_eq(&kept()[0], &fresh));
+    assert!(s.undo().is_some());
+    assert!(Arc::ptr_eq(&kept()[0], &initial[1]));
+    assert!(s.redo().is_some());
+    assert!(Arc::ptr_eq(&kept()[0], &fresh));
+    assert!(s.undo().is_some());
+    for _ in 0..32 {
+        if !s.shared.lock().canvas.as_ref().unwrap().can_undo() {
+            break;
+        }
+        assert!(s.undo().is_some());
+    }
+    assert!(!s.shared.lock().canvas.as_ref().unwrap().can_undo());
+    assert!(s.undo().is_some());
+    assert_eq!(s.shared.lock().canvas.as_ref().unwrap().id(), old_canvas);
+    assert_eq!(kept().len(), 2);
+    // The old deletion receipt was not pruned by a different canvas's
+    // deletion. Undo restores exactly A; Redo removes A, not B or C.
+    assert!(s.undo().is_some());
+    let old = kept();
+    assert_eq!(old.len(), 3);
+    assert!(Arc::ptr_eq(&old[0], &initial[0]) && Arc::ptr_eq(&old[1], &initial[1]) && Arc::ptr_eq(&old[2], &fresh));
+    assert!(s.redo().is_some());
+    let redone = kept();
+    assert_eq!(redone.len(), 2);
+    assert!(Arc::ptr_eq(&redone[0], &initial[1]) && Arc::ptr_eq(&redone[1], &fresh));
+    assert_eq!(g.errors(), 0);
+}
+
+#[test]
 fn undo_brings_back_a_deleted_kept_selection_not_the_step_before() {
     use crate::SelectionJoin;
     let Some(s) = session(100, 100) else { return };
     let mask = |s: &CanvasSession| s.shared.lock().selection.clone().map(|m| m.data);
     let kept_now = |s: &CanvasSession| -> Vec<Option<Vec<u8>>> {
-        s.shared.lock().saved_selections.iter().map(|m| Some(m.data.clone())).collect()
+        s.shared.lock().saved_selections.iter().map(|m| Some(m.mask.data.clone())).collect()
     };
     let mut kept = Vec::new();
     for (x0, x1) in [(0.0, 20.0), (30.0, 50.0), (60.0, 90.0)] {

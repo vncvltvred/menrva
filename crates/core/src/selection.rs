@@ -41,11 +41,38 @@ pub enum SelectionDisplay {
 /// Points around an ellipse drawn as a polygon.
 const ELLIPSE_POINTS: usize = 128;
 
-/// A kept selection deleted: the undo step that deleted it, where it was in the list, and it.
+/// Exact session-coordinate owner and coverage of a retained mask.
+/// The Arc gives a saved list entry its own identity even when two
+/// entries have identical bytes. It also avoids recopying the deleted
+/// mask into every history receipt.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RetainedSelection {
+    canvas: Option<u64>,
+    pub(crate) mask: Arc<Mask>,
+}
+
+fn mask_fits(mask: &Mask, doc: &menrva_engine::document::Document) -> bool {
+    (mask.width, mask.height) == (doc.width(), doc.height())
+        && usize::try_from(u64::from(mask.width) * u64::from(mask.height)).ok() == Some(mask.data.len())
+}
+
+impl RetainedSelection {
+    fn new(canvas: Option<u64>, mask: Mask) -> Self {
+        Self { canvas, mask: Arc::new(mask) }
+    }
+
+    fn belongs(&self, canvas: Option<u64>, doc: &menrva_engine::document::Document) -> bool {
+        self.canvas == canvas && mask_fits(&self.mask, doc) && !self.mask.is_empty()
+    }
+}
+
+/// A kept selection deleted: exact canvas history owner, step and
+/// original list position, with the saved entry's own identity.
 pub(crate) struct SavedSelectionStep {
+    canvas: u64,
     step: u64,
     index: usize,
-    mask: Mask,
+    saved: RetainedSelection,
 }
 
 /// How many deleted kept selections can come back by undo (the oldest go first).
@@ -65,15 +92,35 @@ impl State {
     /// Undo or redo moved the canvas from `before` (the steps undo and redo would take then): a
     /// kept selection that step deleted comes back where it was, or goes again.
     pub(crate) fn follow_saved_selection_step(&mut self, before: (Option<u64>, Option<u64>)) {
-        let Some((step, undone)) = self.canvas.as_ref().and_then(|c| crate::scene3d::stepped(before, c)) else {
+        let Some((canvas, step, undone)) = self
+            .canvas
+            .as_ref()
+            .and_then(|c| crate::scene3d::stepped(before, c).map(|(step, undone)| (c.id(), step, undone)))
+        else {
             return;
         };
-        let Some(found) = self.saved_selection_steps.iter().find(|s| s.step == step) else { return };
+        let Some(found) = self.saved_selection_steps.iter().find(|s| s.canvas == canvas && s.step == step) else {
+            return;
+        };
+        let position = self.saved_selections.iter().position(|s| Arc::ptr_eq(&s.mask, &found.saved.mask));
         if undone {
-            let at = found.index.min(self.saved_selections.len());
-            self.saved_selections.insert(at, found.mask.clone());
-        } else if found.index < self.saved_selections.len() {
-            self.saved_selections.remove(found.index);
+            if position.is_none() {
+                let at = found.index.min(self.saved_selections.len());
+                self.saved_selections.insert(at, found.saved.clone());
+            }
+        } else if let Some(at) = position {
+            self.saved_selections.remove(at);
+        }
+    }
+
+    /// Masks retained before a newly shown document received its first
+    /// native canvas can be bound to that exact owner, never to a later
+    /// replacement or a different-sized document.
+    pub(crate) fn bind_retained_selection_canvas(&mut self, canvas: u64) {
+        for saved in self.saved_selections.iter_mut().chain(self.last_selection.iter_mut()) {
+            if saved.canvas.is_none() && mask_fits(&saved.mask, &self.doc) {
+                saved.canvas = Some(canvas);
+            }
         }
     }
 
@@ -81,7 +128,7 @@ impl State {
     pub(crate) fn show_selection(&mut self) {
         // (version 2 plugins listening are told it changed, with the next frame)
         self.selection_version += 1;
-        let mask = self.selection.as_ref().filter(|m| !m.is_empty());
+        let mask = self.selection.as_ref().filter(|m| mask_fits(m, &self.doc) && !m.is_empty());
         if let (Some(canvas), Some(gpu)) = (self.canvas.as_mut(), self.gpu.as_ref()) {
             canvas.set_selection(gpu, mask.map(|m| m.data.as_slice()));
         }
@@ -92,6 +139,10 @@ impl State {
 
     /// The selection as it is now becomes one undo step, called `name`, that puts `before` back.
     pub(crate) fn record_selection(&mut self, before: Option<Mask>, name: &str) {
+        if self.selection.as_ref().is_some_and(|m| !mask_fits(m, &self.doc)) {
+            self.selection = before;
+            return;
+        }
         // Even replacing a selection with the same bytes retires its feather owner. Callers
         // such as selecting layer contents and moving plugin items need this before the equality
         // shortcut below; the feather's own Done has already taken its base.
@@ -108,8 +159,9 @@ impl State {
         if self.selection == before {
             return;
         }
-        if self.selection.is_some() {
-            self.last_selection.clone_from(&self.selection);
+        if let Some(mask) = self.selection.as_ref() {
+            self.last_selection =
+                Some(RetainedSelection::new(self.canvas.as_deref().map(menrva_gpu::Canvas::id), mask.clone()));
         }
         if self.selection.is_none() {
             crate::trail::note(crate::trail::Act::SelectionCleared, [0; 3]);
@@ -574,11 +626,12 @@ impl CanvasSession {
     pub fn reload_selection(&self) -> bool {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
-        let Some(last) = st.last_selection.clone() else { return false };
-        if st.selection.as_ref() == Some(&last) {
+        let canvas = st.canvas.as_deref().map(menrva_gpu::Canvas::id);
+        let Some(last) = st.last_selection.as_ref().filter(|m| m.belongs(canvas, &st.doc)) else { return false };
+        if st.selection.as_ref() == Some(last.mask.as_ref()) {
             return true;
         }
-        let before = st.selection.replace(last);
+        let before = st.selection.replace(last.mask.as_ref().clone());
         st.feather_base = None;
         st.settle_shapes();
         st.record_selection(before, crate::message!("reload selection"));
@@ -594,8 +647,9 @@ impl CanvasSession {
         if st.settle_shapes() {
             self.shared.frame(st);
         }
-        if let Some(m) = st.selection.clone() {
-            st.saved_selections.push(m);
+        if let Some(m) = st.selection.as_ref().filter(|m| mask_fits(m, &st.doc) && !m.is_empty()).cloned() {
+            let owner = st.canvas.as_deref().map(menrva_gpu::Canvas::id);
+            st.saved_selections.push(RetainedSelection::new(owner, m));
         }
         u32::try_from(st.saved_selections.len()).unwrap_or(u32::MAX)
     }
@@ -604,8 +658,11 @@ impl CanvasSession {
     pub fn load_selection(&self, index: u32) -> bool {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
-        let Some(m) = st.saved_selections.get(index as usize).cloned() else { return false };
-        let before = st.selection.replace(m);
+        let owner = st.canvas.as_deref().map(menrva_gpu::Canvas::id);
+        let Some(saved) = st.saved_selections.get(index as usize).filter(|m| m.belongs(owner, &st.doc)) else {
+            return false;
+        };
+        let before = st.selection.replace(saved.mask.as_ref().clone());
         st.feather_base = None;
         st.settle_shapes();
         st.record_selection(before, crate::message!("load selection"));
@@ -618,25 +675,33 @@ impl CanvasSession {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         let index = index as usize;
-        if index >= st.saved_selections.len() {
-            return;
-        }
+        let Some(saved) = st.saved_selections.get(index).cloned() else { return };
+        let Some(owner) = st.canvas.as_deref().map(menrva_gpu::Canvas::id) else { return };
         st.finish_stroke();
         st.settle_but_beside();
-        let mask = st.saved_selections.remove(index);
-        let Some(canvas) = st.canvas.as_mut() else { return };
+        st.flush();
+        let Some(index) = st.saved_selections.iter().position(|s| Arc::ptr_eq(&s.mask, &saved.mask)) else { return };
+        let Some(canvas) = st.canvas.as_mut().filter(|c| c.id() == owner) else { return };
+        let made = canvas.steps_made();
         canvas.record_outside_change(crate::message!("delete selection"));
         st.flush();
-        let step = st.canvas.as_deref().and_then(menrva_gpu::Canvas::undo_step);
-        if let Some(step) = step {
-            // (a step let go of can't come back, nor can what it deleted)
-            let canvas = st.canvas.as_deref();
-            st.saved_selection_steps.retain(|s| canvas.is_some_and(|c| c.keeps_step(s.step)));
-            if st.saved_selection_steps.len() >= MOST_SAVED_SELECTION_STEPS {
-                st.saved_selection_steps.remove(0);
-            }
-            st.saved_selection_steps.push(SavedSelectionStep { step, index, mask });
+        let Some(step) = st
+            .canvas
+            .as_deref()
+            .filter(|c| c.id() == owner && c.steps_made() > made)
+            .and_then(|c| c.undo_step().filter(|&step| step == c.steps_made()))
+        else {
+            return;
+        };
+        // Publish deletion only once its exact native history step
+        // exists. Keep receipts belonging to other retained canvases.
+        st.saved_selections.remove(index);
+        let canvas = st.canvas.as_deref();
+        st.saved_selection_steps.retain(|s| s.canvas != owner || canvas.is_some_and(|c| c.keeps_step(s.step)));
+        if st.saved_selection_steps.len() >= MOST_SAVED_SELECTION_STEPS {
+            st.saved_selection_steps.remove(0);
         }
+        st.saved_selection_steps.push(SavedSelectionStep { canvas: owner, step, index, saved });
         st.revision += 1;
         self.shared.frame(st);
     }
@@ -650,7 +715,7 @@ impl CanvasSession {
         max_height: u32,
     ) -> Option<crate::layers::ThumbnailImage> {
         let st = self.shared.lock();
-        let m = st.saved_selections.get(index as usize)?;
+        let m = &st.saved_selections.get(index as usize)?.mask;
         let (w, h) = (m.width.max(1) as f32, m.height.max(1) as f32);
         let scale = (max_width.max(1) as f32 / w).min(max_height.max(1) as f32 / h);
         let (tw, th) = (((w * scale).round() as u32).max(1), ((h * scale).round() as u32).max(1));
