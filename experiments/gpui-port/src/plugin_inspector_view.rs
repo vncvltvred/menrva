@@ -231,6 +231,7 @@ pub enum Disabled {
     AmbiguousAction,
     ManifestUnqualified,
     ContextualPlace,
+    NoRegisteredTarget,
     NoArtwork,
     EditorOpen,
     InputOwned,
@@ -251,6 +252,7 @@ impl Disabled {
             Self::AmbiguousAction => "Ambiguous action identity",
             Self::ManifestUnqualified => "Named manifest/card action; exact registration receipt unavailable here",
             Self::ContextualPlace => "Requires its actual layer/frame/pen/canvas owner",
+            Self::NoRegisteredTarget => "App action or missing command target · unavailable here",
             Self::NoArtwork => "No artwork open",
             Self::EditorOpen => "Artwork editor owns input",
             Self::InputOwned => "Canvas input or another command owns the action",
@@ -594,6 +596,11 @@ fn qualify<Owner: Copy>(
     // including current layer/frame or pen position, not guessed inputs.
     if action.description.place != Place::Card {
         return Err(Disabled::ContextualPlace);
+    }
+    // Core uses a zero target identity for App or Missing; the worker
+    // admits only actual nonzero plugin command registrations.
+    if registration.command == 0 {
+        return Err(Disabled::NoRegisteredTarget);
     }
     if !context.document_open {
         return Err(Disabled::NoArtwork);
@@ -2386,6 +2393,52 @@ mod tests {
         assert!(app.selected.is_none() && app.rows.is_empty());
         assert_eq!(app.commands.len(), 1);
         assert!(app.controls().iter().all(|c| c.label_key != "plugin-inspector.registered-action"));
+        Ok(())
+    }
+
+    #[test]
+    fn zero_target_card_is_readable_but_cannot_issue_or_redeem_an_action_ticket() -> Result<(), Error> {
+        let mut raw = input();
+        let zero = action("art.alpha", "zero", "App or missing target", Place::Card);
+        let registration = Registration { menu: 17, command: 0 };
+        raw.plugins.iter_mut().find(|p| p.id == "art.alpha").ok_or(Error::Missing)?.actions.push(zero.clone());
+        raw.live.push(LiveAction { description: zero.clone(), evidence: Evidence::Registered(registration) });
+        let inventory = Inventory::from_readout(raw)?;
+        let plugin = inventory.plugin("art.alpha").ok_or(Error::Missing)?;
+        assert!(plugin.actions.iter().any(|a| a.description == zero && a.route == Route::Registered(registration)));
+
+        let mut gate = Gate::default();
+        let mut state = actions_state();
+        let view = gate.project(&inventory, &mut state, projection()?, &host())?;
+        let row = view.actions.iter().find(|a| a.description == zero).ok_or(Error::Missing)?;
+        assert_eq!(row.route, Route::Registered(registration));
+        assert_eq!(row.ticket, Err(Disabled::NoRegisteredTarget));
+        let id = view.action_id(row);
+        assert!(!view.controls().iter().any(|c| c.id == id));
+        assert_eq!(view.activate(id, Origin::Pointer), Err(Error::Hidden));
+        assert_eq!(view.request_focus(id, Origin::Pointer), Err(Error::Hidden));
+
+        // A malformed internal ticket must also fail the same requalification.
+        let rejected = Ticket {
+            stamp: view.stamp,
+            identity: ActionIdentity {
+                plugin: plugin.info.id.clone(),
+                version: plugin.info.version.clone(),
+                description: zero,
+                registration,
+            },
+        };
+        assert!(matches!(
+            gate.admit(rejected, &inventory, ctx(), &host()),
+            Err(Error::Disabled(Disabled::NoRegisteredTarget))
+        ));
+        assert!(matches!(gate.admit(ticket(&view)?, &inventory, ctx(), &host()), Err(Error::Stale)));
+
+        let fresh = gate.project(&inventory, &mut state, projection()?, &host())?;
+        let valid = ticket(&fresh)?;
+        let accepted = gate.admit(valid.clone(), &inventory, ctx(), &host())?;
+        assert_eq!(accepted.identity().registration, Registration { menu: 11, command: 12 });
+        assert!(matches!(gate.admit(valid, &inventory, ctx(), &host()), Err(Error::Stale)));
         Ok(())
     }
 
