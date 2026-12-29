@@ -453,10 +453,6 @@ mod timing {
             self.due = None;
         }
 
-        fn wake(&mut self, delay: Duration) -> Turn {
-            Turn::Wake { after: delay, redraw: self.reading() && std::mem::take(&mut self.redraw) }
-        }
-
         // Only a later timestamp permits a due tick ahead of a newly read
         // sample. An earlier lift, exact tie or cancellation always wins.
         fn tick(&self, cmd: Option<Command>) -> Option<f64> {
@@ -476,18 +472,33 @@ mod timing {
             }
         }
 
-        fn wait(&mut self) -> Turn {
+        fn wait(&self) -> Duration {
             let delay = self
                 .due
                 .and_then(|ms| Duration::try_from_secs_f64(ms / 1000.).ok())
                 .map(|due| due.max(self.tick_after).saturating_sub(self.last).min(CHECK))
                 .unwrap_or(CHECK);
             // A positive sub-nanosecond remainder can round down to zero.
-            self.wake(delay.max(Duration::from_nanos(1)))
+            delay.max(Duration::from_nanos(1))
         }
     }
 
     impl Transfer {
+        // Polling a worker reply returns its queue credit even in the middle
+        // of a drain. Read can also mean the old owner still owes CancelAll.
+        // A later unsubmitted sample is still in Transfer custody. It must
+        // not delay the redraw of a fully handled, earlier due tick.
+        pub(super) fn draw_allowed(&self) -> bool {
+            self.timing.reading()
+                && self.worker.is_none()
+                && self.sent.is_none()
+                && (self.stopping.is_none() || self.finished() == Ok(None))
+        }
+
+        fn wake(&mut self, after: Duration) -> Turn {
+            Turn::Wake { after, redraw: self.draw_allowed() && std::mem::take(&mut self.timing.redraw) }
+        }
+
         pub(super) fn begin(&mut self, key: Attachment, elapsed: Duration, busy: bool) -> Result<bool, Reject> {
             self.check(key)?;
             if busy || self.worker.is_some() || self.sent.is_some() {
@@ -533,11 +544,7 @@ mod timing {
             {
                 self.stop(Stop::PendingDeadline);
             }
-            self.timing.wake(if matches!(step, WorkerStep::Retry | WorkerStep::Retiring) {
-                CHECK
-            } else {
-                Duration::ZERO
-            })
+            self.wake(if matches!(step, WorkerStep::Retry | WorkerStep::Retiring) { CHECK } else { Duration::ZERO })
         }
 
         pub(super) fn turn<J: Send + 'static, D: Send + 'static>(
@@ -551,7 +558,7 @@ mod timing {
             }
             if matches!(poll, Poll::More) {
                 // Unread earlier events may include a release.
-                return Ok(self.timing.wake(CHECK));
+                return Ok(self.wake(CHECK));
             }
             if self.timing.reading() {
                 let tick = self.timing.tick(self.command);
@@ -567,7 +574,7 @@ mod timing {
                     let step = self.issue(item, worker)?;
                     return Ok(self.contact(step));
                 } else {
-                    return Ok(self.timing.wait());
+                    return Ok(self.wake(self.timing.wait()));
                 }
             }
             let ticket = worker.ticket();
@@ -591,7 +598,7 @@ mod timing {
                     if matches!(self.timing.phase, Phase::Tick(_)) {
                         self.timing.phase = Phase::Read;
                     }
-                    Ok(self.timing.wake(CHECK))
+                    Ok(self.wake(CHECK))
                 }
                 Err(_) => self.fault(Reject::Faulted),
             }
@@ -662,7 +669,7 @@ mod timing {
             } else {
                 self.timing.phase = phase;
             }
-            Ok(self.timing.wake(delay))
+            Ok(self.wake(delay))
         }
     }
 
@@ -698,17 +705,16 @@ mod timing {
         #[test]
         fn wait_uses_a_real_deadline_and_bounds_both_idle_and_repeat() {
             let mut timing = Timing { last: Duration::from_millis(200), ..Timing::default() };
-            let wait = |after| Turn::Wake { after, redraw: false };
             assert_eq!(timing.tick(None), None);
-            assert_eq!(timing.wait(), wait(CHECK));
+            assert_eq!(timing.wait(), CHECK);
             timing.due = Some(202.5);
             assert_eq!(timing.tick(None), None);
-            assert_eq!(timing.wait(), wait(Duration::from_micros(2500)));
+            assert_eq!(timing.wait(), Duration::from_micros(2500));
             timing.last = Duration::from_millis(204);
             assert_eq!(timing.tick(None), Some(204.));
             timing.tick_after = timing.last + CHECK;
             assert_eq!(timing.tick(None), None);
-            assert_eq!(timing.wait(), wait(CHECK));
+            assert_eq!(timing.wait(), CHECK);
         }
     }
 }
@@ -1050,6 +1056,16 @@ mod window {
             Ok(result)
         }
 
+        /// Check before taking an ordinary queued draw in the input_turn
+        /// path. Keep it queued across partial drains and pending cancellation.
+        /// This says nothing about GPU readiness or native frame identity.
+        #[cfg(feature = "core-adapter")]
+        pub fn can_submit_draw(&self, key: Attachment) -> Result<bool, Reject> {
+            let t = self.transfer.as_ref().ok_or(Reject::Detached)?;
+            t.check(key)?;
+            Ok(t.draw_allowed())
+        }
+
         /// Opt-in connected path. This replaces manual pump / issue_input /
         /// complete_input calls. Call at most once per foreground turn, with
         /// Driver's monotonic elapsed clock. After retire pass None for live.
@@ -1335,6 +1351,25 @@ mod tests {
         assert_eq!(t.unstarted(item.receipt, Refusal::Full, &wrong), Err(Reject::Faulted));
         assert_eq!(t.stopping, Some(Stop::DeliveryLost));
         assert_eq!(t.finished(), Ok(Some(t.binding.token)));
+    }
+
+    #[cfg(feature = "core-adapter")]
+    #[test]
+    fn offered_contacts_and_pending_cancellation_hold_the_draw_slot() {
+        let (mut t, _, _, [down, ..]) = setup();
+        assert!(t.draw_allowed());
+        let first = event(&mut t, down);
+        assert!(!t.draw_allowed());
+        t.stop(Stop::Blur);
+        t.settle(first.receipt, Ok(())).unwrap();
+        assert!(!t.draw_allowed());
+        let cancel = submit(t.offer().unwrap());
+        assert_eq!(cancel.request, Request::Contact(Command::CancelAll));
+        assert!(!t.draw_allowed());
+        t.settle(cancel.receipt, Ok(())).unwrap();
+        assert!(t.draw_allowed());
+        t.stop(Stop::Close);
+        assert!(!t.draw_allowed());
     }
 
     #[test]
