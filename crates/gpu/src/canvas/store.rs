@@ -169,18 +169,22 @@ impl Pipelines {
     }
 }
 
+/// The exact oil store module shared by the production pipeline and shader qualification.
+pub(crate) fn oil_store_source() -> String {
+    let base = include_str!("../shaders/store.wgsl");
+    let entry = "@fragment\nfn fs_height(i: HeightOut) -> @location(0) vec4<f32> {";
+    assert_eq!(base.matches(entry).count(), 1, "oil height sampler declaration changed");
+    base.replacen(entry, "fn height_sample(i: HeightOut) -> vec4<f32> {", 1)
+        + include_str!("../shaders/oil_relief_probe.wgsl")
+}
+
 impl Pipelines {
     fn oil_store(&self, device: &wgpu::Device) -> &OilPipelines {
         let store = self.store(device);
         store.oil.get_or_init(|| {
             // Compile the independently proven exact shader variation only when oil is actually
             // selected. Existing STORE_LIT shader/module and old render paths remain unchanged.
-            let base = include_str!("../shaders/store.wgsl");
-            let source = base.replacen(
-                "@fragment\nfn fs_height(i: HeightOut) -> @location(0) vec4<f32> {",
-                "fn height_sample(i: HeightOut) -> vec4<f32> {",
-                1,
-            ) + include_str!("../shaders/oil_relief_probe.wgsl");
+            let source = oil_store_source();
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("oil relief store"),
                 source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -808,11 +812,7 @@ mod oil_relief_probe {
 
         // Original production shader stays untouched. Adapt exact entry declaration ONLY
         // in this experimental GPU compilation to share its actual coverage sampler.
-        let original = include_str!("../shaders/store.wgsl");
-        let old = "@fragment\nfn fs_height(i: HeightOut) -> @location(0) vec4<f32> {";
-        assert_eq!(original.matches(old).count(), 1);
-        let source = original.replacen(old, "fn height_sample(i: HeightOut) -> vec4<f32> {", 1)
-            + include_str!("../shaders/oil_relief_probe.wgsl");
+        let source = oil_store_source();
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("experimental oil amount and relief"),
             source: wgpu::ShaderSource::Wgsl(source.into()),

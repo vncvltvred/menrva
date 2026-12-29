@@ -67,6 +67,8 @@ pub(crate) use rule_check::RuleCheck;
 pub use rule_check::RuleFault;
 pub(crate) use rule_ways_check::rule_ways_right;
 pub use second_waits::{SecondWaited, WaitsFault};
+#[cfg(all(test, not(target_vendor = "apple")))]
+pub(crate) use store::oil_store_source;
 pub use store::{LayerStore, STORE_LIT, STORE_OIL_RELIEF};
 pub(crate) use window_check::WindowCheck;
 pub use window_check::{WindowFault, WindowStep, Windows};
