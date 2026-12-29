@@ -78,7 +78,9 @@ class MiniMeasured32Test {
     @Test
     fun gradientAddPutsTheNewGradientFirst() {
         val adjust = File("$dir/MiniAdjust.kt").readText()
-        assertTrue(adjust.contains("val i = vm.gradients.addFirst()\n                        session.adjustmentGradient(i)"))
+        assertTrue(adjust.lineSequence().map { it.trim() }.zipWithNext().any { (add, select) ->
+            add == "val i = vm.gradients.addFirst()" && select == "session.adjustmentGradient(i)"
+        })
         assertFalse(adjust.contains("addAfter("))
         // the tablet's Add still goes after the chosen one
         val tablet = File("../../../android/app/src/main/java/hex/vncvltvred/menrva/canvas/CanvasViewModel.kt").readText()

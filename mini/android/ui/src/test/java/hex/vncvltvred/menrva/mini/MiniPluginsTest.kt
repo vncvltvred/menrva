@@ -359,7 +359,9 @@ class MiniPluginsTest {
         assertTrue(open.contains("runPluginAction(it)\n            return"))
         // the current brush's tap goes that way; nothing opens the studio past it
         val brushes = File("$dir/MiniBrushes.kt").readText()
-        assertTrue(brushes.contains("if (on) vm.openStudio() else vm.selectBrush(b.id)"))
+        val library = brushes.substringAfter("private fun LibraryPage(", "").substringBefore("\n}\n", "")
+        // A refresh can change the active brush between composition and the tap.
+        assertTrue(library.contains("if (session.currentBrush().id == b.id) vm.openStudio() else vm.selectBrush(b.id)"))
         val elsewhere = File(dir).listFiles()!!.filter { it.name.endsWith(".kt") }.sumOf { Regex("open\\(Panel\\.Studio\\)").findAll(it.readText()).count() }
         assertEquals(1, elsewhere)
     }
