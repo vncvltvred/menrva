@@ -1,0 +1,1159 @@
+//! Discrete, owner-admitted layer properties. No live document preview;
+//! a purposeful gesture consumes at most one ticket from its actual
+//! presented snapshot. Rename input remains the separate text-editor host.
+
+use crate::{
+    layer_inspector_view::{Disabled, Ticket},
+    layers_panel as flat, model_layers_panel as model,
+};
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    NoCurrentRow,
+    Missing,
+    WrongSelection,
+    Stale,
+    InvalidValue,
+    EmptyName,
+    NameTooLong,
+    ControlCharacter,
+    NoChange,
+    Cancelled,
+    AlreadySubmitted,
+    NoGesture,
+    GeometryChanged,
+    Outside,
+    Admission(Disabled),
+}
+
+impl Refusal {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::NoCurrentRow => "Select a visible layer first",
+            Self::Missing => "The row is no longer shown",
+            Self::WrongSelection => "The selected layer changed",
+            Self::Stale => "The document or material changed",
+            Self::InvalidValue => "Choose a value between 0 and 100",
+            Self::EmptyName => "Enter a layer name",
+            Self::NameTooLong => "Layer names support up to 256 characters",
+            Self::ControlCharacter => "Layer names cannot contain control characters here",
+            Self::NoChange => "Already at this value",
+            Self::Cancelled => "The edit was cancelled",
+            Self::AlreadySubmitted => "Wait for the document to refresh",
+            Self::NoGesture => "No active opacity gesture",
+            Self::GeometryChanged => "The opacity control moved; try again",
+            Self::Outside => "Release inside the opacity track",
+            Self::Admission(reason) => reason.reason(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Percent(u8);
+
+impl Percent {
+    pub const ALL_MIN: Self = Self(0);
+    pub const ALL_MAX: Self = Self(100);
+
+    pub fn new(value: u8) -> Result<Self, Refusal> {
+        if value <= 100 { Ok(Self(value)) } else { Err(Refusal::InvalidValue) }
+    }
+
+    pub fn value(self) -> u8 {
+        self.0
+    }
+
+    pub fn opacity(self) -> f32 {
+        f32::from(self.0) / 100.0
+    }
+
+    fn from_opacity(value: f32) -> Result<Self, Refusal> {
+        if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+            return Err(Refusal::InvalidValue);
+        }
+        Self::new((value * 100.0).round() as u8)
+    }
+
+    fn shifted(self, by: i8) -> Result<Self, Refusal> {
+        let after = (i16::from(self.0) + i16::from(by)).clamp(0, 100) as u8;
+        Self::new(after)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrackBounds {
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl TrackBounds {
+    fn valid(self) -> bool {
+        [self.left, self.top, self.width, self.height].into_iter().all(f32::is_finite)
+            && self.width >= 1.0
+            && self.height >= 1.0
+    }
+
+    pub fn value_at(self, x: f32, y: f32) -> Result<Percent, Refusal> {
+        if !self.valid() || !x.is_finite() || !y.is_finite() {
+            return Err(Refusal::InvalidValue);
+        }
+        // Convert before arithmetic so extreme finite F32 coordinates cannot overflow.
+        let horizontal = (f64::from(x) - f64::from(self.left)) / f64::from(self.width);
+        let vertical = (f64::from(y) - f64::from(self.top)) / f64::from(self.height);
+        if !(0.0..=1.0).contains(&horizontal) || !(0.0..=1.0).contains(&vertical) {
+            return Err(Refusal::Outside);
+        }
+        Percent::new((horizontal * 100.0).round() as u8)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    Artwork {
+        key: flat::RowKey,
+        generation: flat::SnapshotKey,
+    },
+    /// The displayed witness is not a substitute for the private model
+    /// stamp: every bank ticket contains that exact original stamp.
+    Material {
+        key: model::RowKey,
+        scope: model::Scope,
+        revision: u64,
+    },
+}
+impl Target {
+    pub fn element_id(self) -> String {
+        match self {
+            Self::Artwork { key, .. } => key.element_id(),
+            Self::Material { key, .. } => key.element_id(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlendChoice {
+    pub id: u32,
+    pub label: String,
+    pub selected: bool,
+    pub disabled: Option<Refusal>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PropertyAction {
+    Opacity(Percent),
+    Blend(u32),
+}
+
+struct Bank {
+    // Exact immutable-snapshot tickets, not a second document. Only one
+    // ticket across this property surface can be used.
+    opacity: Vec<Option<Ticket>>,
+    blends: BTreeMap<u32, Ticket>,
+    current_opacity: f32,
+    current_blend: u32,
+    opacity_error: Option<Refusal>,
+    blend_errors: BTreeMap<u32, Refusal>,
+    gesture: Option<TrackBounds>,
+    state: BankState,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BankState {
+    Ready,
+    Cancelled,
+    Submitted,
+}
+
+impl Bank {
+    fn available(&self) -> Result<(), Refusal> {
+        match self.state {
+            BankState::Ready => Ok(()),
+            BankState::Cancelled => Err(Refusal::Cancelled),
+            BankState::Submitted => Err(Refusal::AlreadySubmitted),
+        }
+    }
+    fn finish(&mut self, ticket: Ticket) -> Ticket {
+        self.state = BankState::Submitted;
+        self.gesture = None;
+        self.opacity.clear();
+        self.blends.clear();
+        ticket
+    }
+    fn opacity(&mut self, value: Percent) -> Result<Ticket, Refusal> {
+        self.available()?;
+        if let Some(refused) = self.opacity_error {
+            return Err(refused);
+        }
+        if self.current_opacity == value.opacity() {
+            return Err(Refusal::NoChange);
+        }
+        let ticket =
+            self.opacity.get_mut(usize::from(value.value())).and_then(Option::take).ok_or(Refusal::InvalidValue)?;
+        Ok(self.finish(ticket))
+    }
+    fn blend(&mut self, id: u32) -> Result<Ticket, Refusal> {
+        self.available()?;
+        if let Some(reason) = self.blend_errors.get(&id) {
+            return Err(*reason);
+        }
+        if id == self.current_blend {
+            return Err(Refusal::NoChange);
+        }
+        let ticket = self.blends.remove(&id).ok_or(Refusal::InvalidValue)?;
+        Ok(self.finish(ticket))
+    }
+    fn cancel(&mut self) {
+        if self.state == BankState::Ready {
+            self.state = BankState::Cancelled;
+            self.gesture = None;
+            self.opacity.clear();
+            self.blends.clear();
+        }
+    }
+}
+
+/// Clone to the native owner for cancellation on focus/selection changes.
+/// Clones share the same one-commit bank, not a live session.
+#[derive(Clone)]
+pub struct EditHandle(Rc<RefCell<Bank>>);
+impl EditHandle {
+    pub fn cancel(&self) {
+        self.0.borrow_mut().cancel();
+    }
+    pub fn cancel_gesture(&self) {
+        self.0.borrow_mut().gesture = None;
+    }
+
+    /// Pointer-down is only a local gesture receipt; no core mutation.
+    pub fn begin_opacity(&self, bounds: TrackBounds, x: f32, y: f32) -> Result<(), Refusal> {
+        let mut bank = self.0.borrow_mut();
+        bank.available()?;
+        if let Some(reason) = bank.opacity_error {
+            return Err(reason);
+        }
+        bank.gesture = None;
+        bounds.value_at(x, y)?;
+        bank.gesture = Some(bounds);
+        Ok(())
+    }
+    pub fn release_opacity(&self, bounds: TrackBounds, x: f32, y: f32) -> Result<Ticket, Refusal> {
+        let mut bank = self.0.borrow_mut();
+        bank.available()?;
+        let start = bank.gesture.take().ok_or(Refusal::NoGesture)?;
+        if start != bounds {
+            return Err(Refusal::GeometryChanged);
+        }
+        let value = bounds.value_at(x, y)?;
+        bank.opacity(value)
+    }
+    pub fn set_percent(&self, value: Percent) -> Result<Ticket, Refusal> {
+        let mut bank = self.0.borrow_mut();
+        bank.gesture = None;
+        bank.opacity(value)
+    }
+    pub fn step(&self, by: i8) -> Result<Ticket, Refusal> {
+        let mut bank = self.0.borrow_mut();
+        bank.available()?;
+        bank.gesture = None;
+        let value = Percent::from_opacity(bank.current_opacity)?.shifted(by)?;
+        bank.opacity(value)
+    }
+    pub fn choose_blend(&self, id: u32) -> Result<Ticket, Refusal> {
+        let mut bank = self.0.borrow_mut();
+        bank.gesture = None;
+        bank.blend(id)
+    }
+}
+
+/// Use before mounting the expanded property surface beside its layer
+/// list. Remove only the replaced inline property controls on that exact
+/// scoped row, so the same user gesture never has two independent UI paths.
+pub fn suppress_inline_properties(view: &mut crate::layer_inspector_view::ViewPlan, target: Target) -> usize {
+    fn visit(block: &mut crate::layer_inspector_view::Block, owner: &str) -> usize {
+        let mut removed = 0;
+        if block.id.ends_with(owner) {
+            let before = block.controls.len();
+            block.controls.retain(|control| {
+                !["-rename", "-opacity-down", "-opacity-up", "-blend-prev", "-blend-next"]
+                    .iter()
+                    .any(|suffix| control.id.ends_with(suffix))
+            });
+            removed += before - block.controls.len();
+        }
+        removed + block.children.iter_mut().map(|child| visit(child, owner)).sum::<usize>()
+    }
+    let owner = format!("-{}", target.element_id());
+    view.blocks.iter_mut().map(|block| visit(block, &owner)).sum()
+}
+
+pub struct PropertyPlan {
+    pub id: String,
+    pub target: Target,
+    pub name: String,
+    pub opacity: f32,
+    pub opacity_disabled: Option<Refusal>,
+    pub blend: Option<String>,
+    pub blend_choices: Vec<BlendChoice>,
+    pub rename_disabled: Option<Refusal>,
+    pub handle: EditHandle,
+}
+
+impl PropertyPlan {
+    /// Exact 2D generation/selection check on owner publications. A change
+    /// permanently retires the bank; the caller must build a new plan.
+    pub fn follow_artwork(&self, snap: &flat::Snapshot) -> bool {
+        let same = match self.target {
+            Target::Artwork { key, generation } => {
+                generation == snap.key() && snap.rows().any(|row| row.key == key && row.data.current)
+            }
+            _ => false,
+        };
+        if !same {
+            self.handle.cancel();
+        }
+        same
+    }
+
+    /// Model scope + selection readback for UI cancellation only. It is
+    /// not an epoch receipt; the sealed bank tickets still qualify against
+    /// the private model stamp on execution. Cancel unconditionally when
+    /// the host invalidates/replaces the snapshot, even on identical data.
+    pub fn follow_material(&self, snap: &model::Snapshot) -> bool {
+        let same = match self.target {
+            Target::Material { key, scope, revision } if scope == snap.scope() && revision == snap.revision() => {
+                snap.materials().find(|part| part.active).and_then(|part| snap.rows(part.key).ok()).is_some_and(
+                    |mut rows| {
+                        rows.any(|row| {
+                            row.key == key
+                                && row.layer.current
+                                && row.layer.name == self.name
+                                && row.layer.opacity == self.opacity
+                                && row.layer.blend == self.handle.0.borrow().current_blend
+                        })
+                    },
+                )
+            }
+            _ => false,
+        };
+        if !same {
+            self.handle.cancel();
+        }
+        same
+    }
+}
+
+fn plan(
+    namespace: &str,
+    target: Target,
+    data: &flat::LayerRow,
+    modes: &[flat::BlendChoice],
+    rename_disabled: Option<Refusal>,
+    mut request: impl FnMut(PropertyAction) -> Result<Ticket, Refusal>,
+) -> PropertyPlan {
+    let mut opacity: Vec<Option<Ticket>> = std::iter::repeat_with(|| None).take(101).collect();
+    let mut opacity_error = Percent::from_opacity(data.opacity).err();
+    if opacity_error.is_none() {
+        // A bounded 101-choice ticket bank avoids 101 core calls: these
+        // are just values carrying the original exact scope and epoch.
+        for raw in 0..=100 {
+            let value = Percent(raw);
+            if data.opacity == value.opacity() {
+                continue;
+            }
+            match request(PropertyAction::Opacity(value)) {
+                Ok(ticket) => {
+                    if let Some(slot) = opacity.get_mut(usize::from(raw)) {
+                        *slot = Some(ticket);
+                    }
+                }
+                Err(refused) => {
+                    opacity_error = Some(refused);
+                    opacity.clear();
+                    break;
+                }
+            }
+        }
+    }
+    let mut blends = BTreeMap::new();
+    let mut blend_errors = BTreeMap::new();
+    let mut blend_choices = Vec::with_capacity(modes.len());
+    for mode in modes {
+        let selected = data.blend == mode.id;
+        let disabled = if selected {
+            Some(Refusal::NoChange)
+        } else {
+            match request(PropertyAction::Blend(mode.id)) {
+                Ok(ticket) => {
+                    blends.insert(mode.id, ticket);
+                    None
+                }
+                Err(refused) => {
+                    blend_errors.insert(mode.id, refused);
+                    Some(refused)
+                }
+            }
+        };
+        blend_choices.push(BlendChoice { id: mode.id, label: mode.label.clone(), selected, disabled });
+    }
+    let blend = modes.iter().find(|mode| mode.id == data.blend).map(|mode| mode.label.clone());
+    let handle = EditHandle(Rc::new(RefCell::new(Bank {
+        opacity,
+        blends,
+        current_opacity: data.opacity,
+        current_blend: data.blend,
+        opacity_error,
+        blend_errors,
+        gesture: None,
+        state: BankState::Ready,
+    })));
+    PropertyPlan {
+        id: format!("{namespace}-properties-{}", target.element_id()),
+        target,
+        name: data.name.clone(),
+        opacity: data.opacity,
+        opacity_disabled: opacity_error,
+        blend,
+        blend_choices,
+        rename_disabled,
+        handle,
+    }
+}
+
+pub fn artwork(namespace: &str, snap: &flat::Snapshot) -> Result<PropertyPlan, Refusal> {
+    let row = snap.rows().find(|row| row.data.current).ok_or(Refusal::NoCurrentRow)?;
+    let target = Target::Artwork { key: row.key, generation: snap.key() };
+    let rename_disabled = snap
+        .row_enabled(row.key, &flat::RowAction::Rename("New name".into()))
+        .err()
+        .map(|reason| Refusal::Admission(Disabled::Artwork(reason)));
+    Ok(plan(namespace, target, row.data, snap.blend_choices(), rename_disabled, |action| {
+        let action = match action {
+            PropertyAction::Opacity(value) => flat::RowAction::Opacity(value.opacity()),
+            PropertyAction::Blend(mode) => flat::RowAction::Blend(mode),
+        };
+        snap.row_request(row.key, action)
+            .map(Ticket::Artwork)
+            .map_err(|reason| Refusal::Admission(Disabled::Artwork(reason)))
+    }))
+}
+
+pub fn material(namespace: &str, snap: &model::Snapshot) -> Result<PropertyPlan, Refusal> {
+    let owner = snap.materials().find(|part| part.active).ok_or(Refusal::NoCurrentRow)?.key;
+    let row = snap
+        .rows(owner)
+        .map_err(|reason| Refusal::Admission(Disabled::Material(reason)))?
+        .find(|row| row.layer.current)
+        .ok_or(Refusal::NoCurrentRow)?;
+    let target = Target::Material { key: row.key, scope: snap.scope(), revision: snap.revision() };
+    let rename_disabled = snap
+        .row_enabled(row.key, &model::RowAction::Rename("New name".into()))
+        .err()
+        .map(|reason| Refusal::Admission(Disabled::Material(reason)));
+    Ok(plan(namespace, target, row.layer, snap.blends(), rename_disabled, |action| {
+        let action = match action {
+            PropertyAction::Opacity(value) => model::RowAction::Opacity(value.opacity()),
+            PropertyAction::Blend(mode) => model::RowAction::Blend(mode),
+        };
+        snap.row_request(row.key, action)
+            .map(Ticket::Material)
+            .map_err(|reason| Refusal::Admission(Disabled::Material(reason)))
+    }))
+}
+
+fn checked_name(value: &str, before: &str) -> Result<String, Refusal> {
+    let name = value.trim();
+    if name.is_empty() {
+        return Err(Refusal::EmptyName);
+    }
+    if name.chars().count() > 256 {
+        return Err(Refusal::NameTooLong);
+    }
+    if name.chars().any(char::is_control) {
+        return Err(Refusal::ControlCharacter);
+    }
+    if name == before {
+        return Err(Refusal::NoChange);
+    }
+    Ok(name.to_owned())
+}
+
+/// Asynchronous 2D editor offer: the exact public snapshot key is
+/// checked at completion; no finished text means no core mutation.
+pub struct ArtworkRename {
+    target: flat::RowKey,
+    stamp: flat::SnapshotKey,
+    initial: String,
+}
+impl ArtworkRename {
+    pub fn begin(snap: &flat::Snapshot, key: flat::RowKey) -> Result<Self, Refusal> {
+        let row = snap.rows().find(|row| row.key == key).ok_or(Refusal::Missing)?;
+        if !row.data.current {
+            return Err(Refusal::WrongSelection);
+        }
+        snap.row_enabled(key, &flat::RowAction::Rename("New name".into()))
+            .map_err(|reason| Refusal::Admission(Disabled::Artwork(reason)))?;
+        Ok(Self { target: key, stamp: snap.key(), initial: row.data.name.clone() })
+    }
+    pub fn initial(&self) -> &str {
+        &self.initial
+    }
+    pub fn commit(self, snap: &flat::Snapshot, text: &str) -> Result<Ticket, Refusal> {
+        if snap.key() != self.stamp {
+            return Err(Refusal::Stale);
+        }
+        let row = snap.rows().find(|row| row.key == self.target).ok_or(Refusal::Missing)?;
+        if !row.data.current || row.data.name != self.initial {
+            return Err(Refusal::WrongSelection);
+        }
+        let name = checked_name(text, &self.initial)?;
+        snap.row_request(self.target, flat::RowAction::Rename(name))
+            .map(Ticket::Artwork)
+            .map_err(|reason| Refusal::Admission(Disabled::Artwork(reason)))
+    }
+    pub fn cancel(self) {}
+}
+
+/// No public model snapshot stamp accessor exists. A model rename
+/// borrows the exact original snapshot, never reconstructs authority from
+/// revision and local ID. An asynchronous host must keep this exact
+/// immutable snapshot lease alive or await an explicit stamp API.
+pub struct MaterialRename<'s> {
+    snap: &'s model::Snapshot,
+    target: model::RowKey,
+    initial: String,
+}
+impl<'s> MaterialRename<'s> {
+    pub fn begin(snap: &'s model::Snapshot, key: model::RowKey) -> Result<Self, Refusal> {
+        let owner = snap.materials().find(|part| part.active).ok_or(Refusal::NoCurrentRow)?.key;
+        let row = snap
+            .rows(owner)
+            .map_err(|reason| Refusal::Admission(Disabled::Material(reason)))?
+            .find(|row| row.key == key)
+            .ok_or(Refusal::Missing)?;
+        if !row.layer.current {
+            return Err(Refusal::WrongSelection);
+        }
+        snap.row_enabled(key, &model::RowAction::Rename("New name".into()))
+            .map_err(|reason| Refusal::Admission(Disabled::Material(reason)))?;
+        Ok(Self { snap, target: key, initial: row.layer.name.clone() })
+    }
+    pub fn initial(&self) -> &str {
+        &self.initial
+    }
+    pub fn commit(self, text: &str) -> Result<Ticket, Refusal> {
+        let name = checked_name(text, &self.initial)?;
+        self.snap
+            .row_request(self.target, model::RowAction::Rename(name))
+            .map(Ticket::Material)
+            .map_err(|reason| Refusal::Admission(Disabled::Material(reason)))
+    }
+    pub fn cancel(self) {}
+}
+
+pub mod native {
+    use super::*;
+    use crate::layer_inspector_view::{Tokens, native::Dispatch};
+    use gpui::{
+        AccessibleAction, AnyElement, App, Bounds, Div, MouseButton, Pixels, Role, Stateful, Window, canvas, div, fill,
+        point, prelude::*, px, rgb, size,
+    };
+
+    fn read_bounds(bounds: Bounds<Pixels>) -> TrackBounds {
+        TrackBounds {
+            left: bounds.origin.x.as_f32(),
+            top: bounds.origin.y.as_f32(),
+            width: bounds.size.width.as_f32(),
+            height: bounds.size.height.as_f32(),
+        }
+    }
+
+    fn dispatch_result(result: Result<Ticket, Refusal>, dispatch: &Dispatch, window: &mut Window, cx: &mut App) {
+        if let Ok(ticket) = result {
+            dispatch(ticket, window, cx);
+        }
+    }
+
+    fn opacity_track(plan: &PropertyPlan, tokens: Tokens, dispatch: Dispatch) -> Stateful<Div> {
+        let id = format!("{}-opacity-track", plan.id);
+        let enabled = plan.opacity_disabled.is_none();
+        let value = if plan.opacity.is_finite() { plan.opacity.clamp(0.0, 1.0) } else { 0.0 };
+        let mut element = div()
+            .id(id.clone())
+            .accessibility_id(id)
+            .role(if enabled { Role::Slider } else { Role::Group })
+            .aria_label("Layer opacity")
+            .aria_numeric_value(f64::from(value) * 100.0)
+            .aria_min_numeric_value(0.0)
+            .aria_max_numeric_value(100.0)
+            .aria_numeric_value_step(1.0)
+            .min_h(px(44.0))
+            .w_full()
+            .border_1()
+            .border_color(rgb(tokens.edge))
+            .bg(rgb(tokens.button));
+        let bounds = Rc::new(RefCell::new(None));
+        let painted = Rc::clone(&bounds);
+        // Actual measured layout bounds; paint only the committed value,
+        // never simulate a live adjustment or canvas preview.
+        let bar = canvas(
+            move |bounds, _, _| {
+                *painted.borrow_mut() = Some(read_bounds(bounds));
+            },
+            move |bounds, (), window, _| {
+                if !read_bounds(bounds).valid() {
+                    return;
+                }
+                let h = px(bounds.size.height.as_f32().min(10.0));
+                let y = bounds.origin.y + (bounds.size.height - h) * 0.5;
+                let origin = point(bounds.origin.x, y);
+                window.paint_quad(fill(Bounds::new(origin, size(bounds.size.width, h)), rgb(tokens.edge)));
+                if value > 0.0 {
+                    window.paint_quad(fill(Bounds::new(origin, size(bounds.size.width * value, h)), rgb(tokens.focus)));
+                }
+            },
+        )
+        .w_full()
+        .h(px(44.0));
+        element = element.child(bar);
+        if let Some(refused) = plan.opacity_disabled {
+            return element.aria_description(refused.reason());
+        }
+        let on_down = plan.handle.clone();
+        let down_bounds = Rc::clone(&bounds);
+        let on_up = plan.handle.clone();
+        let up_bounds = Rc::clone(&bounds);
+        let on_out = plan.handle.clone();
+        let key_handle = plan.handle.clone();
+        let key_dispatch = Rc::clone(&dispatch);
+        let up_dispatch = Rc::clone(&dispatch);
+        let increment = plan.handle.clone();
+        let increment_dispatch = Rc::clone(&dispatch);
+        let decrement = plan.handle.clone();
+        let focus = tokens.focus;
+        element
+            .aria_description("Release on track or use arrows for one percentage point; Home and End set limits.")
+            .tab_index(0)
+            .focus_visible(move |style| style.border_color(rgb(focus)))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+                cx.stop_propagation();
+                if !event.modifiers.modified() {
+                    if let Some(bounds) = *down_bounds.borrow() {
+                        let _ = on_down.begin_opacity(bounds, event.position.x.as_f32(), event.position.y.as_f32());
+                    }
+                } else {
+                    on_down.cancel_gesture();
+                }
+            })
+            .on_mouse_up(MouseButton::Left, move |event, window, cx| {
+                cx.stop_propagation();
+                if !event.modifiers.modified() {
+                    if let Some(bounds) = *up_bounds.borrow() {
+                        dispatch_result(
+                            on_up.release_opacity(bounds, event.position.x.as_f32(), event.position.y.as_f32()),
+                            &up_dispatch,
+                            window,
+                            cx,
+                        );
+                    } else {
+                        on_up.cancel_gesture();
+                    }
+                } else {
+                    on_up.cancel_gesture();
+                }
+            })
+            .on_mouse_up_out(MouseButton::Left, move |_, _, _| on_out.cancel_gesture())
+            .on_key_down(move |event, window, cx| {
+                if event.keystroke.modifiers.modified() {
+                    return;
+                }
+                let key = event.keystroke.key.as_str();
+                if !matches!(key, "left" | "right" | "up" | "down" | "home" | "end") {
+                    return;
+                }
+                cx.stop_propagation();
+                window.prevent_default();
+                if event.is_held {
+                    return;
+                }
+                let result = match key {
+                    "left" | "down" => key_handle.step(-1),
+                    "right" | "up" => key_handle.step(1),
+                    "home" => key_handle.set_percent(Percent::ALL_MIN),
+                    "end" => key_handle.set_percent(Percent::ALL_MAX),
+                    _ => return,
+                };
+                dispatch_result(result, &key_dispatch, window, cx);
+            })
+            // Increment/Decrement are real AccessKit actions. No SetValue
+            // parser for ActionData (not reexported by this GPUI surface).
+            .on_a11y_action(AccessibleAction::Increment, move |_, window, cx| {
+                dispatch_result(increment.step(1), &increment_dispatch, window, cx);
+            })
+            .on_a11y_action(AccessibleAction::Decrement, move |_, window, cx| {
+                dispatch_result(decrement.step(-1), &dispatch, window, cx);
+            })
+    }
+
+    fn button(
+        id: String,
+        title: String,
+        disabled: Option<Refusal>,
+        selected: bool,
+        tokens: Tokens,
+        action: impl Fn() -> Result<Ticket, Refusal> + 'static,
+        dispatch: Dispatch,
+    ) -> Stateful<Div> {
+        let mut element = div()
+            .id(id.clone())
+            .accessibility_id(id)
+            .role(if disabled.is_none() { Role::Button } else { Role::Group })
+            .aria_label(title.clone())
+            .aria_selected(selected)
+            .min_h(px(44.0))
+            .min_w(px(44.0))
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(tokens.edge))
+            .bg(rgb(if selected { tokens.selected } else { tokens.button }))
+            .text_sm()
+            .text_color(rgb(if disabled.is_none() { tokens.ink } else { tokens.muted }))
+            .child(title);
+        if let Some(reason) = disabled {
+            element = element.aria_description(reason.reason()).child(div().text_xs().child(reason.reason()));
+        } else {
+            let action = Rc::new(action);
+            let click = Rc::clone(&action);
+            let click_dispatch = Rc::clone(&dispatch);
+            let focus = tokens.focus;
+            element = element
+                .tab_index(0)
+                .focus_visible(move |style| style.border_color(rgb(focus)))
+                .cursor_pointer()
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    dispatch_result(click(), &click_dispatch, window, cx);
+                })
+                .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                    dispatch_result(action(), &dispatch, window, cx);
+                });
+        }
+        element
+    }
+
+    /// The separate N5 editor host supplies a correctly bound element,
+    /// not a callback which guesses the current layer on text submission.
+    /// Retain/cancel the handle on focus, selection, owner or channel
+    /// change. Do not mount the old row +/-/neighbor blend controls at
+    /// the same time as this expanded property editor.
+    pub fn render(
+        plan: &PropertyPlan,
+        tokens: Tokens,
+        rename_editor: Option<AnyElement>,
+        blend_expanded: bool,
+        dispatch: Dispatch,
+    ) -> Stateful<Div> {
+        let mut body = div()
+            .id(plan.id.clone())
+            .accessibility_id(plan.id.clone())
+            .role(Role::Group)
+            .aria_label(format!("Properties: {}", plan.name))
+            .tab_group()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2()
+            .bg(rgb(tokens.surface))
+            .text_color(rgb(tokens.ink))
+            .child(div().text_sm().child(plan.name.clone()));
+        match (plan.rename_disabled, rename_editor) {
+            (None, Some(editor)) => body = body.child(editor),
+            (Some(reason), _) => {
+                body = body.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(tokens.muted))
+                        .child(format!("Rename unavailable: {}", reason.reason())),
+                )
+            }
+            _ => {
+                body = body
+                    .child(div().text_xs().text_color(rgb(tokens.muted)).child("Rename requires the bound text editor"))
+            }
+        }
+        body = body.child(div().text_sm().child(format!("Opacity {:.0}%", plan.opacity * 100.0)));
+        body = body.child(opacity_track(plan, tokens, Rc::clone(&dispatch)));
+        if let Some(reason) = plan.opacity_disabled {
+            body = body.child(div().text_xs().text_color(rgb(tokens.muted)).child(reason.reason()));
+        } else {
+            let mut steps = div().flex().flex_wrap().gap_1();
+            for (delta, suffix, title) in [(-1, "decrease", "Opacity −1%"), (1, "increase", "Opacity +1%")] {
+                let handle = plan.handle.clone();
+                let disabled = match Percent::from_opacity(plan.opacity).and_then(|value| value.shifted(delta)) {
+                    Ok(value) if value.opacity() == plan.opacity => Some(Refusal::NoChange),
+                    Ok(_) => None,
+                    Err(reason) => Some(reason),
+                };
+                steps = steps.child(button(
+                    format!("{}-opacity-{suffix}", plan.id),
+                    title.into(),
+                    disabled,
+                    false,
+                    tokens,
+                    move || handle.step(delta),
+                    Rc::clone(&dispatch),
+                ));
+            }
+            body = body.child(steps);
+        }
+        body = body.child(div().text_sm().child(format!("Blend: {}", plan.blend.as_deref().unwrap_or("Unknown"))));
+        // Host owns disclosure state and real focus lifecycle.
+        if blend_expanded {
+            let mut choices = div()
+                .id(format!("{}-blend-choices", plan.id))
+                .role(Role::Group)
+                .aria_label("Blend mode choices")
+                .min_w_0()
+                .min_h_0()
+                .max_h(px(260.0))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap_1();
+            for choice in &plan.blend_choices {
+                let handle = plan.handle.clone();
+                let id = choice.id;
+                choices = choices.child(button(
+                    format!("{}-blend-{id}", plan.id),
+                    choice.label.clone(),
+                    choice.disabled,
+                    choice.selected,
+                    tokens,
+                    move || handle.choose_blend(id),
+                    Rc::clone(&dispatch),
+                ));
+            }
+            body = body.child(choices);
+        }
+        body
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+    use super::*;
+    use crate::layer_inspector_view::{Geometry, artwork_view};
+    use std::sync::Arc;
+
+    fn layer(id: u64, kind: flat::Kind, current: bool) -> flat::LayerRow {
+        flat::LayerRow {
+            id,
+            name: "Layer".into(),
+            kind,
+            parent: (kind == flat::Kind::Mask).then_some(1),
+            depth: 0,
+            collapsed: false,
+            current,
+            picked: false,
+            visible: true,
+            soloed_out: false,
+            locked: false,
+            opacity: 0.5,
+            blend: 7,
+            alpha_lock: false,
+            clipped: false,
+            can_clip: true,
+            reference: false,
+            assisted: false,
+            private: false,
+            text: false,
+            plugin_kind: None,
+            filter: None,
+            label: None,
+        }
+    }
+    fn modes() -> Vec<flat::BlendChoice> {
+        vec![
+            flat::BlendChoice { id: 7, label: "Normal".into() },
+            flat::BlendChoice { id: 91, label: "Screen".into() },
+            flat::BlendChoice { id: 33, label: "Multiply".into() },
+        ]
+    }
+
+    struct Artwork {
+        state: RefCell<flat::ReadState>,
+        calls: RefCell<Vec<flat::CoreCall>>,
+    }
+    impl Artwork {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                state: RefCell::new(flat::ReadState {
+                    revision: 3,
+                    model: false,
+                    rows: vec![layer(2, flat::Kind::Paint, false), layer(1, flat::Kind::Paint, true)],
+                    modes: modes(),
+                    solo: None,
+                    background_visible: true,
+                    can_add: true,
+                    can_undo: true,
+                    can_redo: false,
+                }),
+                calls: RefCell::new(Vec::new()),
+            })
+        }
+    }
+    impl flat::LayerSource for Artwork {
+        fn read_layers(&self) -> Result<flat::ReadState, flat::Disabled> {
+            Ok(self.state.borrow().clone())
+        }
+        fn apply(&self, call: flat::CoreCall) -> Result<(), flat::Disabled> {
+            self.calls.borrow_mut().push(call);
+            Ok(())
+        }
+    }
+    struct Model {
+        state: RefCell<model::ReadModel>,
+        calls: RefCell<Vec<model::ModelCall>>,
+    }
+    impl Model {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                state: RefCell::new(model::ReadModel {
+                    revision: 3,
+                    scope: model::Scope { part: 0, channel: model::Channel::Color },
+                    parts: vec![
+                        model::Part { name: "Same".into(), hidden: false, locked: false },
+                        model::Part { name: "Same".into(), hidden: false, locked: false },
+                    ],
+                    meshes: vec![
+                        model::Mesh { name: "Same".into(), part: 0, hidden: false, locked: false },
+                        model::Mesh { name: "Same".into(), part: 1, hidden: false, locked: false },
+                    ],
+                    active_meshes: vec![0],
+                    layers: vec![layer(1, flat::Kind::Paint, true)],
+                    blends: modes(),
+                    solo: None,
+                    tile_chosen: false,
+                    flat: false,
+                    placing: false,
+                    can_add: true,
+                    can_undo: true,
+                    can_redo: false,
+                }),
+                calls: RefCell::new(Vec::new()),
+            })
+        }
+    }
+    impl model::ModelSource for Model {
+        fn read_model(&self) -> Result<model::ReadModel, model::Refusal> {
+            Ok(self.state.borrow().clone())
+        }
+        fn apply_model(&self, call: model::ModelCall) -> Result<(), model::Refusal> {
+            self.calls.borrow_mut().push(call);
+            Ok(())
+        }
+    }
+    fn bounds() -> TrackBounds {
+        TrackBounds { left: 10.0, top: 20.0, width: 200.0, height: 44.0 }
+    }
+
+    #[test]
+    fn bounded_percent_track_and_name_validation() {
+        assert_eq!(Percent::new(101), Err(Refusal::InvalidValue));
+        for (x, want) in [(10.0, 0), (11.0, 1), (110.0, 50), (210.0, 100)] {
+            assert_eq!(bounds().value_at(x, 42.0).unwrap().value(), want);
+        }
+        assert_eq!(bounds().value_at(9.0, 42.0), Err(Refusal::Outside));
+        assert_eq!(bounds().value_at(100.0, 65.0), Err(Refusal::Outside));
+        assert_eq!(bounds().value_at(f32::NAN, 42.0), Err(Refusal::InvalidValue));
+        assert_eq!(TrackBounds { width: 0.0, ..bounds() }.value_at(10.0, 20.0), Err(Refusal::InvalidValue));
+        assert_eq!(checked_name("  ", "old"), Err(Refusal::EmptyName));
+        assert_eq!(checked_name("a\nb", "old"), Err(Refusal::ControlCharacter));
+        assert_eq!(checked_name(&"界".repeat(257), "old"), Err(Refusal::NameTooLong));
+        assert!(checked_name(&"界".repeat(256), "old").is_ok());
+        assert_eq!(checked_name(" old ", "old"), Err(Refusal::NoChange));
+        assert_eq!(checked_name("  New name  ", "old").unwrap(), "New name");
+    }
+
+    #[test]
+    fn one_release_one_core_opacity_ticket_no_drift_or_preview_and_no_second_action() {
+        let src = Artwork::new();
+        let mut owner = flat::Inspector::new(&src).unwrap();
+        let plan = artwork("dock", owner.refresh(flat::Context::Ready).unwrap()).unwrap();
+        assert_eq!(plan.opacity, 0.5);
+        let handle = plan.handle.clone();
+        assert_eq!(handle.release_opacity(bounds(), 160.0, 42.0).err(), Some(Refusal::NoGesture));
+        handle.begin_opacity(bounds(), 110.0, 42.0).unwrap();
+        assert!(src.calls.borrow().is_empty());
+        assert_eq!(plan.opacity, 0.5);
+        let Ticket::Artwork(ticket) = handle.release_opacity(bounds(), 160.0, 42.0).unwrap() else { panic!() };
+        assert_eq!(owner.execute(ticket, flat::Context::Ready), flat::Outcome::Applied);
+        assert_eq!(src.calls.borrow().as_slice(), &[flat::CoreCall::Opacity(1, 0.75)]);
+        assert_eq!(handle.step(1).err(), Some(Refusal::AlreadySubmitted));
+        assert_eq!(handle.choose_blend(91).err(), Some(Refusal::AlreadySubmitted));
+        assert_eq!(handle.release_opacity(bounds(), 160.0, 42.0).err(), Some(Refusal::AlreadySubmitted));
+    }
+
+    #[test]
+    fn moved_track_outside_release_and_focus_cancellation_never_submit() {
+        let src = Artwork::new();
+        let mut owner = flat::Inspector::new(&src).unwrap();
+        let plan = artwork("dock", owner.refresh(flat::Context::Ready).unwrap()).unwrap();
+        let handle = plan.handle;
+        handle.begin_opacity(bounds(), 110.0, 42.0).unwrap();
+        assert_eq!(
+            handle.release_opacity(TrackBounds { left: 11.0, ..bounds() }, 160.0, 42.0).err(),
+            Some(Refusal::GeometryChanged)
+        );
+        handle.begin_opacity(bounds(), 110.0, 42.0).unwrap();
+        assert_eq!(handle.release_opacity(bounds(), 211.0, 42.0).err(), Some(Refusal::Outside));
+        handle.begin_opacity(bounds(), 110.0, 42.0).unwrap();
+        handle.cancel_gesture();
+        assert_eq!(handle.release_opacity(bounds(), 160.0, 42.0).err(), Some(Refusal::NoGesture));
+        handle.begin_opacity(bounds(), 110.0, 42.0).unwrap();
+        handle.cancel();
+        assert_eq!(handle.release_opacity(bounds(), 160.0, 42.0).err(), Some(Refusal::Cancelled));
+        assert_eq!(handle.choose_blend(91).err(), Some(Refusal::Cancelled));
+        assert!(src.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn blend_order_exact_ids_no_change_and_invalid_ids_no_mutation() {
+        let src = Artwork::new();
+        let mut owner = flat::Inspector::new(&src).unwrap();
+        let plan = artwork("dock", owner.refresh(flat::Context::Ready).unwrap()).unwrap();
+        assert_eq!(plan.blend_choices.iter().map(|r| r.id).collect::<Vec<_>>(), [7, 91, 33]);
+        assert_eq!(plan.blend.as_deref(), Some("Normal"));
+        assert_eq!(plan.handle.choose_blend(7).err(), Some(Refusal::NoChange));
+        assert_eq!(plan.handle.choose_blend(8).err(), Some(Refusal::InvalidValue));
+        let Ticket::Artwork(ticket) = plan.handle.choose_blend(91).unwrap() else { panic!() };
+        assert_eq!(owner.execute(ticket, flat::Context::Ready), flat::Outcome::Applied);
+        assert_eq!(src.calls.borrow().as_slice(), &[flat::CoreCall::Blend(1, 91)]);
+        assert_eq!(plan.handle.step(-1).err(), Some(Refusal::AlreadySubmitted));
+    }
+
+    #[test]
+    fn stale_selection_or_model_role_and_part_no_matching_local_id_overwrite() {
+        let src = Artwork::new();
+        let mut owner = flat::Inspector::new(&src).unwrap();
+        let plan = artwork("dock", owner.refresh(flat::Context::Ready).unwrap()).unwrap();
+        {
+            let mut state = src.state.borrow_mut();
+            state.rows[0].current = true;
+            state.rows[1].current = false;
+        }
+        let Ticket::Artwork(stale) = plan.handle.step(1).unwrap() else { panic!() };
+        assert_eq!(owner.execute(stale, flat::Context::Ready), flat::Outcome::Refused(flat::Disabled::Stale));
+        assert!(src.calls.borrow().is_empty());
+        let src = Model::new();
+        let mut owner = model::Inspector::new(&src).unwrap();
+        let plan = material("dock", owner.refresh(flat::Context::Ready).unwrap()).unwrap();
+        src.state.borrow_mut().scope.channel = model::Channel::Roughness;
+        let Ticket::Material(stale) = plan.handle.step(1).unwrap() else { panic!() };
+        assert_eq!(owner.execute(stale, flat::Context::Ready), model::Outcome::Refused(model::Refusal::Stale));
+        let plan = material("dock", owner.refresh(flat::Context::Ready).unwrap()).unwrap();
+        {
+            let mut state = src.state.borrow_mut();
+            state.scope.part = 1;
+            state.active_meshes = vec![1];
+        }
+        let Ticket::Material(stale) = plan.handle.choose_blend(91).unwrap() else { panic!() };
+        assert_eq!(owner.execute(stale, flat::Context::Ready), model::Outcome::Refused(model::Refusal::Stale));
+        assert!(src.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn owner_publication_reconciles_and_cancels_old_property_drafts() {
+        let source = Artwork::new();
+        let mut owner = flat::Inspector::new(&source).unwrap();
+        let snap = owner.refresh(flat::Context::Ready).unwrap();
+        let plan = artwork("dock", snap).unwrap();
+        assert!(plan.follow_artwork(snap));
+        owner.invalidate();
+        assert!(!plan.follow_artwork(owner.refresh(flat::Context::Ready).unwrap()));
+        assert_eq!(plan.handle.step(1).err(), Some(Refusal::Cancelled));
+        let source = Model::new();
+        let mut owner = model::Inspector::new(&source).unwrap();
+        let snap = owner.refresh(flat::Context::Ready).unwrap();
+        let plan = material("dock", snap).unwrap();
+        assert!(plan.follow_material(snap));
+        source.state.borrow_mut().scope.channel = model::Channel::Roughness;
+        assert!(!plan.follow_material(owner.refresh(flat::Context::Ready).unwrap()));
+        assert_eq!(plan.handle.choose_blend(91).err(), Some(Refusal::Cancelled));
+    }
+
+    #[test]
+    fn exact_rename_lease_artwork_model_and_cancel_without_core_touch() {
+        let src = Artwork::new();
+        let mut owner = flat::Inspector::new(&src).unwrap();
+        let snap = owner.refresh(flat::Context::Ready).unwrap();
+        let key = snap.rows().find(|r| r.data.current).unwrap().key;
+        ArtworkRename::begin(snap, key).unwrap().cancel();
+        let old = ArtworkRename::begin(snap, key).unwrap();
+        owner.invalidate();
+        let snap = owner.refresh(flat::Context::Ready).unwrap();
+        assert_eq!(old.commit(snap, "New").err(), Some(Refusal::Stale));
+        let draft = ArtworkRename::begin(snap, key).unwrap();
+        assert_eq!(draft.initial(), "Layer");
+        let Ticket::Artwork(ticket) = draft.commit(snap, "New title").unwrap() else { panic!() };
+        assert_eq!(owner.execute(ticket, flat::Context::Ready), flat::Outcome::Applied);
+        assert_eq!(src.calls.borrow().as_slice(), &[flat::CoreCall::Rename(1, "New title".into())]);
+        let src = Model::new();
+        let mut owner = model::Inspector::new(&src).unwrap();
+        let snap = owner.refresh(flat::Context::Ready).unwrap();
+        let part = snap.materials().find(|m| m.active).unwrap().key;
+        let key = snap.rows(part).unwrap().find(|r| r.layer.current).unwrap().key;
+        let lease = MaterialRename::begin(snap, key).unwrap();
+        let Ticket::Material(stale) = lease.commit("Wrong role").unwrap() else { panic!() };
+        src.state.borrow_mut().scope.channel = model::Channel::Metallic;
+        assert_eq!(owner.execute(stale, flat::Context::Ready), model::Outcome::Refused(model::Refusal::Stale));
+        assert!(src.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn mask_busy_locked_and_collapsed_current_fail_closed_and_remove_only_replaced_inline_controls() {
+        let src = Artwork::new();
+        let mut owner = flat::Inspector::new(&src).unwrap();
+        let snap = owner.refresh(flat::Context::Ready).unwrap();
+        let plan = artwork("dock", snap).unwrap();
+        let mut view = artwork_view("dock", Geometry::new(300.0), snap);
+        assert_eq!(suppress_inline_properties(&mut view, plan.target), 5);
+        assert_eq!(suppress_inline_properties(&mut view, plan.target), 0);
+        assert!(view.blocks[0].children[1].controls.iter().any(|c| c.id.ends_with("-visibility")));
+        plan.handle.cancel();
+        let busy = artwork("dock", owner.refresh(flat::Context::Busy).unwrap()).unwrap();
+        assert_eq!(busy.handle.step(1).err(), Some(Refusal::Admission(Disabled::Artwork(flat::Disabled::Busy))));
+        {
+            let mut state = src.state.borrow_mut();
+            state.rows[1].locked = true;
+        }
+        let locked = artwork("dock", owner.refresh(flat::Context::Ready).unwrap()).unwrap();
+        assert_eq!(locked.rename_disabled, Some(Refusal::Admission(Disabled::Artwork(flat::Disabled::Locked))));
+        {
+            let mut state = src.state.borrow_mut();
+            state.rows = vec![layer(3, flat::Kind::Mask, true), layer(1, flat::Kind::Paint, false)];
+        }
+        let mask = artwork("dock", owner.refresh(flat::Context::Ready).unwrap()).unwrap();
+        assert_eq!(mask.handle.step(1).err(), Some(Refusal::Admission(Disabled::Artwork(flat::Disabled::WrongKind))));
+        assert_eq!(
+            mask.handle.choose_blend(91).err(),
+            Some(Refusal::Admission(Disabled::Artwork(flat::Disabled::WrongKind)))
+        );
+        {
+            let mut state = src.state.borrow_mut();
+            let mut group = layer(2, flat::Kind::Group, false);
+            group.collapsed = true;
+            let mut child = layer(1, flat::Kind::Paint, true);
+            child.parent = Some(2);
+            child.depth = 1;
+            state.rows = vec![group, child];
+        }
+        assert_eq!(artwork("dock", owner.refresh(flat::Context::Ready).unwrap()).err(), Some(Refusal::NoCurrentRow));
+        assert!(src.calls.borrow().is_empty());
+    }
+}

@@ -68,3 +68,5 @@ pub mod brush_panel;
 #[cfg(feature = "core-adapter")]
 #[path = "colour_panel/controls.rs"]
 pub mod paint_controls;
+
+pub mod layer_property_editor;
