@@ -2256,6 +2256,66 @@ mod tests {
     }
 
     #[test]
+    fn recent_sort_keeps_saved_ties_selection_and_preview_identity() -> io::Result<()> {
+        use browse::{Action, BrowseKey, BrowseRoster, Request};
+        use std::time::{Duration, UNIX_EPOCH};
+
+        const OLD: u32 = 1_700_000_000;
+        const NEW: u32 = OLD + 60;
+        let root = Root::new()?;
+        let artwork = [("a", "Amber", NEW, 91), ("b", "Blue", NEW, 143), ("old", "Ochre", OLD, 17)];
+        for (leaf, title, seconds, red) in artwork {
+            let member = root.art(leaf, title)?;
+            preview(&member, red)?;
+            let file = fs::File::options().write(true).open(member.join("artwork.json"))?;
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(seconds.into()))?;
+        }
+        // Saved order breaks the timestamp tie in the opposite direction to title and filename.
+        fs::write(root.0.join("order.txt"), "old\nb\na\n")?;
+        let origin = BrowseOrigin::accept(&root.0.canonicalize()?).map_err(|_| io::Error::other("choice"))?;
+        let mut view = GalleryView::browse(origin);
+        refresh(&mut view);
+        let roster =
+            |v: &GalleryView| BrowseRoster::capture(v, false, false, false).ok_or_else(|| io::Error::other("roster"));
+        let saved = roster(&view)?;
+        let [old, blue, amber] = saved.rows() else { return Err(io::Error::other("saved order")) };
+        assert_eq!([old, blue, amber].map(|r| r.title.as_str()), ["Ochre", "Blue", "Amber"]);
+        assert_eq!(
+            view.rows().map(|r| r.artwork.modified_ms()).collect::<Vec<_>>(),
+            [OLD, NEW, NEW].map(|s| i64::from(s) * 1000)
+        );
+        let Some(Request::Select(token)) = saved.resolve(&saved, &BrowseKey::Artwork(blue.id.clone())) else {
+            return Err(io::Error::other("select Blue"));
+        };
+        assert!(view.select(&token));
+        assert_eq!(view.selected(), Some(&blue.id));
+        let selected = roster(&view)?;
+        let Some(Request::Button(Action::Sort(sort))) =
+            selected.resolve(&selected, &BrowseKey::Control("gallery-sort"))
+        else {
+            return Err(io::Error::other("sort control"));
+        };
+        assert_eq!(sort, Sort::Recent);
+        assert!(view.set_filter(Filter { sort, ..view.filter().clone() }));
+        assert_eq!(view.rows().map(|r| r.artwork.title()).collect::<Vec<_>>(), ["Blue", "Amber", "Ochre"]);
+        assert_eq!(view.rows().position(|row| row.selected), Some(0));
+        for (at, (id, red)) in [(&blue.id, 143), (&amber.id, 91), (&old.id, 17)].into_iter().enumerate() {
+            let job = next(&mut view)?;
+            assert_eq!(job.row.id(), id);
+            assert!(view.publish_thumbnail(job.read()));
+            let row = view.rows().nth(at).ok_or_else(|| io::Error::other("missing row"))?;
+            assert_eq!(row.artwork.id(), id);
+            assert_eq!(row.selected, id == &blue.id);
+            assert!(matches!(row.preview, Preview::Ready(p) if p.rgba == [red, 45, 67, 255]));
+        }
+        assert!(view.next_thumbnail().is_none());
+        assert_eq!(view.selected(), Some(&blue.id));
+        let current = roster(&view)?;
+        assert!(current.resolve(&current, &BrowseKey::Control("gallery-open")).is_none());
+        Ok(())
+    }
+
+    #[test]
     fn same_folder_browse_rejects_foreign_readback_without_spending_its_permit() -> io::Result<()> {
         use browse::{BrowseKey, BrowseRoster};
 
