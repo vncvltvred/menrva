@@ -58,3 +58,13 @@ pub mod command_palette_view;
 pub mod studio_theme;
 
 pub mod workspace_splitter;
+
+#[cfg(feature = "core-adapter")]
+pub mod colour_panel;
+
+#[cfg(feature = "core-adapter")]
+pub mod brush_panel;
+
+#[cfg(feature = "core-adapter")]
+#[path = "colour_panel/controls.rs"]
+pub mod paint_controls;
