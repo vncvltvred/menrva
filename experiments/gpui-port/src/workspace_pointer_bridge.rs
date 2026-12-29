@@ -66,11 +66,43 @@ pub struct RetirementTicket {
     after_frame: u64,
 }
 
+/// Exact shell frame that can receive a fresh measured viewport/worker
+/// receipt. Private identity: a caller must retain the frame from this
+/// bridge when requesting the actual geometry, not reconstruct one from an
+/// unrelated callback. Even invisible size wishes and route changes matter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetirementFrame {
+    generation: u64,
+    context: ResizeContext,
+    preferences: SizePreferences,
+    route: Option<PointerRoute>,
+}
+
+impl RetirementFrame {
+    pub const fn generation(self) -> u64 {
+        self.generation
+    }
+
+    pub const fn context(self) -> ResizeContext {
+        self.context
+    }
+
+    pub const fn preferences(self) -> SizePreferences {
+        self.preferences
+    }
+
+    fn matches(self, current: Snapshot) -> bool {
+        self.context == current.context && self.preferences == current.preferences && self.route == current.route
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetirementProof {
     pub ticket: RetirementTicket,
-    pub context: ResizeContext,
+    pub frame: RetirementFrame,
+    /// Actual acknowledged worker barrier, not an old observation of idle.
     pub canvas_quiescent: bool,
+    /// Actual newly measured/presented viewport, not retire_layout success.
     pub geometry_current: bool,
 }
 
@@ -125,7 +157,7 @@ pub struct WorkspacePointerBridge<W> {
     pending: Option<Pending>,
     dispatch: u64,
     active_route: Option<PointerRoute>,
-    current_frame: Option<ResizeContext>,
+    current_frame: Option<Snapshot>,
     last_frame: u64,
     retirement: Option<RetirementTicket>,
     retired: u64,
@@ -158,11 +190,38 @@ impl<W: Copy + Eq> WorkspacePointerBridge<W> {
         self.retirement
     }
 
-    pub fn acknowledge_retirement(&mut self, window: W, proof: RetirementProof) -> bool {
+    /// Capture the exact latest eligible Work frame when beginning new
+    /// measurement/presentation. The worker may still be draining at render
+    /// time. A modal, inactive or hidden frame cannot be a geometry receipt.
+    pub fn retirement_frame(&self, window: W) -> Option<RetirementFrame> {
+        let ticket = self.retirement?;
+        let current = self.current_frame?;
+        let a = current.admission;
         if window != self.window
-            || self.retirement != Some(proof.ticket)
-            || self.current_frame != Some(proof.context)
-            || self.last_frame <= proof.ticket.after_frame
+            || self.exhausted
+            || self.last_frame <= ticket.after_frame
+            || !a.window_active
+            || !a.work_visible
+            || !a.unmodal
+        {
+            return None;
+        }
+        Some(RetirementFrame {
+            generation: self.last_frame,
+            context: current.context,
+            preferences: current.preferences,
+            route: current.route,
+        })
+    }
+
+    /// Re-observe the actual live host on receipt, because a close, modal or
+    /// document/layout/route change can happen between renders. Neither an
+    /// old frame nor an idle-looking cached worker snapshot can open input.
+    pub fn acknowledge_retirement(&mut self, window: W, proof: RetirementProof, current: Snapshot) -> bool {
+        if self.retirement != Some(proof.ticket)
+            || self.retirement_frame(window) != Some(proof.frame)
+            || !proof.frame.matches(current)
+            || !current.admission.ready()
             || !proof.canvas_quiescent
             || !proof.geometry_current
             || self.owner.blocks_canvas()
@@ -244,7 +303,7 @@ impl<W: Copy + Eq> WorkspacePointerBridge<W> {
         }
         self.pending = None;
         self.last_frame = generation;
-        self.current_frame = result.is_ok().then_some(snapshot.context);
+        self.current_frame = result.is_ok().then_some(snapshot);
         if self.active_route.is_some() && (self.active_route != snapshot.route || !snapshot.admission.ready()) {
             self.owner.cancel_current();
         }
@@ -536,6 +595,25 @@ pub mod native {
         }
     }
 
+    /// The worker/viewport owner supplies the retained frame identity and
+    /// real barrier/presentation proof. Recheck actual window activity,
+    /// visibility, modal/prompt and live shell book before releasing the
+    /// fence, then let the existing canvas admission path publish readiness.
+    pub fn acknowledge_retirement<T: Host>(
+        host: &mut T,
+        proof: RetirementProof,
+        window: &Window,
+        cx: &mut Context<T>,
+    ) -> bool {
+        let Some(current) = live(host, window) else { return false };
+        let accepted =
+            host.workspace_pointer().acknowledge_retirement(window.window_handle().window_id(), proof, current);
+        if accepted {
+            cx.notify();
+        }
+        accepted
+    }
+
     /// Insert into the existing DockPlan compositor's handle closure. This
     /// reuses the native splitter widget and its numeric accessibility claims.
     /// Unqualified connected routes leave the handle disabled rather than
@@ -765,6 +843,29 @@ mod tests {
         Ok((bridge, state, handle))
     }
 
+    fn proof(ticket: RetirementTicket, generation: u64, state: Snapshot) -> RetirementProof {
+        RetirementProof {
+            ticket,
+            frame: RetirementFrame {
+                generation,
+                context: state.context,
+                preferences: state.preferences,
+                route: state.route,
+            },
+            canvas_quiescent: true,
+            geometry_current: true,
+        }
+    }
+
+    fn ready_proof(bridge: &WorkspacePointerBridge<u64>, ticket: RetirementTicket) -> Check<RetirementProof> {
+        Ok(RetirementProof {
+            ticket,
+            frame: bridge.retirement_frame(WINDOW).ok_or("fresh retirement frame")?,
+            canvas_quiescent: true,
+            geometry_current: true,
+        })
+    }
+
     fn begin(bridge: &mut WorkspacePointerBridge<u64>, state: Snapshot, handle: HandleStamp) -> Check {
         let down = bridge.capture_down(WINDOW, Some(state), Origin::Gpui, press);
         assert!(down.dispatch.is_some() && !down.effect.consumed);
@@ -858,18 +959,26 @@ mod tests {
         assert!(checked(receipt.apply(state.context, &mut state.preferences))?);
         assert_eq!(receipt.apply(state.context, &mut state.preferences), Err(PointerError::Stale));
         assert_eq!(fs::read_dir(&temp.0)?.count(), 0);
-        let old_proof =
-            RetirementProof { ticket, context: state.context, canvas_quiescent: true, geometry_current: true };
-        assert!(!bridge.acknowledge_retirement(WINDOW, old_proof)); // no post-terminal frame
+        let old_proof = proof(ticket, 2, state);
+        assert!(bridge.retirement_frame(WINDOW).is_none());
+        assert!(!bridge.acknowledge_retirement(WINDOW, old_proof, state)); // no post-terminal frame
         state.context.stamp.layout += 1;
         checked(bridge.frame(WINDOW, 3, state).plan)?;
-        assert!(!bridge.acknowledge_retirement(WINDOW, old_proof)); // stale context
-        let new_proof = RetirementProof { context: state.context, ..old_proof };
-        assert!(!bridge.acknowledge_retirement(WINDOW, RetirementProof { canvas_quiescent: false, ..new_proof }));
-        assert!(!bridge.acknowledge_retirement(WINDOW, RetirementProof { geometry_current: false, ..new_proof }));
-        assert!(!bridge.acknowledge_retirement(99, new_proof));
-        assert!(bridge.acknowledge_retirement(WINDOW, new_proof));
-        assert!(!bridge.acknowledge_retirement(WINDOW, new_proof));
+        assert!(!bridge.acknowledge_retirement(WINDOW, old_proof, state)); // stale context
+        let new_proof = ready_proof(&bridge, ticket)?;
+        assert!(!bridge.acknowledge_retirement(
+            WINDOW,
+            RetirementProof { canvas_quiescent: false, ..new_proof },
+            state
+        ));
+        assert!(!bridge.acknowledge_retirement(
+            WINDOW,
+            RetirementProof { geometry_current: false, ..new_proof },
+            state
+        ));
+        assert!(!bridge.acknowledge_retirement(99, new_proof, state));
+        assert!(bridge.acknowledge_retirement(WINDOW, new_proof, state));
+        assert!(!bridge.acknowledge_retirement(WINDOW, new_proof, state));
         assert!(!bridge.blocks_canvas());
         assert_eq!(bridge.release(WINDOW, Some(state), Origin::Gpui, Some(MOVED)).terminal, None);
         // Only the separate existing explicit Save action publishes.
@@ -907,16 +1016,12 @@ mod tests {
             assert!(bridge.blocks_canvas());
             assert_eq!(effect.terminal, None);
             assert_eq!(bridge.release(WINDOW, Some(state), Origin::Gpui, Some(MOVED)).terminal, None);
-            assert!(!bridge.acknowledge_retirement(
-                WINDOW,
-                RetirementProof { ticket, context: state.context, canvas_quiescent: true, geometry_current: true }
-            ));
+            assert!(!bridge.acknowledge_retirement(WINDOW, proof(ticket, 1, state), state));
             state = snapshot();
             let plan = checked(bridge.frame(WINDOW, 2, state).plan)?;
             assert_eq!(plan.layout_plan().right.map(|dock| dock.extent), Some(320));
-            let proof =
-                RetirementProof { ticket, context: state.context, canvas_quiescent: true, geometry_current: true };
-            assert!(bridge.acknowledge_retirement(WINDOW, proof));
+            let proof = ready_proof(&bridge, ticket)?;
+            assert!(bridge.acknowledge_retirement(WINDOW, proof, state));
             assert!(!bridge.blocks_canvas());
             assert_eq!(bridge.cancel_pointer(WINDOW), Effect::default()); // normal Escape/exit passes
         }
@@ -956,14 +1061,89 @@ mod tests {
         state.context.stamp.layout += 1;
         state.route = Some(ROUTE);
         checked(bridge.frame(WINDOW, 2, state).plan)?;
-        let proof = RetirementProof { ticket, context: state.context, canvas_quiescent: true, geometry_current: true };
-        assert!(bridge.acknowledge_retirement(WINDOW, proof));
+        let proof = ready_proof(&bridge, ticket)?;
+        assert!(bridge.acknowledge_retirement(WINDOW, proof, state));
         let (handle, _) = checked(bridge.handle(WINDOW, TARGET))?;
         begin(&mut bridge, state, handle)?;
         let newer = bridge.cancel_pointer(WINDOW).retirement.ok_or("new fence")?;
         checked(bridge.frame(WINDOW, 3, state).plan)?;
-        assert!(!bridge.acknowledge_retirement(WINDOW, proof));
-        assert!(bridge.acknowledge_retirement(WINDOW, RetirementProof { ticket: newer, ..proof }));
+        assert!(!bridge.acknowledge_retirement(WINDOW, proof, state));
+        let fresh = ready_proof(&bridge, newer)?;
+        assert!(bridge.acknowledge_retirement(WINDOW, fresh, state));
+        Ok(())
+    }
+
+    #[test]
+    fn modal_or_inactive_frame_and_live_service_change_cannot_acknowledge_retirement() -> Check {
+        let (mut bridge, mut state, handle) = framed()?;
+        begin(&mut bridge, state, handle)?;
+        let ticket = bridge.cancel_pointer(WINDOW).retirement.ok_or("ticket")?;
+        for (generation, admission) in [
+            (2, WorkspaceAdmission { unmodal: false, ..state.admission }),
+            (3, WorkspaceAdmission { window_active: false, ..state.admission }),
+            (4, WorkspaceAdmission { work_visible: false, ..state.admission }),
+        ] {
+            let blocked = Snapshot { admission, ..state };
+            checked(bridge.frame(WINDOW, generation, blocked).plan)?;
+            assert!(bridge.retirement_frame(WINDOW).is_none());
+            assert!(!bridge.acknowledge_retirement(WINDOW, proof(ticket, generation, blocked), blocked));
+            assert!(bridge.blocks_canvas());
+        }
+        checked(bridge.frame(WINDOW, 5, state).plan)?;
+        let observed = ready_proof(&bridge, ticket)?;
+        // The actual window can enter a prompt or close before another
+        // render; the old Work-ready frame is not current admission.
+        for admission in [
+            WorkspaceAdmission { unmodal: false, ..state.admission },
+            WorkspaceAdmission { window_active: false, ..state.admission },
+            WorkspaceAdmission { work_visible: false, ..state.admission },
+            WorkspaceAdmission { canvas_quiescent: false, ..state.admission },
+        ] {
+            assert!(!bridge.acknowledge_retirement(WINDOW, observed, Snapshot { admission, ..state }));
+            assert!(bridge.blocks_canvas());
+        }
+        // The measured Work frame can precede worker drainage. Readiness
+        // must come from the live host at acknowledgement, not the render.
+        state.admission.canvas_quiescent = false;
+        checked(bridge.frame(WINDOW, 6, state).plan)?;
+        let measured = ready_proof(&bridge, ticket)?;
+        assert!(!bridge.acknowledge_retirement(WINDOW, measured, state));
+        state.admission.canvas_quiescent = true;
+        assert!(bridge.acknowledge_retirement(WINDOW, measured, state));
+        Ok(())
+    }
+
+    #[test]
+    fn identical_context_changed_book_route_or_frame_does_not_reopen_old_geometry() -> Check {
+        use crate::workspace_splitter::SizePreference;
+        let (mut bridge, mut state, handle) = framed()?;
+        begin(&mut bridge, state, handle)?;
+        let ticket = bridge.cancel_pointer(WINDOW).retirement.ok_or("ticket")?;
+        checked(bridge.frame(WINDOW, 2, state).plan)?;
+        let observed = ready_proof(&bridge, ticket)?;
+        // Latent inspector wish changes the full book without changing the
+        // current canvas geometry or external Layout/Geometry stamp.
+        let mut changed = state;
+        changed
+            .preferences
+            .set(SizePreference { target: DockTarget { side: DockSide::Right, panel: Panel::Brush }, extent: 240 });
+        assert_eq!(
+            checked(state.context.project(state.preferences))?,
+            checked(state.context.project(changed.preferences))?
+        );
+        assert!(!bridge.acknowledge_retirement(WINDOW, observed, changed)); // before rerender
+        checked(bridge.frame(WINDOW, 3, changed).plan)?;
+        assert!(!bridge.acknowledge_retirement(WINDOW, observed, changed));
+        let fresh = ready_proof(&bridge, ticket)?;
+        state = changed;
+        state.route = None;
+        assert!(!bridge.acknowledge_retirement(WINDOW, fresh, state));
+        checked(bridge.frame(WINDOW, 4, state).plan)?;
+        let fresh = ready_proof(&bridge, ticket)?;
+        checked(bridge.frame(WINDOW, 5, state).plan)?;
+        assert!(!bridge.acknowledge_retirement(WINDOW, fresh, state)); // stale exact frame
+        let current = ready_proof(&bridge, ticket)?;
+        assert!(bridge.acknowledge_retirement(WINDOW, current, state));
         Ok(())
     }
 
@@ -975,15 +1155,10 @@ mod tests {
         let effect = bridge.frame(WINDOW, 2, state).effect;
         assert!(effect.retirement.is_some() && effect.terminal.is_none());
         let ticket = effect.retirement.ok_or("frame fence")?;
-        assert!(!bridge.acknowledge_retirement(
-            WINDOW,
-            RetirementProof { ticket, context: state.context, canvas_quiescent: true, geometry_current: true }
-        ));
+        assert!(!bridge.acknowledge_retirement(WINDOW, proof(ticket, 2, state), state));
         checked(bridge.frame(WINDOW, 3, state).plan)?;
-        assert!(bridge.acknowledge_retirement(
-            WINDOW,
-            RetirementProof { ticket, context: state.context, canvas_quiescent: true, geometry_current: true }
-        ));
+        let fresh = ready_proof(&bridge, ticket)?;
+        assert!(bridge.acknowledge_retirement(WINDOW, fresh, state));
         bridge.dispatch = u64::MAX;
         let exhausted = bridge.capture_down(WINDOW, Some(state), Origin::Gpui, press);
         assert_eq!(exhausted.effect.error, Some(BridgeError::Exhausted));
