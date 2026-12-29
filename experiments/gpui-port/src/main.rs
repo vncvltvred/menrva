@@ -48,6 +48,8 @@ pub struct Studio {
     _subscriptions: Vec<Subscription>,
     gallery: Option<AnyView>,
     #[cfg(feature = "native-viewport")]
+    search: native::Search,
+    #[cfg(feature = "native-viewport")]
     menu: native::Menu,
     #[cfg(feature = "native-viewport")]
     mounts: Vec<native::Mount>,
@@ -107,6 +109,8 @@ impl Studio {
             feedback,
             _subscriptions: subscriptions,
             gallery: None,
+            #[cfg(feature = "native-viewport")]
+            search: Default::default(),
             #[cfg(feature = "native-viewport")]
             menu: native::Menu::new(window),
             #[cfg(feature = "native-viewport")]
@@ -176,6 +180,8 @@ impl Studio {
 
     fn deactivate(&mut self) {
         #[cfg(feature = "native-viewport")]
+        self.search.interrupt();
+        #[cfg(feature = "native-viewport")]
         if let Some(link) = &mut self.canvas {
             link.publish(false, false);
         }
@@ -214,6 +220,10 @@ impl Studio {
 
     fn local_key(&mut self, _id: FocusId, event: &KeyDownEvent, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
         #[cfg(feature = "native-viewport")]
+        if self.search.active.is_some() {
+            return self.search_key(_id, event, _window, _cx);
+        }
+        #[cfg(feature = "native-viewport")]
         if self.focus.scope() == Scope::Workspace {
             return self.panel_event(_id, native::PanelEvent::LocalKey(event), _window, _cx);
         }
@@ -239,7 +249,7 @@ impl Studio {
             return;
         }
         #[cfg(feature = "native-viewport")]
-        if self.command_event(event, window, cx) {
+        if self.search_event(event, window, cx) || self.command_event(event, window, cx) {
             return;
         }
         let modal = match self.focus.scope() {
@@ -770,6 +780,8 @@ impl Render for Studio {
         self.frame = self.frame.saturating_add(1);
         #[cfg(feature = "native-viewport")]
         self.project_menu(window, &mut entries);
+        #[cfg(feature = "native-viewport")]
+        self.project_search(window, &mut entries);
         if self.focus.replace_frame(self.frame, entries, cx).is_err() {
             self.deactivate();
             return div().id("focus-error").role(Role::Alert).child("Studio focus unavailable").into_any_element();
@@ -783,6 +795,8 @@ impl Render for Studio {
         #[cfg(feature = "native-viewport")]
         self.track_canvas(window, cx);
         let root = match self.focus.scope() {
+            #[cfg(feature = "native-viewport")]
+            Scope::Modal(_) if self.search.active.is_some() => self.search_surface(window, cx),
             #[cfg(feature = "native-viewport")]
             Scope::Modal(_) if self.menu.active.is_some() => self.menu_surface(cx),
             Scope::Modal(owner) => {
@@ -874,7 +888,7 @@ impl Render for Studio {
                 if let Some(feedback) = controls::feedback(self.feedback, colours) {
                     footer = footer.child(feedback);
                 } else if width >= 660. {
-                    footer = footer.child(self.message.unwrap_or("Command search unavailable"));
+                    footer = footer.child(self.message.unwrap_or(status.detail()));
                 }
                 let body = if self.nav.feature == Some(Panel::Settings) {
                     self.settings_view(&dock, cx)
@@ -901,6 +915,9 @@ impl Render for Studio {
                 .text_color(rgb(self.settings.theme.tokens().text(TextRole::Primary).hex())),
             self.focus.stamp(),
             Self::access,
+            #[cfg(feature = "native-viewport")]
+            |studio, _| studio.key_policy(),
+            #[cfg(not(feature = "native-viewport"))]
             |_, _| KeyPolicy::default(),
             Self::local_key,
             Rc::new(Self::dispatch),
@@ -1075,6 +1092,412 @@ pub mod native {
     use menrva_gpui_experiment::{focus_accessibility::Origin, studio_menu as menu};
     use studio_shell::commands::{Routes, trigger};
 
+    use menrva_gpui_experiment::{
+        command_palette_view as pv,
+        search_editor::{
+            EditorPermit, QueryEdit,
+            native::{Appearance, SearchEditor},
+        },
+    };
+
+    struct Editor {
+        entity: gpui::Entity<SearchEditor>,
+        permit: EditorPermit,
+        revision: u64,
+        composing: bool,
+        _subscriptions: [Subscription; 2],
+    }
+    impl Drop for Editor {
+        fn drop(&mut self) {
+            self.permit.revoke();
+        }
+    }
+
+    pub(super) struct Search {
+        model: palette::Palette<SessionToken>,
+        pub(super) active: Option<(SessionToken, OwnerEpoch, palette::OpenTicket)>,
+        view: Option<pv::Presentation<SessionToken>>,
+        editor: Option<Editor>,
+        scroll: ScrollHandle,
+        reveal: pv::Reveal<SessionToken>,
+        cancelled: bool,
+    }
+
+    impl Default for Search {
+        fn default() -> Self {
+            Self {
+                model: Default::default(),
+                active: None,
+                view: None,
+                editor: None,
+                scroll: ScrollHandle::new(),
+                reveal: Default::default(),
+                cancelled: false,
+            }
+        }
+    }
+
+    impl Search {
+        pub(super) fn interrupt(&mut self) {
+            self.editor = None;
+            self.view = None;
+            if let Some((owner, _, ticket)) = self.active {
+                let _ = self.model.cancel(owner, ticket);
+                self.cancelled = true;
+            }
+        }
+        pub(super) fn reset(&mut self) {
+            self.interrupt();
+            if let Some((owner, _, ticket)) = self.active.take() {
+                let _ = self.model.release(owner, ticket);
+            }
+            self.cancelled = false;
+        }
+    }
+
+    impl Studio {
+        fn search_geometry(window: &Window) -> pv::Geometry {
+            let size = window.viewport_size();
+            pv::Geometry::for_body(f32::from(size.width) as u32, f32::from(size.height) as u32)
+        }
+
+        // Called only after commands_ready checked the current active worker
+        // snapshot, zero contacts and idle queue. This host has no plugin
+        // keyboard capture, embedded editor or parallel mutation path.
+        fn palette_ready(&self, window: &Window) -> Option<(SessionToken, palette::Context, palette::Readiness)> {
+            let (token, context) = self.commands_ready(window)?;
+            if self.menu.active.is_some() || Self::search_geometry(window).mode() != pv::Mode::Full {
+                return None;
+            }
+            Some((
+                token,
+                context,
+                palette::Readiness {
+                    canvas_shown: true,
+                    input_quiescent: true,
+                    commands_drained: true,
+                    no_other_modal_or_mode: true,
+                    no_held_or_dragging_input: true,
+                    no_plugin_key_capture: true,
+                },
+            ))
+        }
+
+        fn begin_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+            let Some((token, context, ready)) = self.palette_ready(window) else { return };
+            let Some(epoch) = self.epoch.checked_add(1) else { return };
+            let Some(frame) = NonZeroU64::new(self.frame) else { return };
+            // Deliberately transfer the launcher to the *rendered* canvas.
+            // Never claim canvas focus while an editor or another tool owns it.
+            let id = studio_shell::canvas(self.owner);
+            if !matches!(self.focus.request_focus(self.focus.stamp(), id, Origin::Programmatic), focus::Route::Focus(_))
+            {
+                return;
+            }
+            self.focus.sync_focus(window, cx);
+            if !self.focus.binding(id).and_then(|b| b.handle).is_some_and(|h| h.is_focused(window)) {
+                return;
+            }
+            let Ok(ticket) = self.search.model.open(token, ready, palette::Focus::Canvas) else { return };
+            self.epoch = epoch;
+            let modal = OwnerEpoch(epoch);
+            self.search.active = Some((token, modal, ticket));
+            self.search.scroll = ScrollHandle::new();
+            let routes = Routes { owner: token, context, nav: &mut self.nav };
+            let Ok(view) = pv::Presentation::capture(
+                &self.search.model,
+                &routes,
+                pv::stamp(token, ticket, modal, frame),
+                Self::search_geometry(window),
+                pv::SearchEditor::Ready,
+            ) else {
+                self.search.reset();
+                return;
+            };
+            self.focus.open_modal(self.focus.stamp(), modal, Some(view.search_id()));
+            if self.focus.scope() != Scope::Modal(modal) {
+                self.search.reset();
+                return;
+            }
+            self.focus.sync_focus(window, cx);
+            self.focus_changed(window, cx);
+        }
+
+        pub(super) fn project_search(&mut self, window: &Window, entries: &mut Vec<PanelControl>) {
+            let ready = self.palette_ready(window);
+            if ready.is_some() {
+                entries.push(trigger(self.owner, true));
+            }
+            let Some((token, modal, ticket)) = self.search.active else { return };
+            self.search.view = None;
+            if let Some((current, context, _)) = ready
+                && current == token
+                && !self.search.cancelled
+                && self.focus.scope() == Scope::Modal(modal)
+                && let Some(frame) = NonZeroU64::new(self.frame)
+                && let Ok(view) = pv::Presentation::capture(
+                    &self.search.model,
+                    &Routes { owner: token, context, nav: &mut self.nav },
+                    pv::stamp(token, ticket, modal, frame),
+                    Self::search_geometry(window),
+                    pv::SearchEditor::Ready,
+                )
+            {
+                entries.extend(view.controls());
+                self.search.view = Some(view);
+            } else if window.is_window_active() {
+                self.focus.close_modal(self.focus.stamp(), modal);
+                self.search.reset();
+            } else {
+                self.search.interrupt();
+            }
+        }
+
+        fn editor(
+            &mut self,
+            id: FocusId,
+            window: &mut Window,
+            cx: &mut Context<Self>,
+        ) -> Option<pv::native::EditorPart> {
+            let focus = self.focus.binding(id)?.handle?;
+            if self
+                .search
+                .editor
+                .as_ref()
+                .is_some_and(|e| e.permit.id() != id || e.entity.read(cx).focus_handle() != &focus)
+            {
+                self.search.editor = None;
+            }
+            if self.search.editor.is_none() {
+                let t = self.settings.theme.tokens();
+                let style = Appearance {
+                    label: "Find a command".into(),
+                    placeholder: "Search commands".into(),
+                    background: t.surface(SurfaceRole::Recessed).hex(),
+                    text: t.text(TextRole::Primary).hex(),
+                    muted: t.text(TextRole::Secondary).hex(),
+                    selection: t.surface(SurfaceRole::Selected).hex(),
+                    edge: t.edge(EdgeRole::Control).hex(),
+                    focused_edge: t.edge(EdgeRole::Focus).hex(),
+                };
+                let permit = EditorPermit::new(id);
+                let entity = cx.new(|c| {
+                    SearchEditor::new(permit.clone(), focus.clone(), self.search.model.query(), style, window, c)
+                });
+                let subscription = cx.subscribe_in(&entity, window, Self::query_edit);
+                let observe = cx.observe_in(&entity, window, |s, entity, _, cx| {
+                    if let Some(e) = &mut s.search.editor
+                        && e.entity == entity
+                    {
+                        e.composing = entity.read(cx).composing();
+                    }
+                });
+                self.search.editor = Some(Editor {
+                    entity,
+                    permit,
+                    revision: 0,
+                    composing: false,
+                    _subscriptions: [subscription, observe],
+                });
+            }
+            Some(pv::native::EditorPart {
+                element: self.search.editor.as_ref()?.entity.clone().into_any_element(),
+                focus,
+            })
+        }
+
+        fn query_edit(
+            &mut self,
+            source: &gpui::Entity<SearchEditor>,
+            edit: &QueryEdit,
+            window: &mut Window,
+            cx: &mut Context<Self>,
+        ) {
+            let Some((token, modal, ticket)) = self.search.active else { return };
+            if self.focus.scope() != Scope::Modal(modal)
+                || self.palette_ready(window).is_none_or(|(current, _, _)| current != token)
+            {
+                return;
+            }
+            let Some(editor) = &mut self.search.editor else { return };
+            let live = source.read(cx);
+            if &editor.entity != source
+                || !editor.permit.is_live()
+                || editor.permit.id() != edit.owner
+                || edit.revision <= editor.revision
+                || edit.revision != live.revision()
+                || live.committed_query() != edit.query
+                || !live.focus_handle().is_focused(window)
+            {
+                return;
+            }
+            let Some(view) = &self.search.view else { return };
+            let Ok(req) = view.edit_query(&edit.query) else { return };
+            if req.control_id() != edit.owner || view.validate(&req).is_err() {
+                return;
+            }
+            let pv::Action::EditQuery(query) = req.action() else { return };
+            if self.search.model.set_query(token, ticket, query, palette::Focus::Search).is_err() {
+                return;
+            }
+            editor.revision = edit.revision;
+            // Rows from the just-edited query can no longer activate. The
+            // sealed model also checks their original query revision.
+            let actual = self.search.model.query();
+            if actual != edit.query {
+                source.update(cx, |e, c| e.reconcile_committed(actual, window, c));
+            }
+            cx.notify();
+        }
+
+        fn search_input(
+            &mut self,
+            focus: palette::Focus,
+            event: palette::Event,
+            window: &mut Window,
+            cx: &mut Context<Self>,
+        ) {
+            let Some((token, modal, ticket)) = self.search.active else { return };
+            let Some((current, context, ready)) = self.palette_ready(window) else { return };
+            if token != current || self.focus.scope() != Scope::Modal(modal) {
+                return;
+            }
+            let mut routes = Routes { owner: token, context, nav: &mut self.nav };
+            let outcome = self.search.model.handle(token, ticket, ready, focus, &[event], &mut routes);
+            if matches!(outcome, palette::Outcome::Closed | palette::Outcome::Invoked(_)) {
+                self.search.interrupt();
+                self.leave_commands(modal, window, cx);
+                self.search.reset();
+            }
+            cx.notify();
+        }
+
+        pub(super) fn search_key(
+            &mut self,
+            id: FocusId,
+            event: &KeyDownEvent,
+            window: &mut Window,
+            cx: &mut Context<Self>,
+        ) -> bool {
+            let Some(editor) = &self.search.editor else { return false };
+            if editor.permit.id() != id || event.prefer_character_input || editor.entity.read(cx).composing() {
+                return false;
+            }
+            let m = event.keystroke.modifiers;
+            if m.shift || m.alt || m.control || m.platform || m.function {
+                return false;
+            }
+            let action = match event.keystroke.key.as_str() {
+                "up" => palette::Event::Up,
+                "down" => palette::Event::Down,
+                "enter" => palette::Event::Enter { repeated: event.is_held },
+                "escape" if !event.is_held => palette::Event::Escape,
+                _ => return false,
+            };
+            self.search_input(palette::Focus::Search, action, window, cx);
+            true
+        }
+
+        fn take_search(&mut self, request: pv::Request<SessionToken>, window: &mut Window, cx: &mut Context<Self>) {
+            if !self.search.view.as_ref().is_some_and(|v| v.validate(&request).is_ok()) || self.search.cancelled {
+                return;
+            }
+            match *request.action() {
+                pv::Action::Close => self.search_input(palette::Focus::Close, palette::Event::Close, window, cx),
+                pv::Action::Activate(row) => {
+                    self.search_input(palette::Focus::Row(row), palette::Event::Click(row), window, cx)
+                }
+                pv::Action::RequestFocus(id) => {
+                    self.focus.request_focus(self.focus.stamp(), id, request.origin());
+                    self.focus.sync_focus(window, cx);
+                    cx.notify();
+                }
+                pv::Action::EditQuery(_) => (), // Only the retained editor may commit.
+            }
+        }
+
+        pub(super) fn search_event(&mut self, event: HostIntent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+            if let Some((_, modal, _)) = self.search.active {
+                match event {
+                    HostIntent::Dismiss(owner) if owner == modal => {
+                        self.search.interrupt();
+                        self.leave_commands(modal, window, cx);
+                        self.search.reset();
+                    }
+                    HostIntent::Activate(id) => {
+                        if let Some(req) =
+                            self.search.view.as_ref().and_then(|v| v.activate_control(id, Origin::Keyboard).ok())
+                        {
+                            self.take_search(req, window, cx);
+                        }
+                    }
+                    HostIntent::FocusChanged(_) => self.focus_changed(window, cx),
+                    _ => (),
+                }
+                return true;
+            }
+            if matches!(event,HostIntent::Activate(id) if id==trigger(self.owner,true).id)
+                && self.focus.scope() == Scope::Workspace
+            {
+                self.begin_search(window, cx);
+                return true;
+            }
+            false
+        }
+
+        pub(super) fn search_surface(
+            &mut self,
+            window: &mut Window,
+            cx: &mut Context<Self>,
+        ) -> gpui::Stateful<gpui::Div> {
+            let t = self.settings.theme.tokens();
+            if let Some(id) = self.search.view.as_ref().map(|v| v.search_id())
+                && let Some(editor) = self.editor(id, window, cx)
+                && let Some(view) = &self.search.view
+            {
+                let handles = self.command_handles(view.controls());
+                let parts = pv::native::Parts {
+                    view,
+                    editor: Some(editor),
+                    focus_handles: &handles,
+                    fallback: self.focus.fallback_handle(),
+                    keyboard_focus: self.focus.focused(),
+                    scroll: &self.search.scroll,
+                    reveal: &mut self.search.reveal,
+                    colours: pv::native::Colours {
+                        surface: t.surface(SurfaceRole::Panel).hex(),
+                        recessed: t.surface(SurfaceRole::Recessed).hex(),
+                        divider: t.edge(EdgeRole::Control).hex(),
+                        ink: t.text(TextRole::Primary).hex(),
+                        muted: t.text(TextRole::Secondary).hex(),
+                        selected: t.surface(SurfaceRole::Selected).hex(),
+                        focus: t.edge(EdgeRole::Focus).hex(),
+                        unavailable: t.text(TextRole::Disabled).hex(),
+                    },
+                };
+                if let Ok(element) = pv::native::render(parts, Rc::new(Self::take_search), cx) {
+                    return element;
+                }
+            }
+            self.search.editor = None;
+            div()
+                .id("commands-unavailable")
+                .track_focus(self.focus.fallback_handle())
+                .role(Role::Alert)
+                .child("Search unavailable · Esc to close")
+        }
+        pub(super) fn key_policy(&self) -> KeyPolicy {
+            KeyPolicy {
+                composing: self
+                    .search
+                    .editor
+                    .as_ref()
+                    .is_some_and(|e| e.composing && self.focus.focused() == Some(e.permit.id())),
+                ..Default::default()
+            }
+        }
+    }
+
     pub(super) struct Menu {
         gate: menu::MenuGate<SessionToken>,
         pub(super) active: Option<(OwnerEpoch, SessionToken, menu::Path)>,
@@ -1166,9 +1589,11 @@ pub mod native {
         }
 
         pub(super) fn command_buttons(&self, mut title: gpui::Div, cx: &Context<Self>) -> gpui::Div {
-            let row = trigger(self.owner, false);
-            if self.focus.binding(row.id).is_some() {
-                title = title.child(self.button(row.id, row.label, None, None, cx));
+            for search in [false, true] {
+                let row = trigger(self.owner, search);
+                if self.focus.binding(row.id).is_some() {
+                    title = title.child(self.button(row.id, row.label, None, None, cx));
+                }
             }
             title
         }
@@ -1449,6 +1874,7 @@ pub mod native {
             self.epoch = self.epoch.saturating_add(1);
             self.owner = OwnerEpoch(self.epoch);
             self.canvas_observers = None;
+            self.search.reset();
             self.menu.clear();
             self.mounts.clear();
             self.tools.clear();

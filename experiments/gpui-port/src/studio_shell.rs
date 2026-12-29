@@ -1407,5 +1407,53 @@ pub mod commands {
             assert!(gate.dispatch(ticket, ctx, &mut routes).is_err());
             Ok(())
         }
+
+        #[test]
+        fn committed_query_keeps_disabled_targets_inert_and_checks_row_revision() -> Result<(), &'static str> {
+            use menrva_gpui_experiment::command_palette_view as view;
+            let mut nav = Navigation::default();
+            let mut routes = Routes { owner: 7, context: Context::default(), nav: &mut nav };
+            let ready = p::Readiness {
+                canvas_shown: true,
+                input_quiescent: true,
+                commands_drained: true,
+                no_other_modal_or_mode: true,
+                no_held_or_dragging_input: true,
+                no_plugin_key_capture: true,
+            };
+            let mut model = p::Palette::default();
+            let ticket = model.open(7, ready, p::Focus::Canvas).map_err(|_| "open")?;
+            let epoch = OwnerEpoch(NonZeroU64::MAX);
+            let stamp = view::stamp(7, ticket, epoch, NonZeroU64::MIN);
+            let initial = view::Presentation::capture(
+                &model,
+                &routes,
+                stamp,
+                view::Geometry::for_body(640, 480),
+                view::SearchEditor::Ready,
+            )
+            .map_err(|_| "initial view")?;
+            let stale = initial.rows().iter().find(|r| r.available.is_ok()).ok_or("no route")?.ticket();
+            assert_eq!(initial.available_count(), 1);
+            let query = initial.edit_query("workspace layouts").map_err(|_| "edit")?;
+            let view::Action::EditQuery(text) = query.action() else { return Err("wrong action") };
+            model.set_query(7, ticket, text, p::Focus::Search).map_err(|_| "query")?;
+            assert_eq!(
+                model.handle(7, ticket, ready, p::Focus::Row(stale), &[p::Event::Click(stale)], &mut routes),
+                p::Outcome::Refused(p::Reject::Stale)
+            );
+            assert_eq!(
+                model.handle(7, ticket, ready, p::Focus::Search, &[p::Event::Enter { repeated: true }], &mut routes),
+                p::Outcome::NoAction
+            );
+            assert_eq!(
+                model.handle(7, ticket, ready, p::Focus::Search, &[p::Event::Enter { repeated: false }], &mut routes),
+                p::Outcome::Invoked(Receipt::Applied)
+            );
+            assert_eq!(routes.nav.page(), Page::Chooser);
+            model.release(7, ticket).map_err(|_| "release")?;
+            assert!(!model.shields_canvas());
+            Ok(())
+        }
     }
 }
