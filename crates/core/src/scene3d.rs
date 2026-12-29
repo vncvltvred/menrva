@@ -7562,9 +7562,9 @@ mod tests {
             let active = capture(st.canvas.as_deref().unwrap());
             let roles = linked.then(|| {
                 assert_eq!(scene.channel, 0);
-                scene.channels[scene.current].each_ref().map(|set| {
-                    capture(set.as_ref().unwrap().canvas.as_deref().unwrap())
-                })
+                scene.channels[scene.current]
+                    .each_ref()
+                    .map(|set| capture(set.as_ref().unwrap().canvas.as_deref().unwrap()))
             });
             ((scene.current, scene.channel), active, roles)
         };
@@ -7572,10 +7572,7 @@ mod tests {
         if let Some(roles) = &before.2 {
             let st = s.shared.state.lock();
             let scene = st.scene.as_ref().unwrap();
-            let receipt = |owner: &History| super::JointChannelStep {
-                canvas: owner.0,
-                made: owner.2[from].unwrap(),
-            };
+            let receipt = |owner: &History| super::JointChannelStep { canvas: owner.0, made: owner.2[from].unwrap() };
             let color = receipt(&before.1);
             let joint = scene.joint_steps[&scene.current].iter().find(|j| j.steps[0] == Some(color)).unwrap();
             assert_eq!(joint.steps, [Some(color), Some(receipt(&roles[0])), Some(receipt(&roles[1]))]);
