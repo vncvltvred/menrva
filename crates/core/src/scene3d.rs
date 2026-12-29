@@ -7494,6 +7494,64 @@ mod tests {
     use super::ModelFile;
     use crate::{CanvasSession, PenSample, PointerKind};
 
+    // A successful unnamed model step can return None from undo/redo.
+    // Witness the exact committed stack movement instead of requiring a name.
+    fn assert_model_history_move(s: &CanvasSession, undo: bool, linked: bool) {
+        type History = (u64, (usize, usize, u64), [Option<u64>; 2], [Option<String>; 2]);
+        let from = usize::from(!undo);
+        let to = 1 - from;
+        let capture = |c: &menrva_gpu::Canvas| -> History {
+            let counts = c.history_at();
+            assert_eq!(c.undo_steps(), counts.0);
+            assert_eq!(c.steps_made(), counts.2);
+            (c.id(), counts, [c.undo_step(), c.redo_step()], [c.undo_name(), c.redo_name()])
+        };
+        let read = || {
+            let st = s.shared.state.lock();
+            let scene = st.scene.as_ref().unwrap();
+            let active = capture(st.canvas.as_deref().unwrap());
+            let roles = linked.then(|| {
+                assert_eq!(scene.channel, 0);
+                scene.channels[scene.current].each_ref().map(|set| {
+                    capture(set.as_ref().unwrap().canvas.as_deref().unwrap())
+                })
+            });
+            ((scene.current, scene.channel), active, roles)
+        };
+        let before = read();
+        if let Some(roles) = &before.2 {
+            let st = s.shared.state.lock();
+            let scene = st.scene.as_ref().unwrap();
+            let receipt = |owner: &History| super::JointChannelStep {
+                canvas: owner.0,
+                made: owner.2[from].unwrap(),
+            };
+            let color = receipt(&before.1);
+            let joint = scene.joint_steps[&scene.current].iter().find(|j| j.steps[0] == Some(color)).unwrap();
+            assert_eq!(joint.steps, [Some(color), Some(receipt(&roles[0])), Some(receipt(&roles[1]))]);
+        }
+        let named = if undo { s.undo() } else { s.redo() };
+        let after = read();
+        assert_eq!(after.0, before.0);
+        let moved = |before: &History, after: &History| {
+            let made = before.2[from].unwrap();
+            assert_eq!(after.0, before.0);
+            let (u, r, n) = before.1;
+            assert_eq!(after.1, if undo { (u - 1, r + 1, n) } else { (u + 1, r - 1, n) });
+            assert_eq!(after.2[to], Some(made));
+            assert_ne!(after.2[from], Some(made));
+            assert_eq!(after.3[to], before.3[from]);
+        };
+        moved(&before.1, &after.1);
+        assert_eq!(named, before.1.3[from]);
+        if let Some(roles) = before.2 {
+            let after_roles = after.2.unwrap();
+            for (before, after) in roles.iter().zip(&after_roles) {
+                moved(before, after);
+            }
+        }
+    }
+
     /// A cube whose every face covers the whole texture.
     const CUBE: &str = "v -1 -1 -1\nv 1 -1 -1\nv 1 1 -1\nv -1 1 -1\nv -1 -1 1\nv 1 -1 1\nv 1 1 1\nv -1 1 1\n\
                         vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\n\
@@ -8137,6 +8195,7 @@ mod tests {
             return eprintln!("SKIPPED NATIVE MODEL SMUDGE BASELINE");
         }
         frame(&s, 200);
+        let initial = texels(&s);
         s.set_color(1.0, 0.0, 0.0);
         pen_across(&s, 55.0, 80.0, 100.0, 0.0);
         let warm = {
@@ -8157,7 +8216,8 @@ mod tests {
         assert!(warm.as_chunks::<4>().0.iter().any(|p| p[0] > 200 && p[2] < 100));
         // Replace the actual texture set's artwork, not the scratch
         // layer in the screen canvas, with a blue band.
-        assert!(s.undo().is_some());
+        assert_model_history_move(&s, true, false);
+        assert_eq!(texels(&s), initial);
         s.set_color(0.0, 0.0, 1.0);
         pen_across(&s, 55.0, 80.0, 100.0, 500.0);
         let blue = texels(&s);
@@ -8249,9 +8309,9 @@ mod tests {
         assert_eq!(ended.3, before.3 + 1);
         assert_eq!(ended.4, before.4.wrapping_add(1));
         assert_eq!(ended.5, before.5.saturating_add(1));
-        assert!(s.undo().is_some());
+        assert_model_history_move(&s, true, false);
         assert_eq!(texels(&s), blue);
-        assert!(s.redo().is_some());
+        assert_model_history_move(&s, false, false);
         assert_eq!(texels(&s), after);
     }
 
@@ -9335,9 +9395,9 @@ mod tests {
         let committed = history(&s);
         assert_eq!(committed.0, before.0 + 1);
         assert_eq!(committed.3, before.3 + 1);
-        assert!(s.undo().is_some());
+        assert_model_history_move(&s, true, false);
         assert_eq!(raw(&s), initial);
-        assert!(s.redo().is_some());
+        assert_model_history_move(&s, false, false);
         assert_eq!(raw(&s), expected);
 
         // A pending old pose may finish after a newer request. Only the
@@ -9620,10 +9680,10 @@ mod tests {
             frame_now();
             let committed = composite();
             assert_ne!(committed, base);
-            assert!(s.undo().is_some());
+            assert_model_history_move(&s, true, false);
             frame_now();
             assert_eq!(composite(), base);
-            assert!(s.redo().is_some());
+            assert_model_history_move(&s, false, false);
             frame_now();
             assert_eq!(composite(), committed);
             if let Some((old_projected, old_committed)) = &previous {
@@ -11589,9 +11649,9 @@ mod tests {
                     assert_ne!(after[k], initial[k], "actual channel {k} changed");
                     assert_eq!(steps(&s)[k], before[k] + 1);
                 }
-                assert!(s.undo().is_some());
+                assert_model_history_move(&s, true, true);
                 assert_eq!(paint(&s), initial);
-                assert!(s.redo().is_some());
+                assert_model_history_move(&s, false, true);
                 assert_eq!(paint(&s), after);
             }
             (initial, first, accumulated, after)
@@ -11787,9 +11847,9 @@ mod tests {
                     assert_eq!(joints.len(), 1);
                     assert!(joints[0].steps.iter().all(Option::is_some));
                 }
-                assert!(s.undo().is_some());
+                assert_model_history_move(&s, true, true);
                 assert_eq!(pixels(&s.shared.lock()), initial, "one linked undo removes only B");
-                assert!(s.redo().is_some());
+                assert_model_history_move(&s, false, true);
                 assert_eq!(pixels(&s.shared.lock()), after, "one linked redo restores exact B bytes");
             }
             (initial, after)
@@ -11960,9 +12020,9 @@ mod tests {
             begin(&s, None);
             finish(&s);
             assert_eq!(capture(&s).0, expected);
-            assert!(s.undo().is_some());
+            assert_model_history_move(&s, true, true);
             assert_eq!(capture(&s).0, before.0);
-            assert!(s.redo().is_some());
+            assert_model_history_move(&s, false, true);
             assert_eq!(capture(&s).0, expected);
         }
 
@@ -12106,12 +12166,12 @@ mod tests {
                 assert_eq!(joints.len(), 1);
                 assert!(joints[0].steps.iter().all(Option::is_some));
             }
-            assert!(s.undo().is_some());
+            assert_model_history_move(&s, true, true);
             let undone = capture(&s).0;
             assert_eq!(undone[0], before.0[0]);
             assert_eq!(undone[1], Some(vec![255; 64 * 64 * 4]));
             assert_eq!(undone[2], Some([0, 0, 0, 255].repeat(64 * 64)));
-            assert!(s.redo().is_some());
+            assert_model_history_move(&s, false, true);
             assert_eq!(capture(&s).0, expected.0);
         }
 
@@ -12138,12 +12198,12 @@ mod tests {
             begin(&s, None);
             finish(&s);
             assert_eq!(capture(&s).0, expected.0);
-            assert!(s.undo().is_some());
+            assert_model_history_move(&s, true, true);
             let undone = capture(&s).0;
             assert_eq!(undone[0], before.0[0]);
             assert_eq!(undone[1], Some(vec![255; 64 * 64 * 4]));
             assert_eq!(undone[2], Some([0, 0, 0, 255].repeat(64 * 64)));
-            assert!(s.redo().is_some());
+            assert_model_history_move(&s, false, true);
             assert_eq!(capture(&s).0, expected.0);
         }
 
@@ -12346,9 +12406,9 @@ mod tests {
             assert_eq!((recovered.0, recovered.2), (before.0.clone(), before.2));
             finish(&s);
             assert_eq!(capture(&s).0, finished);
-            assert!(s.undo().is_some());
+            assert_model_history_move(&s, true, true);
             assert_eq!(capture(&s).0, before.0);
-            assert!(s.redo().is_some());
+            assert_model_history_move(&s, false, true);
             assert_eq!(capture(&s).0, finished);
         }
 
@@ -12618,9 +12678,9 @@ mod tests {
                 assert_eq!(joints.len(), 1);
                 assert!(joints[0].steps.iter().all(Option::is_some));
             }
-            assert!(s.undo().is_some());
+            assert_model_history_move(&s, true, true);
             assert_eq!(pixels(&s), initial);
-            assert!(s.redo().is_some());
+            assert_model_history_move(&s, false, true);
             assert_eq!(pixels(&s), expected);
         }
         assert_eq!(gpu.errors(), 0);
@@ -12860,9 +12920,9 @@ mod tests {
             assert_eq!((ended.0[k].0, ended.0[k].3), (before.0[k].0 + 1, before.0[k].3 + 1));
         }
         assert_eq!((ended.1, ended.2), (before.1.wrapping_add(1), before.2.saturating_add(1)));
-        assert!(s.undo().is_some());
+        assert_model_history_move(&s, true, true);
         assert_eq!(pixels(&s), initial);
-        assert!(s.redo().is_some());
+        assert_model_history_move(&s, false, true);
         assert_eq!(pixels(&s), expected);
         assert_eq!(gpu.errors(), 0);
     }
@@ -17470,6 +17530,7 @@ f 1/1 2/2",
             return;
         }
         frame(&s, 200);
+        let initial = texels(&s);
         dab(&s);
         let history = || {
             let st = s.shared.lock();
@@ -17483,7 +17544,8 @@ f 1/1 2/2",
         assert!(s.set_model_texture(0, 4, [173, 173, 173, 255].repeat(64 * 64)));
         assert_eq!(s.edits(), edits + 2);
         assert_eq!(history(), before, "surface map edits must not add or consume a paint step");
-        assert!(s.undo().is_some());
+        assert_model_history_move(&s, true, false);
+        assert_eq!(texels(&s), initial);
         {
             let st = s.shared.lock();
             let maps = &st.scene.as_ref().unwrap().surface_maps;
@@ -19217,7 +19279,7 @@ f 4/4/2 5/5/2 6/6/2 7/7/2
         let a2 = pictures(&s);
         assert!((0..3).all(|k| a0[k] != a1[k] && a1[k] != a2[k]));
         // Keep one link in undo and a second link only in redo while visiting B.
-        assert!(s.undo().is_some());
+        assert_model_history_move(&s, true, true);
         assert!(pictures(&s) == a1, "all three maps undid the second A stroke");
 
         s.choose_texture_set(1);
@@ -19257,23 +19319,23 @@ f 4/4/2 5/5/2 6/6/2 7/7/2
         }
         let (b_prior, b_last) = (b_prior.unwrap(), b_last.unwrap());
         assert!((0..3).all(|k| b_prior[k] != b_last[k]));
-        assert!(s.undo().is_some());
+        assert_model_history_move(&s, true, true);
         assert!(pictures(&s) == b_prior, "B's own linked history remains intact");
-        assert!(s.redo().is_some());
+        assert_model_history_move(&s, false, true);
         assert!(pictures(&s) == b_last);
 
         s.choose_texture_set(0);
         assert!(pictures(&s) == a1);
-        assert!(s.redo().is_some());
+        assert_model_history_move(&s, false, true);
         assert!(pictures(&s) == a2, "A's retained redo still follows both material maps after B churn");
-        assert!(s.undo().is_some());
+        assert_model_history_move(&s, true, true);
         assert!(pictures(&s) == a1);
-        assert!(s.undo().is_some());
+        assert_model_history_move(&s, true, true);
         assert!(pictures(&s) == a0, "A's retained undo still follows both material maps");
-        assert!(s.redo().is_some());
+        assert_model_history_move(&s, false, true);
         assert!(pictures(&s) == a1);
         // No additional step was inserted by retaining or following the links.
-        assert!(s.redo().is_some());
+        assert_model_history_move(&s, false, true);
         assert!(pictures(&s) == a2);
         assert!(!s.info().can_redo);
 
