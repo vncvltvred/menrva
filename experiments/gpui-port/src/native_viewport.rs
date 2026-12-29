@@ -367,7 +367,7 @@ fn image(bytes: Vec<u8>, extent: Extent) -> Result<Arc<RenderImage>, ViewError> 
     // GPUI's image::Frame container carries BGRA in this API. from_raw takes
     // ownership without interpreting channels. Alpha is exactly 255.
     let buffer = image::RgbaImage::from_raw(extent.width, extent.height, bytes).ok_or(ViewError::Image)?;
-    Ok(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
+    Ok(Arc::new(RenderImage::new([image::Frame::new(buffer)])))
 }
 
 fn snapped(bounds: Bounds<Pixels>, scale: f32, limits: TargetLimits) -> Result<Option<Geometry>, GeometryError> {
