@@ -469,7 +469,7 @@ pub mod native {
             element = if side == DockSide::Bottom { element.cursor_row_resize() } else { element.cursor_col_resize() };
             element = element.on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |view, event, window, cx| {
+                cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
                     let value = if side == DockSide::Bottom { event.position.y } else { event.position.x };
                     start(
                         view,
