@@ -215,14 +215,37 @@ impl Coefficients {
     pub fn infinite_reflectance(&self) -> [Option<f64>; N] {
         let mut out = [None; N];
         for ((value, &k), &s) in out.iter_mut().zip(&self.k).zip(&self.s) {
-            if k == 0. && s == 0. {
-                continue;
-            }
-            let q = k.sqrt() * (k + 2. * s).sqrt();
-            *value = Some(s / (k + s + q));
+            *value = infinite_terms(k, s).map(|(_, denominator)| s / denominator);
         }
         out
     }
+}
+
+// Shared factors for the admitted semi-infinite two-flux model.
+// Preserve the existing reflectance arithmetic and undefined empty band.
+fn infinite_terms(k: f64, s: f64) -> Option<(f64, f64)> {
+    if k == 0. && s == 0. {
+        return None;
+    }
+    let q = k.sqrt() * (k + 2. * s).sqrt();
+    Some((q, k + s + q))
+}
+
+/// Direct opaque-limit absorption, not 1 minus rounded reflectance.
+/// A weakly absorbing semi-infinite scatterer may have R rounded to 1
+/// but a separately representable positive fraction of optical loss.
+fn infinite_band(k: f64, s: f64) -> Option<Band> {
+    infinite_terms(k, s).map(|(q, denominator)| Band {
+        reflectance: s / denominator,
+        transmittance: 0.,
+        absorption: if k == 0. {
+            0.
+        } else if s == 0. {
+            1.
+        } else {
+            (k + q) / denominator
+        },
+    })
 }
 
 #[derive(Clone, Debug, PartialEq)]

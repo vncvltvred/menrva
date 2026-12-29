@@ -119,7 +119,8 @@ pub fn compare(
     let top = film(upper.coefficients(), upper_d, &[0.; N]).map_err(StudyError::Film)?;
     let bottom = film(lower.coefficients(), lower_d, support).map_err(StudyError::Film)?;
     let bottom_white = film(lower.coefficients(), lower_d, &[1.; N]).map_err(StudyError::Film)?;
-    let infinite = lower.coefficients().infinite_reflectance();
+    let c = lower.coefficients();
+    let infinite = c.absorption().iter().zip(c.scattering()).map(|(&k, &s)| infinite_band(k, s));
     let mut bands = Vec::with_capacity(N);
     let mut max_balance_error = 0.0_f64;
     for ((((((nm, u), l), g), r), w), limit) in wavelengths()
@@ -135,7 +136,10 @@ pub fn compare(
         let finite = Shares::from_trace(trace(Some(l), g)?);
         let white = Shares::from_trace(trace(Some(l), 1.)?);
         let upper_only = Shares::from_trace(trace(None, g)?);
-        let infinite = limit.map(|rho| trace(None, rho).map(Shares::opaque_lower)).transpose()?;
+        let infinite = limit
+            .map(|b| wet_optics::trace_symmetric_opaque_limit(u, b).map(Shares::opaque_lower))
+            .transpose()
+            .map_err(StudyError::Trace)?;
         for f in [Some(finite), Some(white), Some(upper_only), infinite].into_iter().flatten() {
             max_balance_error = max_balance_error.max(f.balance_error);
         }
@@ -146,7 +150,7 @@ pub fn compare(
             support: g,
             lower_return: r,
             lower_on_white: w,
-            lower_infinite: limit,
+            lower_infinite: limit.map(|b| b.reflectance),
             finite,
             white,
             upper_only,
@@ -255,6 +259,68 @@ mod tests {
             near(b.finite.upper_loss + b.finite.lower_loss, joined.film_absorption[i]);
             near(b.finite.support_loss, joined.backing_absorption[i]);
         }
+    }
+    #[test]
+    fn spectral_layers_semi_infinite_direct_loss_survives_rounded_white_and_ordinary_controls() {
+        // Original synthetic uniform bands. Kubelka's Rinf = S/(K+S+q)
+        // gives Ainf = (K+q)/(K+S+q), q=sqrt(K*(K+2S)).
+        let clear = plain("Transparent upper", 0., 0.);
+        let g = [0.37; N];
+        let tiny = plain("Weak absorption", 1e-40, 1.);
+        let b = compare(&clear, 0.4, &tiny, 0.6, &g).unwrap();
+        let inf = b.bands[0].infinite.unwrap();
+        assert_eq!(b.bands[0].lower_infinite, Some(1.));
+        assert_eq!(inf.reflected, 1.);
+        assert_eq!(1. - inf.reflected, 0.);
+        let expected = 1.414213562373095e-20_f64;
+        assert!((inf.lower_loss - expected).abs() <= 4e-36);
+        assert_eq!(inf.upper_loss, 0.);
+        assert_eq!(inf.support_loss, 0.);
+        closure(inf);
+
+        // A nontransparent upper delivers its actual transmitted
+        // fraction into the semi-infinite lower; no unreturned support.
+        let absorber = plain("Absorbing upper", std::f64::consts::LN_2, 0.);
+        let b = compare(&absorber, 1., &tiny, 0.6, &g).unwrap();
+        let inf = b.bands[0].infinite.unwrap();
+        near(inf.reflected, 0.25);
+        near(inf.upper_loss, 0.75);
+        assert!((inf.lower_loss - expected * 0.5).abs() <= 3e-36);
+        assert_eq!(inf.support_loss, 0.);
+        closure(inf);
+
+        // Exact transparent-upper limits; true conservative and empty
+        // bands must never acquire a numerical absorption from rounding.
+        for (k, s, rho, loss) in [(0., 1., 1., 0_f64), (-0., 1., 1., 0.), (1., 0., 0., 1.), (0.25, 1., 0.5, 0.5)] {
+            let lower = plain("Ordinary lower", k, s);
+            let b = compare(&clear, 0., &lower, 0.6, &g).unwrap();
+            assert_eq!(b.bands[0].lower_infinite, Some(rho));
+            let inf = b.bands[0].infinite.unwrap();
+            assert_eq!((inf.reflected, inf.lower_loss, inf.upper_loss, inf.support_loss), (rho, loss, 0., 0.));
+            assert_eq!(inf.lower_loss.to_bits(), loss.to_bits());
+            closure(inf);
+            let finite = film(lower.coefficients(), 0.6, &g).unwrap();
+            near(b.bands[0].finite.reflected, finite.reflectance[0]);
+            near(b.bands[0].finite.lower_loss, finite.film_absorption[0]);
+            near(b.bands[0].finite.support_loss, finite.backing_absorption[0]);
+        }
+        let empty = compare(&clear, 0., &clear, 0.6, &g).unwrap();
+        assert!(empty.bands.iter().all(|b| b.lower_infinite.is_none() && b.infinite.is_none()));
+
+        for (k, s, expected) in
+            [(f64::from_bits(1), 1e6, 3.1434555694052573e-165_f64), (1e6, 1e6, 0.7320508075688773_f64)]
+        {
+            let lower = plain("Extreme lower", k, s);
+            let result = compare(&clear, 0., &lower, 0.6, &g).unwrap();
+            let band = result.bands[0];
+            assert_eq!(band.lower_infinite, lower.coefficients().infinite_reflectance()[0]);
+            let inf = band.infinite.unwrap();
+            assert!((inf.lower_loss / expected - 1.).abs() < 5e-15);
+            closure(inf);
+        }
+        eprintln!(
+            "PIGMENT SEMI-INFINITE DIRECT LOWER LOSS EXECUTED rounded white, exact zero, empty, ordinary and extreme"
+        );
     }
     #[test]
     fn spectral_layers_finite_support_visibility_opaque_limits_and_layer_order() {

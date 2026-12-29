@@ -442,15 +442,22 @@ impl LayerPanel {
             ui.ctx().copy_text(r.text());
         }
         ui.small(tr("Analytical infinite lower reflectance is undefined for K=S=0; zero thickness, actual finite thickness and infinite optical thickness are separate concepts. No spectral inference from RGB, interface Fresnel/gloss, wet/dry conversion, calibration, CIE swatch or painting action."));
+        ui.small(tr("Analytical lower loss is evaluated directly. Rounded returned fraction can be one while the independently represented loss is positive; this is not measurement precision."));
     }
 }
 
+fn share_number(value: f64) -> String {
+    let normal = format!("{value:.7}");
+    // Do not display a genuine nonzero optical share as false zero.
+    // Retain existing ordinary seven-place readout and literal zero.
+    if value > 0. && normal == "0.0000000" { format!("{value:.6e}") } else { normal }
+}
 fn shares_ui(ui: &mut Ui, label: &str, v: Shares) {
     ui.label(label);
-    ui.monospace(format!("{:.7}", v.reflected));
-    ui.monospace(format!("{:.7}", v.upper_loss));
-    ui.monospace(format!("{:.7}", v.lower_loss));
-    ui.monospace(format!("{:.7}", v.support_loss));
+    ui.monospace(share_number(v.reflected));
+    ui.monospace(share_number(v.upper_loss));
+    ui.monospace(share_number(v.lower_loss));
+    ui.monospace(share_number(v.support_loss));
     ui.end_row();
 }
 fn band_ui(ui: &mut Ui, b: &BandStudy) {
@@ -800,6 +807,112 @@ mod tests {
         assert_eq!(report.summary.max_limit.map(f64::to_bits), Some(0_f64.to_bits()));
         assert_eq!(report.summary.missing_limits, 0);
         assert_exact(report);
+    }
+
+    #[test]
+    fn native_finite_backing_semi_infinite_loss_distinct_from_rounded_white_copy() {
+        let ctx = Context::default();
+        crate::look::install_fonts_now(&ctx);
+        let protocol = Protocol::new(
+            Units::VirtualInverseLength,
+            Origin::Model,
+            "Original model medium",
+            "Original diffuse protocol",
+        )
+        .unwrap();
+        let slot = |name: &str, top: bool| {
+            let mut csv = format!("{}\n", Units::VirtualInverseLength.csv_header());
+            for (i, nm) in mix::wavelengths().into_iter().enumerate() {
+                let coefficients = if top {
+                    "0,0"
+                } else {
+                    match i % 5 {
+                        0 => "1e-40,1",
+                        1 => "0,1",
+                        2 => "1,0",
+                        3 => "0,0",
+                        _ => "0.25,1",
+                    }
+                };
+                let _ = writeln!(csv, "{nm},{coefficients}");
+            }
+            Slot::csv(name, protocol.clone(), csv.as_bytes()).unwrap()
+        };
+        let slots = [Some(slot("Transparent upper", true)), Some(slot("Distinct lower limits", false)), None, None];
+        let original = slots.clone();
+        let g = Ground::Ideal(0.37);
+        let mut p = LayerPanel::default();
+        for _ in 0..3 {
+            frame(&ctx, &mut p, &slots, g.clone(), vec![]);
+        }
+        let at = p.evaluate_rect.unwrap();
+        click(&ctx, &mut p, &slots, g.clone(), at);
+        let r = p.report.as_ref().unwrap();
+        let expected = 1.414213562373095e-20_f64;
+        let band = &r.result.bands[0];
+        assert_eq!(band.lower_infinite, Some(1.));
+        let shares = band.infinite.unwrap();
+        assert_eq!(shares.reflected, 1.);
+        assert!((shares.lower_loss - expected).abs() < 4e-36);
+        assert_eq!(shares.upper_loss, 0.);
+        assert_eq!(shares.support_loss, 0.);
+        assert_eq!(r.result.bands[1].infinite.unwrap().lower_loss, 0.);
+        assert_eq!(r.result.bands[2].infinite.unwrap().lower_loss, 1.);
+        assert!(r.result.bands[3].infinite.is_none());
+        assert_eq!(r.result.bands[4].infinite.unwrap().lower_loss, 0.5);
+
+        // Real native row must not conceal the independently positive
+        // loss as 0.0000000 when rounded reflected fraction remains 1.
+        fn contains(shape: &egui::Shape, wanted: &str) -> bool {
+            match shape {
+                egui::Shape::Text(t) => t.galley.text() == wanted,
+                egui::Shape::Vec(v) => v.iter().any(|s| contains(s, wanted)),
+                _ => false,
+            }
+        }
+        let visible = share_number(shares.lower_loss);
+        assert_eq!(visible, "1.414214e-20");
+        assert_eq!(share_number(0.), "0.0000000");
+        assert_eq!(share_number(0.5), "0.5000000");
+        let mut output = ctx.run_ui(
+            RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 1600.))), ..Default::default() },
+            |ui| p.show(ui, true, &slots, Some(g.borrowed())),
+        );
+        assert!(output.shapes.iter().any(|s| contains(&s.shape, &visible)));
+        output.textures_delta.clear();
+
+        let at = p.copy_rect.unwrap();
+        let copy = click(&ctx, &mut p, &slots, g.clone(), at)
+            .into_iter()
+            .find_map(|c| match c {
+                OutputCommand::CopyText(s) => Some(s),
+                _ => None,
+            })
+            .expect("actual finite-backing report clipboard");
+        let mut rows = copy.lines().skip_while(|line| !line.starts_with("nm\t"));
+        let headers = rows.next().unwrap().split('\t').collect::<Vec<_>>();
+        let lower_r = headers.iter().position(|c| *c == "lower R infinity").unwrap();
+        let limit_loss = headers.iter().position(|c| *c == "limit lower loss").unwrap();
+        for (i, line) in rows.enumerate() {
+            let fields = line.split('\t').collect::<Vec<_>>();
+            match i % 5 {
+                0 => {
+                    assert_eq!(fields[lower_r].parse::<f64>().unwrap(), 1.);
+                    assert_eq!(fields[limit_loss].parse::<f64>().unwrap().to_bits(), shares.lower_loss.to_bits());
+                }
+                1 => assert_eq!(fields[limit_loss].parse::<f64>().unwrap().to_bits(), 0_f64.to_bits()),
+                2 => assert_eq!(fields[limit_loss].parse::<f64>().unwrap(), 1.),
+                3 => assert_eq!(fields[limit_loss], "undefined"),
+                _ => assert_eq!(fields[limit_loss].parse::<f64>().unwrap(), 0.5),
+            }
+        }
+        assert_eq!(
+            copy.lines().filter(|row| row.split('\t').next().is_some_and(|x| x.parse::<u16>().is_ok())).count(),
+            mix::N
+        );
+        assert_eq!(slots, original);
+        assert_eq!(p.report.as_ref().unwrap().ground, g);
+        eprintln!("NATIVE SEMI-INFINITE LOWER DIRECT LOSS VISIBLE AND EXACT CLIPBOARD EXECUTED");
     }
 
     #[test]

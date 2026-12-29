@@ -223,7 +223,21 @@ pub(crate) struct Flux {
 /// mirrors. A closed perfect-return cavity with zero T admits no incident
 /// flux from above. Reciprocal passivity makes t/denominator at most one.
 fn trace(layers: &[Port], rho: f64) -> Result<Flux, Error> {
-    if layers.is_empty() || layers.len() > 2 || !rho.is_finite() || !(0. ..=1.).contains(&rho) {
+    trace_opaque(layers, rho, 1. - rho)
+}
+
+/// An analytical, physically opaque terminal can have separately
+/// calculated nonreturn even when its reflectance rounds to one.
+/// Declared ordinary reflectance grounds still use exactly 1-rho.
+fn trace_opaque(layers: &[Port], rho: f64, terminal_loss: f64) -> Result<Flux, Error> {
+    if layers.is_empty()
+        || layers.len() > 2
+        || !rho.is_finite()
+        || !(0. ..=1.).contains(&rho)
+        || !terminal_loss.is_finite()
+        || !(0. ..=1.).contains(&terminal_loss)
+        || (rho + terminal_loss - 1.).abs() > EPS
+    {
         return Err(Error::Passive);
     }
     let n = layers.len();
@@ -233,7 +247,8 @@ fn trace(layers: &[Port], rho: f64) -> Result<Flux, Error> {
     for i in (0..n).rev() {
         let p = layers[i];
         let b = returned[i + 1];
-        let denom = (1. - p.back) + p.back * (1. - b);
+        let nonreturn = if i + 1 == n { terminal_loss } else { 1. - b };
+        let denom = (1. - p.back) + p.back * nonreturn;
         let x = if denom == 0. {
             if p.t != 0. {
                 return Err(Error::Passive);
@@ -254,7 +269,7 @@ fn trace(layers: &[Port], rho: f64) -> Result<Flux, Error> {
         loss[i] = unit(p.front_loss * d + p.back_loss * up)?;
         d = down;
     }
-    let ground = unit((1. - rho) * d)?;
+    let ground = unit(terminal_loss * d)?;
     let residual = (returned[0] + loss[0] + loss[1] + ground - 1.).abs();
     if residual > EPS {
         return Err(Error::Balance);
@@ -301,6 +316,15 @@ pub(crate) fn trace_symmetric(upper: mix::Band, lower: Option<mix::Band>, rho: f
         Some(lower) => trace(&[upper, Port::from_band(lower)?], rho),
         None => trace(&[upper], rho),
     }
+}
+
+/// Analytical semi-infinite lower film: its nonreturn is explicitly
+/// absorbed in that film, not inferred from its rounded R.
+pub(crate) fn trace_symmetric_opaque_limit(upper: mix::Band, limit: mix::Band) -> Result<Flux, Error> {
+    if limit.transmittance != 0. {
+        return Err(Error::Passive);
+    }
+    trace_opaque(&[Port::from_band(upper)?], limit.reflectance, limit.absorption)
 }
 
 #[derive(Clone, Debug, PartialEq)]
