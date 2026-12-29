@@ -492,7 +492,7 @@ fn decode(dir: &Path, stamp: Stamp, cancelled: &AtomicBool) -> Option<Pixels> {
 pub mod native {
     use super::*;
     use crate::gallery_model::{Scope, Sort};
-    use crate::studio_theme::{ChromeTokens, EdgeRole, SurfaceRole, TextRole, Theme, native::colour};
+    use crate::studio_theme::{ChromeMetrics, ChromeTokens, EdgeRole, SurfaceRole, TextRole, Theme, native::colour};
     use gpui::{App, ObjectFit, RenderImage, Role, ScrollHandle, Window, div, img, prelude::*, px};
     use std::collections::HashMap;
 
@@ -639,11 +639,17 @@ pub mod native {
             label: &'static str,
             action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
             cx: &mut Context<Self>,
-        ) -> impl IntoElement {
+        ) -> gpui::Stateful<gpui::Div> {
+            let target = px(ChromeMetrics::STANDARD.target_min as f32);
             div()
                 .id(id)
                 .role(Role::Button)
                 .aria_label(label)
+                .min_w(target)
+                .min_h(target)
+                .flex()
+                .items_center()
+                .justify_center()
                 .px_3()
                 .py_2()
                 .rounded_md()
@@ -657,18 +663,32 @@ pub mod native {
         }
     }
 
+    // Keep wrapped controls reachable in narrow panes without pushing
+    // the artwork list or the opposite strip out of the visible area.
+    fn controls(id: &'static str) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id(id)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .flex_shrink_0()
+            .min_h_0()
+            .max_h(gpui::relative(0.25))
+            .overflow_y_scroll()
+    }
+
     impl Render for GalleryPane {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let t = self.theme.tokens();
             let title = if self.open.is_some() { "Gallery" } else { "Gallery · read only" };
             let filter = self.view.filter();
-            let mut bar =
-                div().flex().flex_wrap().items_center().gap_2().flex_shrink_0().child(div().text_xl().child(title));
+            let mut bar = controls("gallery-controls").child(div().text_xl().child(title));
             if self.view.state() == State::Loading {
                 bar = bar.child(Self::button(
                     t,
                     "gallery-cancel",
-                    "Cancel",
+                    "Cancel loading",
                     |p, _, cx| {
                         p.view.cancel_refresh();
                         cx.notify();
@@ -676,42 +696,48 @@ pub mod native {
                     cx,
                 ));
             } else if !self.reading {
-                bar = bar.child(Self::button(t, "gallery-refresh", "Refresh", |p, _, cx| p.refresh(cx), cx));
+                bar = bar.child(Self::button(t, "gallery-refresh", "Refresh gallery", |p, _, cx| p.refresh(cx), cx));
             }
-            let (sort_label, next_sort) = match filter.sort {
-                Sort::Gallery => ("Gallery order", Sort::Recent),
-                Sort::Recent => ("Most recent", Sort::Title),
-                Sort::Title => ("Title", Sort::Gallery),
+            let (sort_label, sort_hint, next_sort) = match filter.sort {
+                Sort::Gallery => ("Sort · Gallery order", "Activate to sort by most recent.", Sort::Recent),
+                Sort::Recent => ("Sort · Most recent", "Activate to sort by title.", Sort::Title),
+                Sort::Title => ("Sort · Title", "Activate to restore Gallery order.", Sort::Gallery),
             };
-            let (scope_label, next_scope) = match filter.scope {
-                Scope::All => ("All artwork", Scope::Loose),
-                Scope::Loose => ("Outside stacks", Scope::Stacked),
-                Scope::Stacked => ("In stacks", Scope::All),
+            let (scope_label, scope_hint, next_scope) = match filter.scope {
+                Scope::All => ("Show · All artwork", "Activate to show artwork outside stacks.", Scope::Loose),
+                Scope::Loose => ("Show · Outside stacks", "Activate to show artwork in stacks.", Scope::Stacked),
+                Scope::Stacked => ("Show · In stacks", "Activate to show all artwork.", Scope::All),
             };
             bar = bar
-                .child(Self::button(
-                    t,
-                    "gallery-sort",
-                    sort_label,
-                    move |p, _, cx| {
-                        p.filter(Filter { sort: next_sort, ..p.view.filter().clone() }, cx);
-                    },
-                    cx,
-                ))
-                .child(Self::button(
-                    t,
-                    "gallery-scope",
-                    scope_label,
-                    move |p, _, cx| {
-                        p.filter(Filter { scope: next_scope, ..p.view.filter().clone() }, cx);
-                    },
-                    cx,
-                ));
+                .child(
+                    Self::button(
+                        t,
+                        "gallery-sort",
+                        sort_label,
+                        move |p, _, cx| {
+                            p.filter(Filter { sort: next_sort, ..p.view.filter().clone() }, cx);
+                        },
+                        cx,
+                    )
+                    .aria_description(sort_hint),
+                )
+                .child(
+                    Self::button(
+                        t,
+                        "gallery-scope",
+                        scope_label,
+                        move |p, _, cx| {
+                            p.filter(Filter { scope: next_scope, ..p.view.filter().clone() }, cx);
+                        },
+                        cx,
+                    )
+                    .aria_description(scope_hint),
+                );
             if filter != &Filter::default() {
                 bar = bar.child(Self::button(
                     t,
                     "gallery-clear",
-                    "Reset",
+                    "Reset filters",
                     |p, _, cx| p.filter(Filter::default(), cx),
                     cx,
                 ));
@@ -814,17 +840,27 @@ pub mod native {
             }
             let page = self.view.first() / PAGE_ROWS;
             let count = self.view.count();
-            let mut footer = div().flex().flex_wrap().items_center().gap_2().flex_shrink_0();
+            let mut footer = controls("gallery-pagination");
             if let Some(label) = self.view.page_label() {
                 footer = footer.child(div().id("gallery-count").role(Role::Status).child(label));
             }
             if let Some(prev) = page.checked_sub(1) {
-                footer =
-                    footer.child(Self::button(t, "gallery-prev", "Previous", move |p, _, cx| p.page(prev, cx), cx));
+                footer = footer.child(Self::button(
+                    t,
+                    "gallery-prev",
+                    "Previous page",
+                    move |p, _, cx| p.page(prev, cx),
+                    cx,
+                ));
             }
             if self.view.first() + PAGE_ROWS < count {
-                footer =
-                    footer.child(Self::button(t, "gallery-next", "Next", move |p, _, cx| p.page(page + 1, cx), cx));
+                footer = footer.child(Self::button(
+                    t,
+                    "gallery-next",
+                    "Next page",
+                    move |p, _, cx| p.page(page + 1, cx),
+                    cx,
+                ));
             }
             if self.open.is_some()
                 && let Some(token) = selected
