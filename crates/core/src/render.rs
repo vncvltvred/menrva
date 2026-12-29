@@ -237,6 +237,7 @@ fn draw_into(shared: &Arc<Shared>, window: &Window, reopening: bool) -> Ended {
 
     let overlap = crate::frame_loop::overlaps(gpu.is_gl(), gpu.is_weak());
     let conservative = gpu.conservative_graphics_compatibility();
+    let qualification_gpu = conservative.then(|| gpu.clone());
     if conservative {
         log::info!(
             "compatibility profile: qualifying first window presentation on {:?} ({:?})",
@@ -262,20 +263,33 @@ fn draw_into(shared: &Arc<Shared>, window: &Window, reopening: bool) -> Ended {
     };
     let mut pipelines_kept = false;
     let ended = crate::frame_loop::draw_loop(shared, &mut screen, || {
-        if conservative {
+        if let Some(gpu) = &qualification_gpu {
             let st = shared.lock();
-            if st.canvas_failed
+            if st.stop
+                || st.canvas_failed
                 || st.canvas.as_ref().is_none_or(|canvas| canvas.display_blank())
-                || st.gpu.as_ref().is_none_or(Gpu::is_lost)
+                || st.gpu.as_ref().is_none_or(|current| current.device != gpu.device || current.is_lost())
+                || gpu.is_lost()
             {
-                // A cleared/blank image is not evidence that the canvas works. Leave the
-                // attempt unqualified and do not start optional pipeline checks.
+                // A stopped/replaced window, a lost device, or a cleared/blank image does not
+                // qualify the attempted canvas. Never use the receipt to qualify another device.
                 return;
             }
-        }
-        showing.shown();
-        if !std::mem::replace(&mut pipelines_kept, true) {
-            keep_pipelines(shared);
+            drop(st);
+            if gpu.is_lost() {
+                return;
+            }
+            showing.shown();
+            // Optional work is bound to the same qualified device, not a subsequently replaced
+            // shared device. The worker checks once more before native work.
+            if !std::mem::replace(&mut pipelines_kept, true) && !gpu.is_lost() {
+                keep_pipelines_on(gpu.clone(), true);
+            }
+        } else {
+            showing.shown();
+            if !std::mem::replace(&mut pipelines_kept, true) {
+                keep_pipelines(shared);
+            }
         }
     });
     // (the window's surface let go before another is made on it)
@@ -373,14 +387,16 @@ impl crate::frame_loop::Screen for WindowScreen {
                 if self.gpu.is_lost() {
                     return PresentationReceipt::Lost;
                 }
-                let finished = self.gpu.finished(&sent);
-                if self.gpu.is_lost() {
-                    PresentationReceipt::Lost
-                } else if finished {
-                    PresentationReceipt::Complete
-                } else {
-                    PresentationReceipt::Waiting
-                }
+                // Unlike Gpu::finished, inspect the poll result instead of discarding an
+                // error. The receipt callback can have been invoked immediately before the
+                // loss callback, so no callback alone qualifies this surface.
+                // Require a poll *after* observing the receipt. A receipt newly delivered
+                // by this poll waits for the next observation, including any loss notification
+                // delivered alongside that receipt.
+                let receipt_seen = sent.seen_done().is_some();
+                let polled = menrva_gpu::poll(&self.gpu.device, wgpu::PollType::Poll);
+                // A poll panic/error is not by itself evidence of a lost device.
+                PresentationReceipt::observed(polled.is_ok(), receipt_seen, self.gpu.is_lost())
             },
             std::time::Instant::now,
             std::thread::sleep,
@@ -441,10 +457,23 @@ impl crate::frame_loop::Screen for WindowScreen {
 /// [`Gpu::check_in_place_ahead`]).
 fn keep_pipelines(shared: &Shared) {
     let Some(gpu) = shared.lock().gpu.clone() else { return };
+    keep_pipelines_on(gpu, false);
+}
+
+fn keep_pipelines_on(gpu: Gpu, conservative: bool) {
     let thread = std::thread::Builder::new().name("procraft-keep-pipelines".to_owned());
     let after_first_frame = move || {
+        if conservative && gpu.is_lost() {
+            return;
+        }
         gpu.keep_pipelines();
+        if conservative && gpu.is_lost() {
+            return;
+        }
         gpu.check_carry_ahead();
+        if conservative && gpu.is_lost() {
+            return;
+        }
         gpu.check_in_place_ahead();
     };
     if let Err(e) = thread.spawn(after_first_frame) {

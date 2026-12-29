@@ -322,6 +322,25 @@ pub(crate) enum PresentationReceipt {
     Waiting,
     Complete,
     Lost,
+    /// A poll failed, but the device's loss callback did not confirm a device loss.
+    Unconfirmed,
+}
+
+impl PresentationReceipt {
+    /// A submission callback alone cannot establish qualification: wgpu may invoke it
+    /// before a queued device-loss callback. Require a successful explicit poll as well,
+    /// and let any observed loss take precedence over the receipt or poll outcome.
+    pub(crate) const fn observed(poll_succeeded: bool, receipt_seen: bool, lost: bool) -> Self {
+        if lost {
+            Self::Lost
+        } else if !poll_succeeded {
+            Self::Unconfirmed
+        } else if receipt_seen {
+            Self::Complete
+        } else {
+            Self::Waiting
+        }
+    }
 }
 
 const FIRST_PRESENT_MOST: Duration = Duration::from_secs(3);
@@ -350,6 +369,9 @@ pub(crate) fn wait_for_first_presentation(
         }
         if receipt == PresentationReceipt::Lost {
             return Err(Ended::Lost);
+        }
+        if receipt == PresentationReceipt::Unconfirmed {
+            return Err(Ended::PresentationUnconfirmed);
         }
         let left = until.saturating_duration_since(clock());
         if left.is_zero() {
@@ -857,6 +879,18 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn receipt_observation_rejects_poll_failure_and_loss_despite_callback() {
+        use super::PresentationReceipt as Receipt;
+        for seen in [false, true] {
+            assert_eq!(Receipt::observed(false, seen, true), Receipt::Lost);
+            assert_eq!(Receipt::observed(true, seen, true), Receipt::Lost);
+            assert_eq!(Receipt::observed(false, seen, false), Receipt::Unconfirmed);
+        }
+        assert_eq!(Receipt::observed(true, true, false), Receipt::Complete);
+        assert_eq!(Receipt::observed(true, false, false), Receipt::Waiting);
+    }
+
+    #[test]
     fn first_presentation_receipt_has_bounded_success_loss_stop_and_expiry() {
         use super::{Ended, FIRST_PRESENT_LOOK, FIRST_PRESENT_MOST, PresentationReceipt, wait_for_first_presentation};
         use std::{cell::Cell, time::Instant};
@@ -891,6 +925,24 @@ mod tests {
         );
         assert_eq!((calls.get(), elapsed.get()), (3, 2 * FIRST_PRESENT_LOOK));
         assert_eq!(result(Box::new(|| PresentationReceipt::Lost)), Err(Ended::Lost));
+        assert_eq!(
+            result(Box::new(|| PresentationReceipt::observed(false, true, false))),
+            Err(Ended::PresentationUnconfirmed)
+        );
+        assert_eq!(calls.get(), 1, "an unconfirmed poll failure must not be retried as a device loss");
+        // The first poll delivers a receipt; report Waiting until the post-receipt poll.
+        // A failure of that second poll must deny qualification, even with the receipt set.
+        assert_eq!(
+            result(Box::new(|| if calls.get() == 1 {
+                PresentationReceipt::observed(true, false, false)
+            } else {
+                PresentationReceipt::observed(false, true, false)
+            })),
+            Err(Ended::PresentationUnconfirmed)
+        );
+        assert_eq!(calls.get(), 2);
+        // Simulate a submission callback delivered just before the corresponding loss notification.
+        assert_eq!(result(Box::new(|| PresentationReceipt::observed(false, true, true))), Err(Ended::Lost));
         assert_eq!(
             result(Box::new(|| {
                 stopped.set(true);
