@@ -606,8 +606,94 @@ struct VulkanGpu {
     driver: String,
 }
 
+/// The Android launcher's explicit, process-lifetime recovery choice. Backend indices are
+/// recorded separately by the platform for each forced mode; never change this after GPU use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AndroidBackendChoice {
+    Automatic,
+    OpenGl,
+    Vulkan,
+}
+
+impl AndroidBackendChoice {
+    fn from_wire(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Automatic),
+            1 => Some(Self::OpenGl),
+            2 => Some(Self::Vulkan),
+            _ => None,
+        }
+    }
+
+    fn backend(self) -> Option<wgpu::Backends> {
+        match self {
+            Self::Automatic => None,
+            Self::OpenGl => Some(wgpu::Backends::GL),
+            Self::Vulkan => Some(wgpu::Backends::VULKAN),
+        }
+    }
+}
+
+static ANDROID_BACKEND_CHOICE: OnceLock<AndroidBackendChoice> = OnceLock::new();
+
+fn android_backend_override() -> Option<wgpu::Backends> {
+    if !cfg!(target_os = "android") {
+        return None;
+    }
+    ANDROID_BACKEND_CHOICE.get_or_init(|| AndroidBackendChoice::Automatic).backend()
+}
+
+/// Set before any GPU query in the Android application. Refuse invalid values and changes
+/// after the selection has been observed; an identical repeat is harmless.
+pub fn configure_android_backend_override(value: u8) -> bool {
+    if !cfg!(target_os = "android") {
+        return false;
+    }
+    configure_backend_choice(&ANDROID_BACKEND_CHOICE, value)
+}
+
+fn configure_backend_choice(lock: &OnceLock<AndroidBackendChoice>, value: u8) -> bool {
+    let Some(choice) = AndroidBackendChoice::from_wire(value) else { return false };
+    *lock.get_or_init(|| choice) == choice
+}
+
+#[cfg(test)]
+mod android_recovery_choice_tests {
+    use super::*;
+
+    #[test]
+    fn configuration_is_process_stable_and_invalid_values_do_not_claim_it() {
+        let lock = OnceLock::new();
+        assert!(!configure_backend_choice(&lock, 255));
+        assert!(lock.get().is_none());
+        assert!(configure_backend_choice(&lock, 1));
+        assert!(configure_backend_choice(&lock, 1));
+        assert!(!configure_backend_choice(&lock, 0));
+        assert!(!configure_backend_choice(&lock, 2));
+        assert_eq!(lock.get().unwrap().backend(), Some(wgpu::Backends::GL));
+        let observed = OnceLock::new();
+        observed.get_or_init(|| AndroidBackendChoice::Automatic);
+        assert!(!configure_backend_choice(&observed, 1));
+    }
+
+    #[test]
+    fn wire_choice_selects_only_one_backend_or_automatic() {
+        assert_eq!(AndroidBackendChoice::from_wire(0).unwrap().backend(), None);
+        assert_eq!(AndroidBackendChoice::from_wire(1).unwrap().backend(), Some(wgpu::Backends::GL));
+        assert_eq!(AndroidBackendChoice::from_wire(2).unwrap().backend(), Some(wgpu::Backends::VULKAN));
+        for bad in 3..=u8::MAX {
+            assert_eq!(AndroidBackendChoice::from_wire(bad), None);
+        }
+    }
+}
+
 /// The GPUs Vulkan sees, asked once (it lists them, making no device); none where it can't.
 fn vulkan_gpus() -> &'static [VulkanGpu] {
+    // Even adapter enumeration can load a crashing Vulkan driver. Never probe it
+    // for automatic policy while an explicit recovery backend has been selected.
+    if android_backend_override().is_some() {
+        return &[];
+    }
     static SEEN: OnceLock<Vec<VulkanGpu>> = OnceLock::new();
     SEEN.get_or_init(|| {
         let seen: Vec<VulkanGpu> = std::panic::catch_unwind(|| Gpu::adapters(wgpu::Backends::VULKAN))
@@ -798,6 +884,9 @@ impl Gpu {
     /// driver too old for either); on Linux Vulkan, then OpenGL (the same); elsewhere the native
     /// API. A backend's index here is the one the other calls take.
     pub fn backends() -> Vec<wgpu::Backends> {
+        if let Some(chosen) = android_backend_override() {
+            return vec![chosen];
+        }
         if let Some(chosen) = wgpu::Backends::from_env().filter(|b| !b.is_empty()) {
             return vec![chosen];
         }
@@ -819,9 +908,10 @@ impl Gpu {
         Gpu::backends().len()
     }
 
-    /// Whether `WGPU_BACKEND` names the backends: then they are the only ones tried.
+    /// Whether an Android recovery choice or `WGPU_BACKEND` names the only backends to try.
     pub fn backends_named() -> bool {
-        wgpu::Backends::from_env().is_some_and(|b| !b.is_empty())
+        android_backend_override().is_some()
+            || wgpu::Backends::from_env().is_some_and(|b| !b.is_empty())
     }
 
     /// The GPUs `backends` sees, as each says what it is, from an instance of their own: no device

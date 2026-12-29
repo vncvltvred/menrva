@@ -13,6 +13,7 @@ Begin with the editing action rather than the file format. A brush preset carrie
 - [Native source fidelity and study tools](#native-fidelity-studies)
 - [Android app identity migration](#android-identity-migration)
 - [iOS app identity migration](#ios-identity-migration)
+- [Android graphics recovery](#graphics-recovery)
 - [Release workflow](#release-workflow)
 
 <a name="stock-brushes"></a>
@@ -432,6 +433,35 @@ checks alone do not prove operating-system document resolution or signing.
 Apple: [Changing the bundle identifier](https://developer.apple.com/documentation/xcode/changing-the-bundle-identifier),
 [App Groups Entitlement](https://developer.apple.com/documentation/BundleResources/Entitlements/com.apple.security.application-groups),
 [Defining file and data types for your app](https://developer.apple.com/documentation/uniformtypeidentifiers/defining-file-and-data-types-for-your-app).
+
+<a name="graphics-recovery"></a>
+
+## Android graphics recovery
+
+If Menrva exits before the gallery appears, open **Menrva Graphics Recovery**
+(or **Menrva Mini Graphics Recovery**) from the Android launcher. It is a separate,
+software-rendered settings screen and does not load a painting model.
+
+1. Choose **OpenGL ES only** to avoid Vulkan entirely, or choose another backend
+   for diagnosis.
+2. Turn on **Defer GPU warm-up** if the app fails before an artwork is opened.
+3. Save recovery settings. Save and close any open artwork first if the normal
+   app is still running. From App info, force stop the app and reopen its usual
+   launcher icon. **Do not clear storage.**
+
+The choices are applied once at process start. Deferment skips the gallery's
+eager GPU pipeline warm-up, not the GPU needed by an actual artwork or other
+graphics operation. Selecting one backend excludes the other from adapter
+enumeration and fallback. Each explicit choice has its own graphics history and
+pipeline cache directory, so automatic selection's recorded driver failures are
+not overwritten with differently numbered backends. Automatic selection and
+eager warm-up remain the defaults.
+
+Recovery does not delete artwork, existing graphics records, app preferences,
+or application data. Selecting Automatic again reuses the existing automatic
+history. If neither graphics backend can create a working device, the recovery
+screen is still available, but drawing requires a driver update or a targeted
+rendering fix.
 
 <a name="release-workflow"></a>
 

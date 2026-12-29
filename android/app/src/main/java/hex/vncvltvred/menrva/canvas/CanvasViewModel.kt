@@ -3015,7 +3015,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         // (nothing is being saved yet as the app starts)
         viewModelScope.launch { bringIn() }
         // the GPU made while the gallery shows, so the first artwork opens at once
-        viewModelScope.launch(Dispatchers.Default) { hex.vncvltvred.menrva.core.warmGpu() }
+        if (!hex.vncvltvred.menrva.GraphicsRecovery.active.deferWarmup) {
+            viewModelScope.launch(Dispatchers.Default) { hex.vncvltvred.menrva.core.warmGpu() }
+        }
         // and the brushes read (with many imported, reading them took seconds at each open)
         viewModelScope.launch(Dispatchers.IO) { hex.vncvltvred.menrva.core.prepareBrushes(brushesDir.path) }
     }

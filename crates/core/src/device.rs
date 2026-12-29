@@ -253,6 +253,13 @@ pub fn warm_gpu() {
     }
 }
 
+/// Android's graphics recovery screen selects a backend for the next process start.
+#[cfg(target_os = "android")]
+#[uniffi::export]
+pub fn configure_android_gpu_recovery(backend: u8) -> bool {
+    menrva_gpu::configure_android_backend_override(backend)
+}
+
 /// Keeps the record of which graphics backend the app is trying in `dir` (the app's own folder),
 /// so that a driver crashing the app as its device is made, or before a canvas first shows, sends
 /// the next start to the next backend. `build` names the app as installed and the system it runs

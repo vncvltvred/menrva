@@ -226,6 +226,20 @@
         <!-- Historical non-exported component for restored tasks; new launches use MiniActivity. -->
         <activity-alias android:name=".PocketActivity" android:targetActivity=".MiniActivity" android:exported="false" />
 
+        <!-- Independent entry point for a crashing GPU: no canvas, hardware acceleration,
+             or application-specific GPU startup. Available even if the ordinary app never opens. -->
+        <activity
+            android:name=".GraphicsRecoveryActivity"
+            android:exported="true"
+            android:hardwareAccelerated="false"
+            android:label="@string/graphics_recovery_name"
+            android:theme="@android:style/Theme.Material.NoActionBar">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
         <!-- the app's settings: also what Android's page for the app links to (and Mini's Help's
              Advanced settings, by that link); its Language row sets the app's own language -->
         <activity

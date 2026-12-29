@@ -3,4 +3,5 @@
     <string name="app_name" translatable="false">Menrva</string>
     <string name="widget_recent_name">Recent artwork</string>
     <string name="widget_recent_description">Opens Menrva at the artwork you worked on last.</string>
+    <string name="graphics_recovery_name" translatable="false">Menrva Graphics Recovery</string>
 </resources>

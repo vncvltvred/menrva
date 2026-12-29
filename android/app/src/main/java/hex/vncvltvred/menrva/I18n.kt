@@ -12,6 +12,8 @@ import kotlin.reflect.KProperty
 class ProCraftApplication : Application() {
     override fun onCreate() {
         super.onCreate()
+        // Select before any model, log policy or renderer can query the GPU.
+        GraphicsRecovery.startProcess(this)
         updateLanguage(this, resources.configuration)
     }
 

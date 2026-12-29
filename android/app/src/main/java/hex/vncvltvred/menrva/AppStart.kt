@@ -21,7 +21,15 @@ internal object AppStart {
     fun begin(context: Context) {
         val exports = File(context.cacheDir, "exports")
         Thread({ pruneExports(exports, System.currentTimeMillis()) }, "exports prune").start()
-        setGpuRecordFolder(context.filesDir.path, installedBuild(context))
+        // Forced backends have a one-entry backend order. Preserve the automatic
+        // driver's history and indexes instead of rewriting its record.
+        val recovery = GraphicsRecovery.active
+        val recordFolder = recovery.backend.recordDirectory?.let { File(context.filesDir, it) } ?: context.filesDir
+        if (!recordFolder.isDirectory && !recordFolder.mkdirs() && !recordFolder.isDirectory) {
+            android.util.Log.w("ProCraft", "Graphics recovery record directory unavailable")
+        }
+        setGpuRecordFolder(recordFolder.path, installedBuild(context))
+        android.util.Log.i("ProCraft", "Graphics recovery: ${recovery.backend.key}; defer warm-up=${recovery.deferWarmup}")
         AppLog.toGpuStart(context)
     }
 
