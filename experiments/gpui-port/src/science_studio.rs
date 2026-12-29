@@ -1573,31 +1573,45 @@ fn region_line(label: &str, r: Region, s: RegionSummary, ground: Ground) -> Stri
     let edges = if s.included == 1 {
         "One included sample · no adjacent comparison".to_owned()
     } else {
-        format!("Weighted mean of local maxima\nY {:.4} · ab {:.4}", c.mean_luma_edge, c.mean_chroma_edge)
+        format!(
+            "Weighted mean of local maxima\nY {} · ab {}",
+            region_number(c.mean_luma_edge),
+            region_number(c.mean_chroma_edge)
+        )
     };
     format!(
         "{label} · x {}  y {} · {} × {} px\n{} samples\n{weight} · {}\n\
-         Mean Y {:.4} · weighted population σ {:.4}\nRange {:.4} – {:.4}\n{edges}",
+         Mean Y {} · weighted population σ {}\nRange {} – {}\n{edges}",
         r.x,
         r.y,
         r.width,
         r.height,
         s.included,
         c.weight,
-        c.mean_luminance,
-        c.rms_contrast,
-        c.min_luminance,
-        c.max_luminance
+        region_number(c.mean_luminance),
+        region_number(c.rms_contrast),
+        region_number(c.min_luminance),
+        region_number(c.max_luminance)
     )
+}
+
+// A dim nonzero mean and black can have full Michelson contrast.
+fn region_number(value: f32) -> String {
+    if value != 0. && value.abs() < 0.0001 { format!("{value:.3e}") } else { format!("{value:.4}") }
 }
 
 fn contrast_line(a: f32, b: f32, d: menrva_core::scientific_analysis::RegionContrast) -> String {
     let contrast = if a == 0. && b == 0. {
         "Michelson undefined · both means zero (model convention 0)".to_owned()
     } else {
-        format!("Michelson of means {:.4}", d.michelson_mean)
+        format!("Michelson of means {}", region_number(d.michelson_mean))
     };
-    format!("{contrast}\nDistance between mean Oklab vectors {:.4}", d.mean_oklab_distance)
+    let sign = if d.delta_luminance.is_sign_negative() { "" } else { "+" };
+    format!(
+        "Mean Y · B − A {sign}{}\n{contrast}\nDistance between mean Oklab vectors {}",
+        region_number(d.delta_luminance),
+        region_number(d.mean_oklab_distance)
+    )
 }
 
 fn backing_only(slots: impl Iterator<Item = (u32, u32)>, binder: [u32; 2]) -> Option<&'static str> {
@@ -1632,6 +1646,11 @@ mod reading_tests {
         assert!(line(black, black).contains("undefined"));
         assert!(dim.contrasts.mean_luminance > 0.);
         assert_eq!(format!("{:.4}", dim.contrasts.mean_luminance), "0.0000");
+        let value = format!("{:.3e}", dim.contrasts.mean_luminance);
+        assert!(region_line("B", options.roi, dim, Ground::Coverage).contains(&format!("Mean Y {value}")));
+        assert!(line(black, dim).contains(&format!("B − A +{value}")));
+        assert!(line(dim, black).contains(&format!("B − A -{value}")));
+        assert!(line(dim, dim).contains("B − A +0.0000"));
         assert!(line(dim, dim).contains("Michelson of means 0.0000"));
         assert!(line(black, dim).contains("Michelson of means 1.0000"));
         assert!(line(black, dim).contains("Distance between mean Oklab vectors"));
@@ -2019,44 +2038,55 @@ impl ScienceStudio {
         }
         if let Some(Ok(Reading::Regions { stamp, source_dimensions: [sw, sh], sample })) = self.port.published.result()
         {
+            use std::fmt::Write;
+            let label =
+                |id: &'static str, text: String| self.note(text.clone()).id(id).role(Role::Label).aria_label(text);
             let [w, h] = sample.pixels;
             let encoding = match sample.encoding {
                 Encoding::SrgbPremultipliedRgba8 => "Premultiplied sRGB8",
                 Encoding::SrgbStraightRgba8 => "Straight sRGB8",
-                _ => return pane.child(self.note("Unrecognized study encoding.")),
+                _ => {
+                    return pane
+                        .child(label("study-regions-encoding-unavailable", "Unrecognized study encoding.".into()));
+                }
             };
-            let label =
-                if matches!(stamp.source, ScientificSource::Reference(_)) { "Retained proxy" } else { "Source" };
-            pane = pane.child("Last reading").child(self.note(format!(
-                "{} · {}\n{}\n{label} {sw} × {sh}\nSample {w} × {h} · {encoding}\n{} · {}",
+            let extent = match stamp.source {
+                ScientificSource::Reference(_) => "Retained proxy",
+                ScientificSource::ModelAlbedo => "Base colour",
+                ScientificSource::Canvas => "Source",
+            };
+            let policy = match sample.ground {
+                Ground::Coverage => "transparent pixels excluded",
+                _ => "linear-light composite on an opaque sRGB neutral",
+            };
+            let mut receipt = format!(
+                "Last reading · {}\n{}\n{}\n{extent} {sw} × {sh}\nSample {w} × {h} · {encoding}\n{} · {}\n{policy}",
                 source_name(stamp.source),
                 stamp.profile,
                 regional_route(stamp.route),
                 sample.areas.label(),
                 sample.ground.label()
-            )));
+            );
             if let Some(set) = stamp.model_texture_set() {
-                pane = pane.child(self.note(format!("Texture set {set}")));
+                let _ = write!(receipt, "\nTexture set {set}");
             }
             if !matches!(stamp.source, ScientificSource::Reference(_)) {
-                pane = pane.child(self.note(format!("Edits {} · composite {}", stamp.edits, stamp.composite)));
+                let _ = write!(receipt, "\nEdits {} · composite {}", stamp.edits, stamp.composite);
             }
             pane = pane
-                .child(self.note(
-                    "Sample coordinates start at 0. Relative linear Y runs from 0 to 1. Chroma edges use Oklab a,b.",
+                .child(label("study-regions-source", receipt))
+                .child(label(
+                    "study-regions-basis",
+                    "Sample coordinates start at 0. Relative linear Y runs from 0 to 1. Chroma edges use Oklab a,b.\n\
+                     Each sample uses its largest difference among four direct neighbors. Zero-weight pairs are skipped. \
+                     Isolated samples contribute zero. A zero edge score can also mean no comparable neighbors.".into(),
                 ))
-                .child(self.note("Each sample uses its largest difference among four direct neighbors. Zero-weight pairs are skipped. Isolated samples contribute zero."))
-                .child(self.note("A zero edge score can also mean no comparable neighbors."))
-                .child(self.note(region_line("A", sample.a.0, sample.a.1, sample.ground)));
+                .child(label("study-region-a", region_line("A", sample.a.0, sample.a.1, sample.ground)));
             if let Some((r, b, d)) = sample.comparison {
-                pane = pane
-                    .child(self.note(region_line("B", r, b, sample.ground)))
-                    .child(format!("Y · B − A {:+.4}", d.delta_luminance))
-                    .child(self.note(contrast_line(
-                        sample.a.1.contrasts.mean_luminance,
-                        b.contrasts.mean_luminance,
-                        d,
-                    )));
+                pane = pane.child(label("study-region-b", region_line("B", r, b, sample.ground))).child(label(
+                    "study-region-comparison",
+                    contrast_line(sample.a.1.contrasts.mean_luminance, b.contrasts.mean_luminance, d),
+                ));
             }
         }
         pane
