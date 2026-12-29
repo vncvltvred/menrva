@@ -68,11 +68,7 @@ fn original(key: &str) -> Check<Vec<u8>> {
 fn render(session: &CanvasSession, gpu: &Gpu) -> Check {
     let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("Real native material Gallery qualification"),
-        size: wgpu::Extent3d {
-            width: SIDE,
-            height: SIDE,
-            depth_or_array_layers: 1,
-        },
+        size: wgpu::Extent3d { width: SIDE, height: SIDE, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -98,11 +94,7 @@ fn render(session: &CanvasSession, gpu: &Gpu) -> Check {
 // weak frame source may only attach/draw/read. All authoring on a document in
 // DocumentSession, including history, save and retirement, stays on that owner.
 fn renderer_bind(doc: &DocumentSession, token: SessionToken, gpu: &Gpu) -> Check {
-    let s = doc
-        .frame_source(token)
-        .map_err(detail)?
-        .upgrade()
-        .ok_or("Missing actual frame source")?;
+    let s = doc.frame_source(token).map_err(detail)?.upgrade().ok_or("Missing actual frame source")?;
     assert!(!s.canvas_made());
     s.use_gpu(gpu.clone());
     s.show_in(SIDE, SIDE);
@@ -111,11 +103,7 @@ fn renderer_bind(doc: &DocumentSession, token: SessionToken, gpu: &Gpu) -> Check
 }
 
 fn inspect(doc: &DocumentSession, token: SessionToken, gpu: &Gpu, at: [u32; 2]) -> Check<CapturedCell> {
-    let s = doc
-        .frame_source(token)
-        .map_err(detail)?
-        .upgrade()
-        .ok_or("Missing actual frame source")?;
+    let s = doc.frame_source(token).map_err(detail)?.upgrade().ok_or("Missing actual frame source")?;
     render(&s, gpu)?;
     let status = s.material_custody_status();
     assert_eq!(status.kind, MaterialOwnerKind::BoundAged);
@@ -162,10 +150,7 @@ fn retained_files(root: &Path) -> Check<BTreeMap<PathBuf, Vec<u8>>> {
                 collect(base, &path, out)?;
             } else {
                 assert!(kind.is_file(), "native fixture must contain regular files");
-                out.insert(
-                    path.strip_prefix(base).map_err(detail)?.to_owned(),
-                    fs::read(path).map_err(detail)?,
-                );
+                out.insert(path.strip_prefix(base).map_err(detail)?.to_owned(), fs::read(path).map_err(detail)?);
             }
         }
         Ok(())
@@ -187,10 +172,7 @@ fn store_bytes(files: &BTreeMap<PathBuf, Vec<u8>>, layer: u64) -> Check<&[u8]> {
         let word = bytes.get(offset..offset + 4).ok_or("Short native store header")?;
         Ok(u32::from_le_bytes(word.try_into().map_err(detail)?))
     };
-    assert_eq!(
-        (field(8)?, field(12)?, field(16)?, field(20)?, field(32)?),
-        (3, 4, SIDE, SIDE, 7)
-    );
+    assert_eq!((field(8)?, field(12)?, field(16)?, field(20)?, field(32)?), (3, 4, SIDE, SIDE, 7));
     Ok(bytes)
 }
 
@@ -208,9 +190,7 @@ fn top_left_layer_pixels(packed: &[u8], width: u32, height: u32) -> Check<Vec<u8
     let canvas_row = SIDE as usize * 4;
     let mut full = vec![0; canvas_row * SIDE as usize];
     for (to, from) in full.chunks_exact_mut(canvas_row).zip(packed.chunks_exact(row)) {
-        to.get_mut(..row)
-            .ok_or("Native row exceeds canvas")?
-            .copy_from_slice(from);
+        to.get_mut(..row).ok_or("Native row exceeds canvas")?.copy_from_slice(from);
     }
     Ok(full)
 }
@@ -276,11 +256,8 @@ fn native_aged_material_history_survives_gallery_reopen_but_not_compatible_copy(
     let store = ArtworkStore::open(gallery.to_str().ok_or("Gallery path")?.to_owned());
     let gpu = Gpu::headless().map_err(detail)?;
     let palette = Arc::new(
-        Palette::authored_four(
-            &original("PROCRAFT_PIGMENT_D65_CSV")?,
-            &original("PROCRAFT_PIGMENT_CMF_CSV")?,
-        )
-        .map_err(detail)?,
+        Palette::authored_four(&original("PROCRAFT_PIGMENT_D65_CSV")?, &original("PROCRAFT_PIGMENT_CMF_CSV")?)
+            .map_err(detail)?,
     );
 
     // Seed an independently owned genuine native artwork, as desktop does.
@@ -292,17 +269,9 @@ fn native_aged_material_history_survives_gallery_reopen_but_not_compatible_copy(
     source.set_brush_size(0.19);
     source.set_brush_opacity(0.8);
     source.set_color(0.2, 0.8, 0.3);
-    let settings = WetSettings {
-        drag: 0,
-        leveling: 0,
-        pickup: 0,
-        ..WetSettings::default()
-    };
+    let settings = WetSettings { drag: 0, leveling: 0, pickup: 0, ..WetSettings::default() };
     let cure = CureSettings {
-        formulation: Formulation {
-            oil: OilFamily::LinseedLike,
-            medium: Medium::VolatileBearing,
-        },
+        formulation: Formulation { oil: OilFamily::LinseedLike, medium: Medium::VolatileBearing },
         depth: 0.5,
         initial_oxygen: 0.,
         conditioning: 0.5,
@@ -332,17 +301,11 @@ fn native_aged_material_history_survives_gallery_reopen_but_not_compatible_copy(
     assert_eq!(aged.revision(), fresh.revision() + 1);
     assert_eq!(aged.cell(), fresh.cell());
 
-    let dest = store
-        .capture_new_artwork_destination(None)
-        .ok_or("Actual Gallery destination")?;
+    let dest = store.capture_new_artwork_destination(None).ok_or("Actual Gallery destination")?;
     let reservation = store.reserve_new_artwork_for_import(dest).map_err(detail)?;
-    let dir = store
-        .reserved_new_artwork_path(Arc::clone(&reservation))
-        .ok_or("Reserved exact member")?;
+    let dir = store.reserved_new_artwork_path(Arc::clone(&reservation)).ok_or("Reserved exact member")?;
     assert!(source.save_if_idle(dir.clone()).map_err(detail)?);
-    let review = store
-        .capture_reserved_import_open(reservation)
-        .ok_or("No exact native publication")?;
+    let review = store.capture_reserved_import_open(reservation).ok_or("No exact native publication")?;
     assert_eq!(review.artwork().dir, dir);
     assert!(store.mobile_open_current(Arc::clone(&review)));
     assert!(saved_artwork_has_oil_store(&dir));
@@ -368,11 +331,7 @@ fn native_aged_material_history_survives_gallery_reopen_but_not_compatible_copy(
     same_material(&fresh, &inspect(&doc, token, &gpu, fresh.at())?);
     let undo_pen = doc.history(undo_age.after, History::Undo).map_err(detail)?;
     {
-        let s = doc
-            .frame_source(token)
-            .map_err(detail)?
-            .upgrade()
-            .ok_or("Native frame source")?;
+        let s = doc.frame_source(token).map_err(detail)?.upgrade().ok_or("Native frame source")?;
         render(&s, &gpu)?;
         assert_eq!(s.material_custody_status().kind, MaterialOwnerKind::Ordinary);
         assert!(s.capture_wet_optical_cell(fresh.at()).is_err());
@@ -385,11 +344,7 @@ fn native_aged_material_history_survives_gallery_reopen_but_not_compatible_copy(
     assert_eq!(state.stamp, redone.after);
     assert!(state.dirty && state.private_material);
     let before_copy = {
-        let s = doc
-            .frame_source(token)
-            .map_err(detail)?
-            .upgrade()
-            .ok_or("Native composite source")?;
+        let s = doc.frame_source(token).map_err(detail)?.upgrade().ok_or("Native composite source")?;
         composite_witness(&s)?
     };
 
@@ -420,28 +375,18 @@ fn native_aged_material_history_survives_gallery_reopen_but_not_compatible_copy(
     let decoded = native::read(&package_bytes).map_err(detail)?;
     let mut paints = decoded.document.colour_layer_ids();
     let package_layer = paints.next().ok_or("Missing compatible paint layer")?;
-    assert!(
-        paints.next().is_none(),
-        "The single-paint-layer fixture must remain single"
-    );
+    assert!(paints.next().is_none(), "The single-paint-layer fixture must remain single");
     assert_eq!(package_layer, decoded.document.current());
     let mut matches = decoded.pixels.iter().filter(|(layer, _)| *layer == package_layer);
     let (_, pixels) = matches.next().ok_or("Missing compatible paint pixels")?;
     assert!(matches.next().is_none());
-    assert_eq!(
-        pixels.as_slice(),
-        expected_pixels.as_slice(),
-        "Exact visible premultiplied layer bytes"
-    );
+    assert_eq!(pixels.as_slice(), expected_pixels.as_slice(), "Exact visible premultiplied layer bytes");
 
     // Save As through native owner; compare complete persisted private store,
     // including all seven plane payloads, palette, chronological book and digests.
-    let other = store
-        .capture_new_artwork_destination(None)
-        .ok_or("New native destination")?;
-    let SaveResult::Saved { directory, stamp } = doc
-        .save(receipt.stamp, Save::As(other), HostWork::Settled)
-        .map_err(detail)?
+    let other = store.capture_new_artwork_destination(None).ok_or("New native destination")?;
+    let SaveResult::Saved { directory, stamp } =
+        doc.save(receipt.stamp, Save::As(other), HostWork::Settled).map_err(detail)?
     else {
         return Err("Native Save As was not completed".into());
     };
@@ -456,12 +401,7 @@ fn native_aged_material_history_survives_gallery_reopen_but_not_compatible_copy(
 
     let reviewed = retire(&mut doc, token)?;
     let imported = doc
-        .commit(
-            reviewed,
-            Leave::OnlyIfClean,
-            Next::Replace(Start::ImportPackage(copy.clone())),
-            HostWork::Settled,
-        )
+        .commit(reviewed, Leave::OnlyIfClean, Next::Replace(Start::ImportPackage(copy.clone())), HostWork::Settled)
         .map_err(detail)?
         .ok_or("Compatible import token")?;
     let state = doc.snapshot(imported).map_err(detail)?;
@@ -470,25 +410,16 @@ fn native_aged_material_history_survives_gallery_reopen_but_not_compatible_copy(
     assert_eq!(state.current_layer.as_ref().map(|(id, _)| *id), Some(package_layer.0));
     renderer_bind(&doc, imported, &gpu)?;
     {
-        let s = doc
-            .frame_source(imported)
-            .map_err(detail)?
-            .upgrade()
-            .ok_or("Compatible frame source")?;
+        let s = doc.frame_source(imported).map_err(detail)?.upgrade().ok_or("Compatible frame source")?;
         assert_eq!(s.profile(), "sRGB IEC61966-2.1");
         assert_eq!(s.material_custody_status().kind, MaterialOwnerKind::Ordinary);
         assert!(s.capture_wet_optical_cell(aged.at()).is_err());
-        assert_eq!(
-            composite_witness(&s)?,
-            before_copy,
-            "Exact compatible composite after actual rebind"
-        );
+        assert_eq!(composite_witness(&s)?, before_copy, "Exact compatible composite after actual rebind");
     }
     assert!(!doc.snapshot(imported).map_err(detail)?.can_undo);
     let reviewed = retire(&mut doc, imported)?;
     assert_eq!(
-        doc.commit(reviewed, Leave::DiscardReviewedChanges, Next::Close, HostWork::Settled)
-            .map_err(detail)?,
+        doc.commit(reviewed, Leave::DiscardReviewedChanges, Next::Close, HostWork::Settled).map_err(detail)?,
         None
     );
     assert_eq!(fs::read(&copy).map_err(detail)?, package_bytes);
