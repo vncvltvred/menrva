@@ -6035,6 +6035,67 @@ mod tests {
     }
 
     #[test]
+    fn actual_editable_filter_selection_fill_has_no_preview_raster_step_or_selection_loss() {
+        use crate::history_size_tests::{gpu, new_canvas};
+        use crate::selection::{SelectionDisplay, SelectionJoin};
+        use menrva_engine::document::LayerId;
+        const INVERT: &str = "io.github.artcraftandroid.infinite-plugins.invert";
+        let dir = store("editable-filter-selection-fill");
+        let plugins = app_at(&dir);
+        assert!(plugins.set_on(INFINITE.to_owned(), true));
+        assert!(plugins.set_switch(format!("{INFINITE}.filter_layers"), true));
+        let gpu = gpu().expect("native editable filter Selection Fill requires GPU"); // i18n: literal
+        let s = new_canvas(&gpu, 32, 32);
+        s.use_plugins(Arc::clone(&plugins));
+        let lower = s.shared.lock().doc.current();
+        s.set_color(1., 0., 0.);
+        assert!(s.fill_layer(lower.0));
+        let filter = LayerId(s.add_filter_layer(INVERT.to_owned()));
+        assert_ne!(filter.0, 0);
+        s.select_shape(false, 4., 4., 28., 28., SelectionJoin::Add);
+        s.set_selection_display(SelectionDisplay::ColourFill);
+        s.set_color(0., 1., 0.);
+        assert!(s.set_layer_visible(filter.0, false));
+        assert!(s.undo().is_some());
+        let snap = || {
+            let mut st = s.shared.lock();
+            st.flush();
+            let (c, g) = (st.canvas.as_ref().unwrap(), st.gpu.as_ref().unwrap());
+            (
+                st.doc.clone(),
+                c.history_at(),
+                st.revision,
+                st.selection.clone(),
+                c.read_layer(g, lower).unwrap(),
+                c.read_layer(g, filter).ok(),
+                c.read_composite(g).unwrap(),
+            )
+        };
+        let before = snap();
+        assert_eq!(before.1.1, 1);
+        assert!(before.3.is_some() && before.0.layer(filter).unwrap().filter.is_some());
+        assert!(before.6.chunks_exact(4).all(|p| p == [0, 255, 255, 255]));
+        for _ in 0..2 {
+            assert!(s.shared.lock().colour_fill_preview().is_none());
+            s.fill_selection();
+            assert_eq!(snap(), before);
+            assert!(!s.close_selection_tool(true));
+            assert_eq!(snap(), before);
+        }
+        assert!(s.redo().is_some());
+        let hidden = snap();
+        assert!(!hidden.0.layer(filter).unwrap().visible);
+        assert_eq!(hidden.3, before.3);
+        assert!(hidden.6.chunks_exact(4).all(|p| p == [255, 0, 0, 255]));
+        assert!(s.undo().is_some());
+        let restored = snap();
+        assert_eq!(restored.0, before.0);
+        assert_eq!((&restored.3, &restored.4, &restored.5, &restored.6), (&before.3, &before.4, &before.5, &before.6));
+        assert_eq!(gpu.errors(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn bundled_filter_layers_show_what_is_below_changed_and_keep_their_values_with_the_layer() {
         const INVERT: &str = "io.github.artcraftandroid.infinite-plugins.invert";
         let dir = store("bundled-filter-layers");

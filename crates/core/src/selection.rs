@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use menrva_engine::document::LayerId;
+use menrva_engine::document::{LayerId, LayerKind};
 use menrva_engine::geom::Vec2;
 use menrva_engine::selection::{ColourFlood, Combine, Mask, feather_radius};
 use menrva_gpu::FillPreview;
@@ -124,9 +124,11 @@ impl State {
         }
     }
 
-    /// Whether layer `id` takes a fill of what is selected: not a plugin's, nor locked.
+    /// Whether layer `id` owns editable raster pixels. The same
+    /// admission governs preview, direct Fill and Color Fill on close.
     fn fills_selected(&self, id: LayerId) -> bool {
-        self.doc.layer(id).is_some_and(|l| l.plugin.is_none()) && !self.doc.is_locked(id)
+        self.doc.layer(id).is_some_and(|l| matches!(l.kind, LayerKind::Paint | LayerKind::Mask) && !l.drawn_from_data())
+            && !self.doc.is_locked(id)
     }
 
     /// How the selection shows now: as the app last set it, except that what a colour selection's
@@ -171,6 +173,11 @@ impl State {
         // only what is selected changes
         let Some(rect) = crate::layer_ops::mask_rect(&mask) else { return false };
         let Some(mut pixels) = self.layer_part(current, rect) else { return false };
+        // The read settles earlier queued work. A replaced current row,
+        // selection or data-backed destination is no longer this Fill.
+        if self.doc.current() != current || !self.fills_selected(current) || self.selection.as_ref() != Some(&mask) {
+            return false;
+        }
         let [r, g, b] = self.color.map(|c| c.clamp(0.0, 1.0));
         let alpha_lock = self.doc.layer(current).is_some_and(|l| l.alpha_lock);
         let mut changed = false;
@@ -210,12 +217,18 @@ impl State {
     /// and the selection ends, as one undo step (undoing it brings the selection back). False if
     /// nothing is selected or the current layer can't be filled (the selection then stays).
     pub(crate) fn colour_fill_and_end(&mut self) -> bool {
-        if self.selection.is_none() {
+        let current = self.doc.current();
+        if self.selection.is_none() || !self.fills_selected(current) {
             return false;
         }
+        let selection_version = self.selection_version;
         self.finish_stroke();
         self.settle();
         self.flush();
+        if self.doc.current() != current || !self.fills_selected(current) || self.selection_version != selection_version
+        {
+            return false;
+        }
         let steps = |st: &State| st.canvas.as_deref().map_or(0, menrva_gpu::Canvas::steps_made);
         let before = steps(self);
         if !self.fill_selected() {

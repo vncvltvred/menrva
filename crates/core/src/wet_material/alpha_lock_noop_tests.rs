@@ -4020,6 +4020,72 @@ fn actual_zero_selection_fill_preserves_aged_store_and_redo() {
 }
 
 #[test]
+fn actual_text_and_group_selection_fill_refuse_and_ordinary_raster_and_mask_still_fill() {
+    use crate::selection::{SelectionDisplay, SelectionJoin};
+    let g = gpu().expect("native Selection Fill editable row custody requires GPU"); // i18n: literal
+    let s = new_canvas(&g, 96, 96);
+    let [owner, text, _] = rasterize_rows(&s);
+    let a = LayerId(s.add_layer());
+    let b = LayerId(s.add_layer());
+    let group = LayerId(s.combine_down(b.0).unwrap());
+    assert_eq!(s.shared.lock().doc.group_of(a), Some(group));
+    s.select_shape(false, 4., 4., 24., 24., SelectionJoin::Add);
+    s.set_selection_display(SelectionDisplay::ColourFill);
+    s.set_color(0., 1., 0.);
+    for bad in [text, group] {
+        assert!(s.select_layer(bad.0));
+        let before = actual(&s);
+        let mask = s.shared.lock().selection.clone();
+        let image = composite(&s);
+        assert!(mask.is_some());
+        assert!(s.shared.lock().colour_fill_preview().is_none());
+        s.fill_selection();
+        assert_eq!(actual(&s), before);
+        assert_eq!(s.shared.lock().selection, mask);
+        assert!(!s.close_selection_tool(true));
+        assert_eq!(actual(&s), before);
+        assert_eq!(s.shared.lock().selection, mask);
+        assert_eq!(composite(&s), image);
+    }
+    // A real ordinary paint destination still takes the live preview
+    // and exactly the selected region on direct Fill.
+    assert!(s.select_layer(owner.0));
+    let mask = s.shared.lock().selection.clone();
+    assert!(s.shared.lock().colour_fill_preview().is_some());
+    let before = actual(&s);
+    s.fill_selection();
+    let filled = actual(&s);
+    assert_eq!(filled.history.0, before.history.0 + 1);
+    assert_eq!(s.shared.lock().selection, mask);
+    let src = filled.layers.iter().find(|r| r.0 == owner).unwrap();
+    let at = |x: usize, y: usize| (y * 96 + x) * 4;
+    assert_eq!(&src.2[at(12, 12)..at(12, 12) + 4], &[0, 255, 0, 255]);
+    assert_eq!(&src.2[at(50, 50)..at(50, 50) + 4], &[0; 4]);
+    // An actual attached mask is still editable. Color Fill closes
+    // the selection and writes its black pixels in one step.
+    let owner_mask = LayerId(s.add_mask(owner.0).unwrap());
+    s.set_color(0., 0., 0.);
+    assert!(s.shared.lock().colour_fill_preview().is_some());
+    let before = actual(&s);
+    assert!(s.close_selection_tool(true));
+    let filled_mask = actual(&s);
+    assert!(!s.has_selection());
+    assert_eq!(filled_mask.history.0, before.history.0 + 1);
+    let row = filled_mask.layers.iter().find(|r| r.0 == owner_mask).unwrap();
+    assert_eq!(&row.2[at(12, 12)..at(12, 12) + 4], &[0, 0, 0, 255]);
+    assert_eq!(&row.2[at(50, 50)..at(50, 50) + 4], &[255; 4]);
+    assert!(s.undo().is_some());
+    let restored = actual(&s);
+    assert_eq!(restored.document, before.document);
+    row_bytes_equal(&restored, &before);
+    assert_eq!(s.shared.lock().selection, mask);
+    assert!(s.redo().is_some());
+    row_bytes_equal(&actual(&s), &filled_mask);
+    assert!(!s.has_selection());
+    assert_eq!(g.errors(), 0);
+}
+
+#[test]
 fn actual_ordinary_same_color_selection_fill_preserves_redo_but_real_fill_changes_it() {
     use crate::selection::SelectionJoin;
     let g = gpu().expect("native ordinary Selection Fill identity requires GPU"); // i18n: literal
