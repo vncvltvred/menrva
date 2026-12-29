@@ -2512,10 +2512,13 @@ mod tests {
         let brush = s.new_brush_by_id(set).unwrap();
         assert!(s.select_brush_by_id(brush));
         s.studio_begin();
+        // Opening may initialize the persistent reset point. Cancel restores
+        // that opened original, not the draft being previewed.
+        let library = s.saved_brush_library();
         s.set_studio_setting("preview_stamp".into(), 1.);
         s.set_studio_setting("max_size".into(), 0.30);
         s.set_studio_setting("preview_size".into(), 0.21);
-        let library = s.saved_brush_library();
+        assert_ne!(s.saved_brush_library(), library, "the fixture really changed the draft");
         let edits = s.edits();
         let undo = s.info().can_undo;
         let misses = s.shared.lock().drawn_previews.missed;
