@@ -16,12 +16,15 @@ use crate::{
     canvas_adapter::CanvasInputOwner,
     dispatch::{AfterCancel, Progress, Refused, Reject, Request, SessionToken, Transition},
     layers_panel as flat, paint_study_worker as study,
+    selection_tool_focus::worker as wand,
+    selection_tool_view as selection,
 };
 
 #[derive(Debug)]
 pub enum Error {
     Dispatch(Reject),
     Layers(flat::Disabled),
+    Wand(selection::Refusal),
     Core(MobileError),
     Lock(std::io::Error),
     InUse,
@@ -303,6 +306,7 @@ struct Live {
     owner: CanvasInputOwner,
     layers: Option<(Stamp, flat::Inspector<CanvasSession>)>,
     study: study::Owner,
+    wand: wand::Binding,
     token: SessionToken,
     phase: Phase,
     sequence: u64,
@@ -392,6 +396,7 @@ impl Gallery {
         let (owner, token) = CanvasInputOwner::new(Arc::clone(&session), self.limits.0, self.limits.1)?;
         let source = binding.clone();
         Ok(Live {
+            wand: wand::Binding::new(token, &session),
             session,
             owner,
             layers: None,
@@ -596,15 +601,12 @@ impl DocumentSession {
         Ok(result)
     }
 
-    /// Inspect a fresh pair of live state and session on the original
-    /// document owner. The weak stage reference is for identity only.
-    pub(crate) fn paint_study(
-        &mut self,
+    fn mounted_snapshot(
+        &self,
         token: SessionToken,
         source: &Weak<CanvasSession>,
-        request: study::Request,
         work: HostWork,
-    ) -> Result<Box<study::Reply>, Error> {
+    ) -> Result<Snapshot, Error> {
         let live = self.get(token)?;
         if live.phase != Phase::Active {
             return Err(Reject::Transition.into());
@@ -617,8 +619,73 @@ impl DocumentSession {
             return Err(Error::CanvasNotReady);
         }
         snapshot.busy.check_handoff(work)?;
+        if live.session.recolor_on() || live.session.arranging_pictures() {
+            return Err(Error::Busy);
+        }
+        Ok(snapshot)
+    }
+
+    /// Observe from the serialized owner, never a renderer handle or a
+    /// toolbar highlight. Unknown mode can display options but cannot edit.
+    pub(crate) fn wand_options(
+        &mut self,
+        stamp: Stamp,
+        source: &Weak<CanvasSession>,
+        host: &impl wand::Host,
+    ) -> Result<selection::Observation<Stamp>, Error> {
+        let snapshot = self.mounted_snapshot(stamp.token, source, host.work())?;
+        stamp.verify(snapshot.stamp)?;
+        let live = self.get_mut(stamp.token)?;
+        let mut observation = live.wand.observe(&live.session, &snapshot, host).map_err(Error::Wand)?;
+        live.verify(stamp)?;
+        if host.work() != HostWork::Settled {
+            return Err(Error::Busy);
+        }
+        observation.ready &= observation.mode == selection::Mode::Automatic;
+        Ok(observation)
+    }
+
+    /// The binding consumes the exact focus activation, rechecks the
+    /// reference and option pair, and owns the only setter and readback.
+    pub(crate) fn set_wand_options(
+        &mut self,
+        accepted: selection::Accepted<Stamp>,
+        source: &Weak<CanvasSession>,
+        host: &impl wand::Host,
+    ) -> Result<(wand::Terminal, Stamp), Error> {
+        let stamp = accepted.observation().owner;
+        let snapshot = self.mounted_snapshot(stamp.token, source, host.work())?;
+        stamp.verify(snapshot.stamp)?;
+        let live = self.get_mut(stamp.token)?;
+        let next = live.next_sequence()?;
+        let mut terminal = live.wand.apply(accepted, &live.session, &snapshot, host);
+        if !matches!(terminal.outcome, wand::Outcome::Refused(_)) {
+            // After a void setter, never turn a failed verification into
+            // a retryable pre-write error or claim a selection/history edit.
+            if live.verify(stamp).is_err()
+                || !live.session.canvas_made()
+                || live.busy(live.session.info().error).check_handoff(host.work()).is_err()
+            {
+                terminal.outcome = wand::Outcome::Unconfirmed;
+            }
+            live.layers = None;
+            live.advance_sequence(next);
+        }
+        Ok((terminal, live.stamp()))
+    }
+
+    /// Inspect a fresh pair of live state and session on the original
+    /// document owner. The weak stage reference is for identity only.
+    pub(crate) fn paint_study(
+        &mut self,
+        token: SessionToken,
+        source: &Weak<CanvasSession>,
+        request: study::Request,
+        work: HostWork,
+    ) -> Result<Box<study::Reply>, Error> {
+        let snapshot = self.mounted_snapshot(token, source, work)?;
         let live = self.get_mut(token)?;
-        if live.session.recolor_on() || live.session.arranging_pictures() || live.session.select_hover_mark() {
+        if live.session.select_hover_mark() {
             return Err(Error::Busy);
         }
         live.verify(snapshot.stamp)?;
@@ -864,6 +931,7 @@ impl DocumentSession {
         let (owner, next) = CanvasInputOwner::new(Arc::clone(&live.session), requests, weight)?;
         live.owner = owner;
         live.study.clear();
+        live.wand = wand::Binding::new(next, &live.session);
         live.token = next;
         live.phase = Phase::Active;
         Ok(next)

@@ -19,6 +19,8 @@ use crate::{
         SaveResult, Snapshot, Stamp, Start,
     },
     layers_panel as flat, paint_study_worker as study,
+    selection_tool_focus::worker as wand,
+    selection_tool_view as selection,
 };
 
 use queue::{Link, Mode};
@@ -52,6 +54,12 @@ pub trait WorkerHost: AppActionHost {
     /// Independent of the UI's own handoff declaration. Block while any
     /// worker-owned effect or render operation can still use this artwork.
     fn work(&self) -> HostWork;
+
+    /// Only the owner of the current SelectTouch policy may opt in. Check
+    /// both token and canvas. Neither ToolKind nor a visible panel qualifies.
+    fn selection_mode(&self, _token: SessionToken, _session: &CanvasSession) -> selection::Mode {
+        selection::Mode::Unknown
+    }
 }
 
 /// A headless owner cannot accept render jobs. This synchronous host has no
@@ -140,12 +148,68 @@ fn paint_requires_a_live_stage_and_both_settled_hosts() {
     assert_eq!(paint_gate(true, &permit, Settled, Some(Settled)), Err(Reject::Stale));
 }
 
+/// Forward only the real worker host's selection policy. The viewport lease
+/// witnesses attachment, never selection mode or permission to write.
+struct WandHost<'a, H> {
+    host: &'a H,
+    token: SessionToken,
+    permit: &'a PaintPermit,
+}
+
+// select_hover_mark reports whether *any* SelectTouch is installed.
+// It can veto an Automatic claim but never grant one.
+fn checked_selection_mode(reported: selection::Mode, open: bool) -> selection::Mode {
+    if reported == selection::Mode::Automatic && !open { selection::Mode::Unknown } else { reported }
+}
+
+#[test]
+fn an_open_selection_is_insufficient_to_enable_automatic_options() {
+    use selection::Mode::{Automatic, Closed, ContinueFill, OtherSelection, Unknown};
+    assert_eq!(checked_selection_mode(Automatic, false), Unknown);
+    assert_eq!(checked_selection_mode(Automatic, true), Automatic);
+    for reported in [Unknown, OtherSelection, Closed, ContinueFill] {
+        assert_eq!(checked_selection_mode(reported, true), reported);
+        assert_eq!(checked_selection_mode(reported, false), reported);
+    }
+}
+
+impl<H: WorkerHost> wand::Host for WandHost<'_, H> {
+    fn mode(&self, owner: SessionToken, session: &CanvasSession) -> selection::Mode {
+        if self.permit.token != owner || !std::ptr::eq(self.permit.source.as_ptr(), session) {
+            return selection::Mode::Unknown;
+        }
+        checked_selection_mode(self.host.selection_mode(owner, session), session.select_hover_mark())
+    }
+
+    fn work(&self) -> HostWork {
+        if paint_gate(self.token == self.permit.token, &self.permit.lifetime, self.permit.work, Some(self.host.work()))
+            .is_ok()
+        {
+            HostWork::Settled
+        } else {
+            HostWork::Outstanding
+        }
+    }
+}
+
+fn wand_host<'a, H: WorkerHost>(
+    sink: &'a mut Option<AppActionSink<H>>,
+    token: SessionToken,
+    permit: &'a PaintPermit,
+) -> Result<WandHost<'a, H>, Reject> {
+    let host = sink.as_mut().ok_or(Reject::Detached)?.host_mut();
+    paint_gate(token == permit.token, &permit.lifetime, permit.work, Some(host.work()))?;
+    Ok(WandHost { host, token, permit })
+}
+
 pub enum Command<J> {
     Open(Start),
     Snapshot,
     /// Context::Ready is supplied only after verifying UI work and editors.
     Layers(Stamp, flat::Context),
     PaintStudy(Box<study::Request>, PaintPermit),
+    WandOptions(Stamp, PaintPermit),
+    SetWandOptions(Box<selection::Accepted<Stamp>>, PaintPermit),
     LayerAction(Stamp, flat::Request, flat::Context),
     Input(Request),
     Advance,
@@ -171,6 +235,11 @@ pub enum Event<J, D> {
     Opened(SessionToken),
     Snapshot(Box<Snapshot>),
     PaintStudy(Box<study::Reply>),
+    WandOptions(selection::Observation<Stamp>),
+    WandResult {
+        terminal: wand::Terminal,
+        after: Stamp,
+    },
     Layers {
         stamp: Stamp,
         snapshot: Arc<flat::Snapshot>,
@@ -275,6 +344,17 @@ impl<H: WorkerHost> Owner<H> {
                 }
             }
             Command::Snapshot => Ok(Event::Snapshot(Box::new(doc.ok_or(Reject::Detached)?.snapshot(attached()?)?))),
+            Command::WandOptions(stamp, permit) => {
+                let host = wand_host(&mut self.sink, attached()?, &permit)?;
+                let observed = doc.ok_or(Reject::Detached)?.wand_options(stamp, &permit.source, &host)?;
+                Ok(Event::WandOptions(observed))
+            }
+            Command::SetWandOptions(accepted, permit) => {
+                let host = wand_host(&mut self.sink, attached()?, &permit)?;
+                let (terminal, after) =
+                    doc.ok_or(Reject::Detached)?.set_wand_options(*accepted, &permit.source, &host)?;
+                Ok(Event::WandResult { terminal, after })
+            }
             Command::PaintStudy(request, permit) => {
                 let token = attached()?;
                 let host = self.sink.as_mut().map(|sink| sink.host_mut().work());
@@ -423,6 +503,8 @@ impl<J: Send + 'static, D: Send + 'static> DocumentWorker<J, D> {
             Command::Open(_)
             | Command::Layers(..)
             | Command::PaintStudy(..)
+            | Command::WandOptions(..)
+            | Command::SetWandOptions(..)
             | Command::LayerAction(..)
             | Command::History(..)
             | Command::Save(..)
@@ -1045,6 +1127,22 @@ mod document_tests {
         let Ok(Event::Snapshot(first)) = call(&mut worker, Command::Snapshot)? else {
             return Err("no initial snapshot".into());
         };
+        // The viewport and real paint host are bound, but the shell has
+        // not installed an Automatic selection policy.
+        let Ok(Event::WandOptions(observed)) =
+            call(&mut worker, Command::WandOptions(first.stamp, stage.permit(Settled)))?
+        else {
+            return Err("missing selection options".into());
+        };
+        assert_eq!(observed.owner, first.stamp);
+        assert_eq!(observed.mode, selection::Mode::Unknown);
+        assert!(!observed.ready);
+        let Ok(Event::WandOptions(again)) =
+            call(&mut worker, Command::WandOptions(first.stamp, stage.permit(Settled)))?
+        else {
+            return Err("missing refreshed selection options".into());
+        };
+        assert!(again.sequence > observed.sequence);
         let open_panel = |panel| {
             Client::open(&first, Settled, Focus { panel, reference_index: 0, chosen_pixel: None })
                 .map_err(|e| format!("{e:?}"))
@@ -1075,6 +1173,10 @@ mod document_tests {
         else {
             return Err("missing stale reply".into());
         };
+        assert!(matches!(
+            call(&mut worker, Command::WandOptions(first.stamp, stage.permit(Settled)))?,
+            Err(Error::StaleReview)
+        ));
         assert!(matches!(late.accept(*reply, &first, Settled), Err(study::Refusal::Stale)));
         late.cancel();
         let Ok(Event::Snapshot(fresh)) = call(&mut worker, Command::Snapshot)? else {
