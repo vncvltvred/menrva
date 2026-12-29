@@ -362,6 +362,16 @@ impl<H: Clone + Eq> Registry<H> {
         self.route(decision)
     }
 
+    /// Native deferred restoration is not an input event. If a rendered
+    /// control has lost actual focus, cancel its press/ticket *before*
+    /// restoring the same logical target. Do not adopt an unknown handle or
+    /// let a superseded render revoke a newer owner's press.
+    pub(super) fn cancel_displaced_input(&mut self, stamp: EventStamp, actual: Option<&H>) {
+        if self.current(stamp) && self.focused_handle() != actual {
+            self.cancel();
+        }
+    }
+
     /// Reject an event without letting a stale render cancel its successor.
     pub(super) fn reject_native_input(&mut self, stamp: EventStamp) -> Route {
         if self.current(stamp) {
@@ -721,6 +731,54 @@ mod tests {
         assert_eq!(registry.key_up(returned, Some(&101), "enter", Key::Enter, Modifiers::default()), Route::Consume);
         assert_eq!(registry.key_from_fallback(stamp, down(Key::Escape)), Route::Consume);
         assert_eq!(registry.pointer_or_assistive(workspace_stamp, FIRST, Origin::Assistive), Route::Consume);
+    }
+
+    #[test]
+    fn deferred_native_restoration_cannot_revive_press_after_actual_focus_loss() {
+        let mut registry = registry();
+        assert_eq!(registry.open_modal(registry.stamp(), MODAL, Some(APPLY)), Route::Focus(Some(APPLY)));
+        let stamp = registry.stamp();
+        assert_eq!(registry.key_down(stamp, Some(&202), "enter", down(Key::Enter), false), Route::Consume);
+        // Like GPUI's default AT Focus on the modal container, the physical
+        // target becomes fallback, while the semantic selected row remains.
+        assert_eq!(registry.replace_frame(2, nodes(), handle), Ok(Route::Focus(Some(APPLY))));
+        let mounted = registry.stamp();
+        registry.cancel_displaced_input(mounted, None);
+        assert_eq!(registry.focused(), Some(APPLY));
+        assert_eq!(registry.focused_handle(), Some(&202));
+        // Now even the restored exact handle cannot finish the prior press.
+        assert_eq!(registry.key_up(mounted, Some(&202), "enter", Key::Enter, Modifiers::default()), Route::Consume);
+        assert_eq!(registry.key_down(mounted, Some(&202), "enter", down(Key::Enter), false), Route::Consume);
+        registry.cancel_displaced_input(stamp, None); // superseded render
+        registry.cancel_displaced_input(mounted, Some(&202)); // unchanged focus
+        let route = registry.key_up(mounted, Some(&202), "enter", Key::Enter, Modifiers::default());
+        assert!(matches!(route, Route::Activate(_)));
+        if let Route::Activate(ticket) = route {
+            assert_eq!(registry.redeem_observed(ticket, Some(&202)), Some(APPLY));
+        }
+    }
+
+    #[test]
+    fn displaced_native_focus_revokes_exact_assistive_ticket_without_adopting_other_handle() {
+        let mut registry = registry();
+        assert_eq!(registry.open_modal(registry.stamp(), MODAL, Some(APPLY)), Route::Focus(Some(APPLY)));
+        let stamp = registry.stamp();
+        let route = registry.pointer_or_assistive(stamp, APPLY, Origin::Assistive);
+        assert!(matches!(route, Route::Activate(_)));
+        // Another real handle (including a covered workspace one) is not
+        // permission to adopt it during restoration, and cannot preserve the
+        // original ticket even if the expected physical handle returns.
+        registry.cancel_displaced_input(stamp, Some(&101));
+        assert_eq!(registry.focused(), Some(APPLY));
+        if let Route::Activate(ticket) = route {
+            assert_eq!(registry.redeem_observed(ticket, Some(&202)), None);
+        }
+        let route = registry.pointer_or_assistive(stamp, APPLY, Origin::Assistive);
+        registry.cancel_displaced_input(stamp, Some(&202)); // no physical loss
+        assert!(matches!(route, Route::Activate(_)));
+        if let Route::Activate(ticket) = route {
+            assert_eq!(registry.redeem_observed(ticket, Some(&202)), Some(APPLY));
+        }
     }
 
     #[test]

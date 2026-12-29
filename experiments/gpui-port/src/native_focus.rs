@@ -239,7 +239,7 @@ impl NativeFocus {
 
     /// Call once after registering a new render's complete frame. A callback
     /// whose frame or modal boundary was superseded can never restore old focus.
-    pub fn sync_after_render<T: 'static>(&self, access: Access<T>, window: &mut Window, cx: &Context<T>) {
+    pub fn sync_after_render<T: 'static>(&mut self, access: Access<T>, window: &mut Window, cx: &Context<T>) {
         if !self.registry.active() || !window.is_window_active() {
             return;
         }
@@ -248,9 +248,18 @@ impl NativeFocus {
             return;
         }
         let stamp = self.stamp();
+        // The actual native focus may have moved independently of our logical
+        // focus (e.g. GPUI's accessibility Focus on a dialog container).
+        // Restoring the same handle must not resurrect its old physical press.
+        let actual = self.actual(window, cx);
+        self.registry.cancel_displaced_input(stamp, actual.as_ref());
         cx.on_next_frame(window, move |view, window, cx| {
-            if access(view).registry.current(stamp) {
-                access(view).sync_focus(window, cx);
+            let focus = access(view);
+            if focus.registry.current(stamp) {
+                // The native focus may also have changed since this render.
+                let actual = focus.actual(window, cx);
+                focus.registry.cancel_displaced_input(stamp, actual.as_ref());
+                focus.sync_focus(window, cx);
             }
         });
     }
