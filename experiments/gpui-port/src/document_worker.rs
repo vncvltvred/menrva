@@ -16,7 +16,8 @@ use crate::{
     dispatch::{Progress, Refused, Reject, Request, SessionToken},
     document_session::{
         DeselectOutcome, DeselectReceipt, DocumentSession, Error, History, HistoryRequest, HostWork, Leave, Next,
-        PackageCopy, PackageReceipt, Save, SaveResult, Snapshot, Stamp, Start,
+        PackageCopy, PackageReceipt, Save, SaveResult, Snapshot, Stamp, Start, ViewStudyOutcome, ViewStudyReceipt,
+        ViewStudyRequest,
     },
     layers_panel as flat, paint_study_worker as study,
     selection_tool_focus::worker as wand,
@@ -300,6 +301,7 @@ pub enum Command<J> {
     PaintStudy(Box<study::Request>, PaintPermit),
     /// Reviewed closed-tool selection.deselect. Neither a toggle nor a touch action.
     Deselect(Stamp, PaintPermit),
+    SetViewStudy(Box<ViewStudyRequest>, PaintPermit),
     WandOptions(Stamp, PaintPermit),
     SetWandOptions(Box<selection::Accepted<Stamp>>, PaintPermit),
     LayerAction(Stamp, flat::Request, flat::Context),
@@ -328,6 +330,7 @@ pub enum Event<J, D> {
     Snapshot(Box<Snapshot>),
     PaintStudy(Box<study::Reply>),
     Deselected(DeselectReceipt),
+    ViewStudy(ViewStudyReceipt),
     WandOptions(selection::Observation<Stamp>),
     WandResult {
         terminal: wand::Terminal,
@@ -437,6 +440,15 @@ impl<H: WorkerHost> Owner<H> {
                 }
             }
             Command::Snapshot => Ok(Event::Snapshot(Box::new(doc.ok_or(Reject::Detached)?.snapshot(attached()?)?))),
+            Command::SetViewStudy(request, permit) => {
+                let token = attached()?;
+                let host = self.sink.as_mut().ok_or(Reject::Detached)?.host_mut();
+                let receipt = doc.ok_or(Reject::Detached)?.set_view_study(*request, &permit.source, || {
+                    permit.check(token, Some(host.work()))?;
+                    Ok(permit.work)
+                })?;
+                Ok(Event::ViewStudy(receipt))
+            }
             Command::Deselect(stamp, permit) => {
                 let token = attached()?;
                 let host = self.sink.as_mut().ok_or(Reject::Detached)?.host_mut();
@@ -556,6 +568,7 @@ impl<J> Command<J> {
     fn publication_origin(&self) -> Option<&PublicationOrigin> {
         match self {
             Self::Deselect(_, permit)
+            | Self::SetViewStudy(_, permit)
             | Self::PaintStudy(_, permit)
             | Self::WandOptions(_, permit)
             | Self::SetWandOptions(_, permit) => Some(&permit.origin),
@@ -611,9 +624,12 @@ impl<J: Send + 'static, D: Send + 'static> DocumentWorker<J, D> {
         if ticket != self.ticket() {
             return Err((Refusal::Stale, command));
         }
-        if let Command::Deselect(stamp, _) = &command
-            && ticket.generation() != Some(stamp.token())
-        {
+        let reviewed = match &command {
+            Command::Deselect(stamp, _) => Some(*stamp),
+            Command::SetViewStudy(request, _) => Some(request.stamp),
+            _ => None,
+        };
+        if reviewed.is_some_and(|stamp| ticket.generation() != Some(stamp.token())) {
             return Err((Refusal::Stale, command));
         }
         let attached = ticket.generation().is_some();
@@ -640,6 +656,7 @@ impl<J: Send + 'static, D: Send + 'static> DocumentWorker<J, D> {
             | Command::Layers(..)
             | Command::PaintStudy(..)
             | Command::Deselect(..)
+            | Command::SetViewStudy(..)
             | Command::WandOptions(..)
             | Command::SetWandOptions(..)
             | Command::LayerAction(..)
@@ -689,6 +706,9 @@ impl<J: Send + 'static, D: Send + 'static> DocumentWorker<J, D> {
                     } else {
                         match event {
                             Event::PaintStudy(_) | Event::WandOptions(_) => result = Err(Reject::Stale.into()),
+                            Event::ViewStudy(receipt) => {
+                                receipt.outcome = ViewStudyOutcome::Unconfirmed;
+                            }
                             Event::Deselected(receipt) => {
                                 receipt.outcome = DeselectOutcome::Unconfirmed;
                             }
@@ -1336,6 +1356,46 @@ mod document_tests {
         let witness = stage.publication_binding(&mut view).map_err(|e| format!("{e:?}"))?;
         assert!(witness.live(token));
         assert!(!unmounted.origin.live(token));
+        // A setter receipt confirms storage only, never scene visibility.
+        let Ok(Event::Snapshot(original)) = call(&mut worker, Command::Snapshot)? else {
+            return Err("missing initial view study".into());
+        };
+        let target = menrva_core::ViewStudy::Value5;
+        let request = || Box::new(original.request_view_study(target));
+        assert!(matches!(
+            call(&mut worker, Command::SetViewStudy(request(), stage.permit(HostWork::Outstanding)))?,
+            Err(Error::Dispatch(Reject::Busy))
+        ));
+        let issued = worker.ticket();
+        let Ok(Event::ViewStudy(receipt)) = call(&mut worker, Command::SetViewStudy(request(), stage.permit(Settled)))?
+        else {
+            return Err("missing view study receipt".into());
+        };
+        assert_eq!(receipt.before, original.stamp);
+        assert_ne!(receipt.before, receipt.after);
+        assert_eq!(receipt.after.edits(), original.stamp.edits());
+        let outcome =
+            worker.publish_for_stage(issued, &stage, &mut view, |_| receipt.outcome).map_err(|e| format!("{e:?}"))?;
+        assert!(
+            matches!(outcome, Some(ViewStudyOutcome::Requested(state)) if state.requested == target && !state.grey)
+        );
+        assert!(worker.publish_for_stage(issued, &stage, &mut view, |_| ()).map_err(|e| format!("{e:?}"))?.is_none());
+        assert!(matches!(
+            call(&mut worker, Command::SetViewStudy(request(), stage.permit(Settled)))?,
+            Err(Error::StaleReview)
+        ));
+        let Ok(Event::Snapshot(changed)) = call(&mut worker, Command::Snapshot)? else {
+            return Err("missing requested study".into());
+        };
+        assert_eq!(changed.view_study.requested, target);
+        assert_eq!(changed.revision, original.revision);
+        assert_eq!((changed.can_undo, changed.can_redo), (original.can_undo, original.can_redo));
+        let normal = Box::new(changed.request_view_study(menrva_core::ViewStudy::Off));
+        assert!(matches!(
+            call(&mut worker, Command::SetViewStudy(normal, stage.permit(Settled)))?,
+            Ok(Event::ViewStudy(ViewStudyReceipt { outcome: ViewStudyOutcome::Requested(state), .. }))
+                if state.requested == menrva_core::ViewStudy::Off && !state.grey
+        ));
         let Ok(Event::Snapshot(first)) = call(&mut worker, Command::Snapshot)? else {
             return Err("no initial snapshot".into());
         };

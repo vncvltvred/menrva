@@ -274,6 +274,98 @@ fn brush_studio_owns_the_session_until_explicit_end() -> Result<(), Error> {
 }
 
 #[test]
+fn view_study_keeps_request_suspension_and_colour_eligibility_distinct() {
+    for target in ViewStudy::ALL {
+        let flat = ViewStudyState::from_core(target, false, true, 0);
+        assert_eq!(flat.surface, StudySurface::FlatColour);
+        assert!(!flat.suspended());
+        assert!(flat.confirms(target));
+        assert!(!ViewStudyState { grey: true, ..flat }.confirms(target));
+        for channel in [0, 1, 2, u32::MAX] {
+            let scene = ViewStudyState::from_core(target, false, false, channel);
+            assert_eq!(scene.requested, target);
+            assert_eq!(scene.surface, StudySurface::SceneOrSphere);
+            assert_eq!(scene.suspended(), target != ViewStudy::Off);
+            for other in ViewStudy::ALL {
+                assert_eq!(scene.allows(other), other == ViewStudy::Off);
+                assert_eq!(flat.confirms(other), target == other);
+            }
+            if channel != 0 {
+                let map = ViewStudyState::from_core(target, false, true, channel);
+                assert_eq!(map.surface, StudySurface::NonColour(channel));
+                assert!(!map.suspended());
+                assert_eq!(map.confirms(target), target == ViewStudy::Off);
+            }
+        }
+    }
+}
+
+#[test]
+fn view_study_foreign_or_unmounted_refusals_preserve_legacy_grey() -> Result<(), Error> {
+    let scratch = Scratch::create()?;
+    let mut doc = scratch.fixture()?;
+    let token = doc.token().ok_or(Reject::Detached)?;
+    doc.get(token)?.session.set_grey_view(true);
+    let before = doc.snapshot(token)?;
+    assert!(before.view_study.grey);
+    let normal = || before.request_view_study(ViewStudy::Off);
+    let ready = || Ok(HostWork::Settled);
+    let other = CanvasSession::new(24, 18);
+    assert!(matches!(
+        doc.set_view_study(normal(), &Arc::downgrade(&other), ready),
+        Err(Error::Dispatch(Reject::Stale))
+    ));
+    let source = doc.frame_source(token)?;
+    assert!(matches!(doc.set_view_study(normal(), &source, ready), Err(Error::CanvasNotReady)));
+    let fresh = doc.snapshot(token)?;
+    assert_eq!(before.stamp, fresh.stamp);
+    assert_eq!(before.view_study, fresh.view_study);
+    Ok(())
+}
+
+#[cfg(feature = "native-viewport")]
+#[test]
+#[ignore = "requires an editable GPU and the serial qualification slot"]
+fn view_study_normal_clears_legacy_grey_and_lost_readback_spends_review() -> Result<(), Error> {
+    let scratch = Scratch::create()?;
+    let mut doc = scratch.fixture()?;
+    let token = doc.token().ok_or(Reject::Detached)?;
+    let s = Arc::clone(&doc.get(token)?.session);
+    let source = Arc::downgrade(&s);
+    s.use_gpu(menrva_gpu::Gpu::headless().map_err(|_| Error::CanvasNotReady)?);
+    s.show_in(240, 180);
+    s.set_display_scale(1.);
+    s.fit_view();
+    assert!(s.canvas_thumbnail(24).is_some());
+    let original = doc.snapshot(token)?;
+    let ready = || Ok(HostWork::Settled);
+    s.set_grey_view(true);
+    let grey = doc.snapshot(token)?;
+    assert_eq!(grey.stamp, original.stamp);
+    assert!(matches!(
+        doc.set_view_study(original.request_view_study(ViewStudy::Off), &source, ready),
+        Err(Error::StaleReview)
+    ));
+    let normal = doc.set_view_study(grey.request_view_study(ViewStudy::Off), &source, ready)?;
+    assert!(matches!(normal.outcome, ViewStudyOutcome::Requested(state) if state.confirms(ViewStudy::Off)));
+    assert!(!s.grey_view());
+    let previous = doc.snapshot(token)?;
+    let request = || previous.request_view_study(ViewStudy::Value5);
+    let lost = doc.set_view_study(request(), &source, || {
+        if s.view_study() == ViewStudy::Value5 { Err(Reject::Stale) } else { ready() }
+    })?;
+    assert_eq!(lost.outcome, ViewStudyOutcome::Unconfirmed);
+    assert_ne!(lost.before, lost.after);
+    assert_eq!(lost.after.edits(), original.stamp.edits());
+    assert!(matches!(doc.set_view_study(request(), &source, ready), Err(Error::StaleReview)));
+    assert_eq!(s.view_study(), ViewStudy::Value5);
+    drop(s);
+    let reviewed = retire(&mut doc, token)?;
+    assert_eq!(doc.commit(reviewed, Leave::DiscardReviewedChanges, Next::Close, HostWork::Settled)?, None);
+    Ok(())
+}
+
+#[test]
 fn settled_studio_work_does_not_attest_deselect_lifecycle() -> Result<(), Error> {
     use crate::document_worker::WorkerHost;
     let scratch = Scratch::create()?;

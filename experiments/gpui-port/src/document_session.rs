@@ -8,7 +8,8 @@ use std::{
 };
 
 use menrva_core::{
-    ArtworkStore, CanvasSession, GalleryCreationDestination, GalleryMobileOpen, MobileError, PackageTimeLapse, ToolKind,
+    ArtworkStore, CanvasSession, GalleryCreationDestination, GalleryMobileOpen, MobileError, PackageTimeLapse,
+    ToolKind, ViewStudy,
 };
 
 use crate::{
@@ -38,6 +39,7 @@ pub enum Error {
     Dirty,
     Busy,
     NoSelection,
+    ViewStudyUnavailable,
     HistoryUnavailable,
     /// A write may already be durable. Inspect this member before retrying.
     Unconfirmed(String),
@@ -199,10 +201,89 @@ pub struct Snapshot {
     pub can_undo: bool,
     pub can_redo: bool,
     pub canvas_made: bool,
+    pub view_study: ViewStudyState,
     pub private_material: bool,
     pub directory: Option<String>,
     pub dirty: bool,
     pub busy: Busy,
+}
+
+/// The eligibility of the main viewport. This says nothing about presentation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StudySurface {
+    FlatColour,
+    SceneOrSphere,
+    /// Includes roughness (1), metalness (2) and any unknown channel.
+    NonColour(u32),
+}
+
+/// Stored viewport preference, independent of the artwork and the detached reference pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewStudyState {
+    pub requested: ViewStudy,
+    pub grey: bool,
+    pub surface: StudySurface,
+}
+
+impl ViewStudyState {
+    fn from_core(requested: ViewStudy, grey: bool, available: bool, channel: u32) -> Self {
+        let surface = match (available, channel) {
+            (false, _) => StudySurface::SceneOrSphere,
+            (true, 0) => StudySurface::FlatColour,
+            (true, other) => StudySurface::NonColour(other),
+        };
+        Self { requested, grey, surface }
+    }
+
+    /// A lit scene or sphere retains a dormant request. Scalar maps are outside
+    /// this colour study route even if the core would accept a study on them.
+    pub fn suspended(self) -> bool {
+        self.requested != ViewStudy::Off && self.surface == StudySurface::SceneOrSphere
+    }
+
+    pub fn allows(self, target: ViewStudy) -> bool {
+        target == ViewStudy::Off || self.surface == StudySurface::FlatColour
+    }
+
+    fn confirms(self, target: ViewStudy) -> bool {
+        self.requested == target && !self.grey && self.allows(target)
+    }
+}
+
+impl ViewStudyState {
+    fn read(s: &CanvasSession) -> Self {
+        Self::from_core(s.view_study(), s.grey_view(), s.view_study_available(), s.model_channel())
+    }
+}
+
+#[derive(Debug)]
+pub struct ViewStudyRequest {
+    pub(crate) stamp: Stamp,
+    reviewed: ViewStudyState,
+    target: ViewStudy,
+}
+
+impl Snapshot {
+    /// Capture at activation with the original stage permit. Never rebase a delayed action.
+    pub fn request_view_study(&self, target: ViewStudy) -> ViewStudyRequest {
+        ViewStudyRequest { stamp: self.stamp, reviewed: self.view_study, target }
+    }
+}
+
+/// A stored setting can be read back before a corresponding scene has ever been rendered.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ViewStudyOutcome {
+    Requested(ViewStudyState),
+    Unconfirmed,
+}
+
+#[derive(Debug)]
+#[must_use]
+pub struct ViewStudyReceipt {
+    pub before: Stamp,
+    pub after: Stamp,
+    pub target: ViewStudy,
+    pub outcome: ViewStudyOutcome,
 }
 
 pub enum Start {
@@ -627,6 +708,7 @@ impl DocumentSession {
             can_undo: info.can_undo,
             can_redo: info.can_redo,
             canvas_made: s.canvas_made(),
+            view_study: ViewStudyState::read(s),
             private_material: s.has_private_oil_material_for_export(),
             directory: live.binding.as_ref().map(Binding::directory),
             dirty: live.dirty(&self.gallery.store, stamp.edits),
@@ -658,6 +740,59 @@ impl DocumentSession {
             return Err(Error::Busy);
         }
         Ok(snapshot)
+    }
+
+    /// Change only the transient view. Spend the review even for a repeated
+    /// setting or a lost readback, since core edits do not track this command.
+    pub(crate) fn set_view_study(
+        &mut self,
+        request: ViewStudyRequest,
+        source: &Weak<CanvasSession>,
+        check: impl Fn() -> Result<HostWork, Reject>,
+    ) -> Result<ViewStudyReceipt, Error> {
+        let ViewStudyRequest { stamp, reviewed, target } = request;
+        let work = check()?;
+        let before = self.mounted_snapshot(stamp.token, source, work)?;
+        stamp.verify(before.stamp)?;
+        if reviewed != before.view_study {
+            return Err(Error::StaleReview);
+        }
+        if !reviewed.allows(target) {
+            return Err(Error::ViewStudyUnavailable);
+        }
+        let live = self.get_mut(stamp.token)?;
+        let next = live.next_sequence()?;
+        let s = &live.session;
+        if ViewStudyState::read(s) != reviewed {
+            return Err(Error::StaleReview);
+        }
+        let readiness = live.busy(s.info().error);
+        live.verify(stamp)?;
+        readiness.check_handoff(check()?)?;
+
+        live.layers = None;
+        live.advance_sequence(next);
+        let accepted = live.session.set_view_study(target);
+        if accepted && target == ViewStudy::Off {
+            // Match desktop Act::Study(Normal). Off alone leaves legacy grey enabled.
+            live.session.set_grey_view(false);
+        }
+        let after = live.stamp();
+        let outcome = if accepted
+            && after == (Stamp { sequence: next, ..stamp })
+            && let Ok(fresh) = self.mounted_snapshot(stamp.token, source, work)
+            && fresh.stamp == after
+            && fresh.revision == before.revision
+            && fresh.can_undo == before.can_undo
+            && fresh.can_redo == before.can_redo
+            && fresh.view_study.confirms(target)
+            && check() == Ok(HostWork::Settled)
+        {
+            ViewStudyOutcome::Requested(fresh.view_study)
+        } else {
+            ViewStudyOutcome::Unconfirmed
+        };
+        Ok(ViewStudyReceipt { before: stamp, after, target, outcome })
     }
 
     /// Direct desktop Deselect is valid only with selection touches closed.
