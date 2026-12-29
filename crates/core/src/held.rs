@@ -403,19 +403,24 @@ mod tests {
         s.shared.set_frames_take_pen(true);
         let running = crate::tests::run_loop(&s, crate::tests::READY);
         crate::tests::settled(&s);
-        s.shared.frames_hold_ms.store(FRAME, Relaxed);
-        s.shared.lock().needs_frame = true;
-        s.shared.wake.notify_all();
         let stroke = |from: f64, reading: bool| -> (u64, u64, u64) {
             let at = |k: u32| sample(20.0 + k as f32 * 0.9, 100.0, from + f64::from(k) * 1000.0 / 240.0);
             let began = Instant::now();
             drop(s.touch_down(1, PointerKind::Stylus, vec![at(0)]));
-            // (its press is taken once the frame under way lets the canvas go)
-            while !s.shared.pen_waits_for_frames() && began.elapsed() < Duration::from_secs(5) {
+            // Each forced hold outlasts the touch mail's wait and requests another frame.
+            // Admit the press first, keeping retries on its clock until the first move.
+            while s.kept_input_due().is_some() && began.elapsed() < Duration::from_secs(5) {
                 std::thread::sleep(Duration::from_millis(4));
-                drop(s.touch_tick(at(0).time_ms + began.elapsed().as_secs_f64() * 1e3));
+                drop(s.touch_tick(from));
             }
-            let open = s.shared.pen_waits_for_frames();
+            assert!(s.kept_input_due().is_none() && s.shared.pen_waits_for_frames(), "press did not open the stroke");
+            {
+                let mut st = s.shared.lock();
+                assert!(st.stroke.is_some(), "no brush stroke for the press");
+                s.shared.frames_hold_ms.store(FRAME, Relaxed);
+                st.needs_frame = true;
+            }
+            s.shared.wake.notify_all();
             std::thread::sleep(Duration::from_millis(2));
             let (frames, _) = (s.activity().frames, s.shared.frames_held_back.swap(0, Relaxed));
             let mut reads = 0;
@@ -431,8 +436,9 @@ mod tests {
                 }
             }
             let drawn = (s.activity().frames - frames, s.shared.frames_held_back.load(Relaxed), reads);
-            assert!(open && s.shared.pen_waits_for_frames(), "the stroke is open all the while");
+            assert!(s.shared.pen_waits_for_frames(), "the stroke is open all the while");
             drop(s.touch_up(1, vec![]));
+            s.shared.frames_hold_ms.store(0, Relaxed);
             for k in 0..500 {
                 if s.kept_input_due().is_none() && s.shared.lock().stroke.is_none() {
                     break;
@@ -440,11 +446,11 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(4));
                 drop(s.touch_tick(at(240).time_ms + f64::from(k) * 4.0));
             }
+            assert!(s.kept_input_due().is_none() && s.shared.lock().stroke.is_none(), "stroke did not drain");
             drawn
         };
         // (on a thread with no name, as the tablets' own is to Rust)
         let both = std::thread::scope(|t| t.spawn(|| [stroke(1e4, false), stroke(3e4, true)]).join()).unwrap();
-        s.shared.frames_hold_ms.store(0, Relaxed);
         drop(running);
         println!("a stroke's frames, looks they were held back for, reads meanwhile: alone, beside reads {both:?}");
         for (frames, held_back, _) in both {
