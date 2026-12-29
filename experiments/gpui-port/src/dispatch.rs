@@ -3,6 +3,7 @@
 
 use std::{
     collections::VecDeque,
+    num::NonZeroU64,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -156,6 +157,36 @@ pub struct Refused {
     pub request: Request,
 }
 
+/// The native owner supplies its actual non-reused frame number, not a
+/// scheduler pass, an arbitrary input batch, or a synthesized timestamp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameStamp {
+    token: SessionToken,
+    number: NonZeroU64,
+    input_count: usize,
+}
+impl FrameStamp {
+    pub fn token(self) -> SessionToken {
+        self.token
+    }
+    pub fn number(self) -> NonZeroU64 {
+        self.number
+    }
+    /// Exact original core input count (one for a real cancel or due tick).
+    /// The document owner may precheck sequence advancement before execution.
+    pub fn input_count(self) -> usize {
+        self.input_count
+    }
+}
+
+/// Atomic refusal: every original request remains in caller custody.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrameRefused {
+    pub reason: Reject,
+    pub number: NonZeroU64,
+    pub requests: Vec<Request>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AfterCancel {
     ResumeSameSession,
@@ -188,10 +219,32 @@ pub enum ActionResult {
 }
 
 pub trait ActionSink<S: SessionPort> {
-    /// A batch boundary is one core call, not necessarily one visual frame.
-    /// The real UI sink must preserve its additional frame-level coalescing
-    /// policy (e.g. fill thresholds) and flush at the matching terminal action.
+    /// Legacy batch boundary is one core call, not necessarily one host
+    /// frame. A real frame-level coalescing policy uses FrameSink; it must
+    /// not infer the host frame boundary from this per-action flag.
     fn handle(&mut self, session: &Arc<S>, action: &S::Action, last_in_batch: bool) -> ActionResult;
+}
+
+/// Receipt from the existing host after the WHOLE original native frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameResult {
+    Complete { handled: usize },
+    Refused { at: usize },
+    Uncertain { processed_prefix: usize, at: usize },
+}
+
+pub trait FrameSink<S: SessionPort> {
+    /// The one original action batch is borrowed without cloning. Completion
+    /// includes the actual host frame's final coalesced feedback. Refusal
+    /// means no action effect. Uncertain retains original custody and faults.
+    fn handle_frame(&mut self, session: &Arc<S>, stamp: FrameStamp, actions: &[S::Action]) -> FrameResult;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameStep {
+    Complete { handled: usize },
+    Refused { at: usize },
+    Faulted { processed_prefix: Option<usize>, at: Option<usize> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -215,18 +268,24 @@ struct Attachment<S> {
 
 /// A single serialized session and one opaque action batch from the core.
 /// Request count and total sample/identity weight are bounded separately.
-/// No next core call is made until its preceding action batch is handled.
-/// Core-owned action batches may vary in size; the actual core is responsible
-/// for those allocations, and this bridge never multiplies or drops them.
+/// Legacy input runs one core call at a time. An explicitly sealed native
+/// frame is the only opt-in exception: all of its input calls produce one
+/// original frame action batch, matching the desktop's frame aggregation.
+/// Core-owned action batches may vary in size; the core is responsible for
+/// those allocations, and this bridge retains one queue, never duplicates
+/// an action or silently drops a suffix.
 pub struct Dispatcher<S: SessionPort> {
     owner: u64,
     generation: u64,
     active: Option<Attachment<S>>,
-    requests: VecDeque<(Request, usize)>,
+    requests: VecDeque<(Request, usize, Option<FrameStamp>)>,
     request_limit: usize,
     weight: usize,
     weight_limit: usize,
     actions: VecDeque<S::Action>,
+    framed: bool,
+    last_frame: Option<NonZeroU64>,
+    pending_frame: Option<FrameStamp>,
     faulted: bool,
 }
 
@@ -253,6 +312,9 @@ impl<S: SessionPort> Dispatcher<S> {
             weight: 0,
             weight_limit,
             actions: VecDeque::new(),
+            framed: false,
+            last_frame: None,
+            pending_frame: None,
             faulted: false,
         })
     }
@@ -298,6 +360,9 @@ impl<S: SessionPort> Dispatcher<S> {
             if self.active(token)?.phase != Phase::Open {
                 return Err(Reject::Transition);
             }
+            if self.framed {
+                return Err(Reject::Transition);
+            }
             let weight = request.weight().ok_or(Reject::Invalid)?;
             let total = self.weight.checked_add(weight).ok_or(Reject::Busy)?;
             if self.requests.len() >= self.request_limit || total > self.weight_limit {
@@ -310,8 +375,155 @@ impl<S: SessionPort> Dispatcher<S> {
             Err(reason) => return Err(Refused { reason, request }),
         };
         self.weight = total;
-        self.requests.push_back((request, weight));
+        self.requests.push_back((request, weight, None));
         Ok(())
+    }
+
+    /// Opt into explicit native frames only at a settled queue boundary.
+    /// The caller supplies the original complete native frame inputs. A
+    /// refusal returns every request, never admits a partial frame or splits
+    /// it at an arbitrary scheduler limit. No second request queue exists.
+    pub fn submit_frame(
+        &mut self,
+        token: SessionToken,
+        number: NonZeroU64,
+        requests: Vec<Request>,
+    ) -> Result<FrameStamp, FrameRefused> {
+        let result = (|| {
+            if self.active(token)?.phase != Phase::Open {
+                return Err(Reject::Transition);
+            }
+            if !self.framed && (!self.requests.is_empty() || !self.actions.is_empty()) {
+                return Err(Reject::Busy);
+            }
+            if self.last_frame.is_some_and(|last| number <= last) {
+                return Err(Reject::Stale);
+            }
+            if requests.is_empty() {
+                return Err(Reject::Invalid);
+            }
+            let count = self.requests.len().checked_add(requests.len()).ok_or(Reject::Busy)?;
+            if count > self.request_limit {
+                return Err(Reject::Busy);
+            }
+            let mut total = self.weight;
+            let mut weights = Vec::with_capacity(requests.len());
+            for request in &requests {
+                let weight = request.weight().ok_or(Reject::Invalid)?;
+                total = total.checked_add(weight).ok_or(Reject::Busy)?;
+                if total > self.weight_limit {
+                    return Err(Reject::Busy);
+                }
+                weights.push(weight);
+            }
+            Ok((total, weights))
+        })();
+        let (total, weights) = match result {
+            Ok(total) => total,
+            Err(reason) => return Err(FrameRefused { reason, number, requests }),
+        };
+        let stamp = FrameStamp { token, number, input_count: requests.len() };
+        // Transfer original requests with their prevalidated weights.
+        // Only bounded scalar metadata was allocated for preflight.
+        for (request, weight) in requests.into_iter().zip(weights) {
+            self.requests.push_back((request, weight, Some(stamp)));
+        }
+        self.weight = total;
+        self.framed = true;
+        self.last_frame = Some(number);
+        Ok(stamp)
+    }
+
+    /// Exact sealed frame at the input head, not a frame already in action
+    /// custody. The worker must route that head through advance_frame.
+    pub fn next_frame(&self, token: SessionToken) -> Result<Option<FrameStamp>, Reject> {
+        self.active(token)?;
+        Ok(self.requests.front().and_then(|(_, _, stamp)| *stamp))
+    }
+
+    /// Exact returned frame still in action custody, if any.
+    pub fn pending_frame(&self, token: SessionToken) -> Result<Option<FrameStamp>, Reject> {
+        self.active(token)?;
+        Ok(self.pending_frame)
+    }
+
+    pub fn framed(&self, token: SessionToken) -> Result<bool, Reject> {
+        self.active(token)?;
+        Ok(self.framed)
+    }
+
+    /// Execute the complete, explicitly tagged native frame in order. No
+    /// next frame/core input is allowed until its original action slice is
+    /// terminal. Empty returned actions need no host action receipt.
+    pub fn advance_frame(&mut self, stamp: FrameStamp) -> Result<Progress, Reject> {
+        let active = self.active(stamp.token)?;
+        if !self.framed || matches!(active.phase, Phase::AwaitingQuiescence(_)) {
+            return Err(Reject::Transition);
+        }
+        if !self.actions.is_empty() {
+            return if self.pending_frame == Some(stamp)
+                || self.requests.front().and_then(|(_, _, tag)| *tag) == Some(stamp)
+            {
+                Ok(Progress::ActionsPending)
+            } else {
+                Err(Reject::Stale)
+            };
+        }
+        if self.requests.front().and_then(|(_, _, tag)| *tag) != Some(stamp) {
+            return Err(Reject::Stale);
+        }
+        let session = Arc::clone(&active.session);
+        // If a core call unwinds, no caller may replay the partially
+        // executed frame. Keep already returned original actions.
+        self.faulted = true;
+        self.pending_frame = Some(stamp);
+        let mut executed = 0;
+        while self.requests.front().and_then(|(_, _, tag)| *tag) == Some(stamp) {
+            let Some((request, weight, _)) = self.requests.pop_front() else {
+                return Err(Reject::Faulted);
+            };
+            self.weight = self.weight.saturating_sub(weight);
+            self.actions.extend(request.execute(session.as_ref()));
+            executed += 1;
+        }
+        if executed != stamp.input_count {
+            return Err(Reject::Faulted);
+        }
+        self.pending_frame = (!self.actions.is_empty()).then_some(stamp);
+        self.faulted = false;
+        Ok(Progress::Executed)
+    }
+
+    /// The existing host receives the whole original frame once. No
+    /// per-action Applied can retire a staged preview from this queue.
+    /// Invalid/uncertain receipts retain the complete original batch and
+    /// permanently fault the bridge; a refusal is explicitly no effect.
+    pub fn handle_frame(&mut self, stamp: FrameStamp, sink: &mut impl FrameSink<S>) -> Result<FrameStep, Reject> {
+        let active = self.active(stamp.token)?;
+        if self.pending_frame != Some(stamp) {
+            return Err(Reject::Stale);
+        }
+        let session = Arc::clone(&active.session);
+        let count = self.actions.len();
+        self.faulted = true;
+        let result = sink.handle_frame(&session, stamp, self.actions.make_contiguous());
+        let step = match result {
+            FrameResult::Complete { handled } if handled == count => {
+                self.actions.clear();
+                self.pending_frame = None;
+                self.faulted = false;
+                FrameStep::Complete { handled }
+            }
+            FrameResult::Refused { at } if at <= count => {
+                self.faulted = false;
+                FrameStep::Refused { at }
+            }
+            FrameResult::Uncertain { processed_prefix, at } if processed_prefix <= at && at <= count => {
+                FrameStep::Faulted { processed_prefix: Some(processed_prefix), at: Some(at) }
+            }
+            _ => FrameStep::Faulted { processed_prefix: None, at: None },
+        };
+        Ok(step)
     }
 
     /// Normal lifecycle transition: drain what was accepted first and then
@@ -341,10 +553,13 @@ impl<S: SessionPort> Dispatcher<S> {
     /// UI handle during this call; the real host chooses its serialized owner.
     pub fn advance(&mut self, token: SessionToken) -> Result<Progress, Reject> {
         let phase = self.active(token)?.phase;
+        if self.framed {
+            return Err(Reject::Transition);
+        }
         if !self.actions.is_empty() {
             return Ok(Progress::ActionsPending);
         }
-        if let Some((request, weight)) = self.requests.pop_front() {
+        if let Some((request, weight, _)) = self.requests.pop_front() {
             self.weight = self.weight.saturating_sub(weight);
             let active = self.active(token)?;
             self.actions = request.execute(active.session.as_ref()).into();
@@ -366,6 +581,9 @@ impl<S: SessionPort> Dispatcher<S> {
     /// The host must not dispatch blocked actions to a different session.
     pub fn handle_one(&mut self, token: SessionToken, sink: &mut impl ActionSink<S>) -> Result<ActionStep, Reject> {
         let active = self.active(token)?;
+        if self.pending_frame.is_some() {
+            return Err(Reject::Transition);
+        }
         let Some(action) = self.actions.front() else { return Ok(ActionStep::Idle) };
         match sink.handle(&active.session, action, self.actions.len() == 1) {
             ActionResult::Applied => {
@@ -380,6 +598,36 @@ impl<S: SessionPort> Dispatcher<S> {
         }
     }
 
+    /// The real host seals a native cancellation frame after accepted input
+    /// frames have drained. This is not an invented cancellation or timer.
+    pub fn advance_cancel_frame(&mut self, token: SessionToken, number: NonZeroU64) -> Result<Progress, Reject> {
+        let active = self.active(token)?;
+        let Phase::CancelPending(after) = active.phase else {
+            return Err(Reject::Transition);
+        };
+        if !self.actions.is_empty() {
+            return Ok(Progress::ActionsPending);
+        }
+        if !self.requests.is_empty() {
+            return Err(Reject::Busy);
+        }
+        if self.last_frame.is_some_and(|last| number <= last) {
+            return Err(Reject::Stale);
+        }
+        let session = Arc::clone(&active.session);
+        let stamp = FrameStamp { token, number, input_count: 1 };
+        self.framed = true;
+        self.last_frame = Some(number);
+        self.faulted = true;
+        self.pending_frame = Some(stamp);
+        self.actions = session.touch_cancel().into();
+        self.pending_frame = (!self.actions.is_empty()).then_some(stamp);
+        let active = self.active.as_mut().ok_or(Reject::Detached)?;
+        active.phase = Phase::AwaitingQuiescence(after);
+        self.faulted = false;
+        Ok(Progress::Executed)
+    }
+
     /// Same event clock as admitted contact samples. Only call when due, and
     /// never invent a deadline or a fake completion for held touch input.
     pub fn deadline(&self, token: SessionToken) -> Result<Option<f64>, Reject> {
@@ -391,7 +639,7 @@ impl<S: SessionPort> Dispatcher<S> {
     /// the old session. New ordinary input remains blocked.
     pub fn poll_cancel(&mut self, token: SessionToken, now_ms: f64) -> Result<Progress, Reject> {
         let active = self.active(token)?;
-        if !matches!(active.phase, Phase::AwaitingQuiescence(_)) {
+        if self.framed || !matches!(active.phase, Phase::AwaitingQuiescence(_)) {
             return Err(Reject::Transition);
         }
         if !now_ms.is_finite() || now_ms < 0.0 {
@@ -404,6 +652,44 @@ impl<S: SessionPort> Dispatcher<S> {
             Some(due) if !due.is_finite() || due < 0.0 => Err(Reject::Invalid),
             Some(due) if due <= now_ms => {
                 self.actions = active.session.touch_tick(now_ms).into();
+                Ok(Progress::Executed)
+            }
+            _ => Ok(Progress::AwaitingQuiescence),
+        }
+    }
+
+    /// A real deferred cancellation tick belongs to the native scheduler's
+    /// exact next frame. A not-yet-due tick creates no frame or receipt.
+    pub fn poll_cancel_frame(
+        &mut self,
+        token: SessionToken,
+        now_ms: f64,
+        number: NonZeroU64,
+    ) -> Result<Progress, Reject> {
+        let active = self.active(token)?;
+        if !self.framed || !matches!(active.phase, Phase::AwaitingQuiescence(_)) {
+            return Err(Reject::Transition);
+        }
+        if !now_ms.is_finite() || now_ms < 0.0 {
+            return Err(Reject::Invalid);
+        }
+        if !self.actions.is_empty() {
+            return Ok(Progress::ActionsPending);
+        }
+        match active.session.touch_deadline() {
+            Some(due) if !due.is_finite() || due < 0.0 => Err(Reject::Invalid),
+            Some(due) if due <= now_ms => {
+                if self.last_frame.is_some_and(|last| number <= last) {
+                    return Err(Reject::Stale);
+                }
+                let session = Arc::clone(&active.session);
+                let stamp = FrameStamp { token, number, input_count: 1 };
+                self.last_frame = Some(number);
+                self.faulted = true;
+                self.pending_frame = Some(stamp);
+                self.actions = session.touch_tick(now_ms).into();
+                self.pending_frame = (!self.actions.is_empty()).then_some(stamp);
+                self.faulted = false;
                 Ok(Progress::Executed)
             }
             _ => Ok(Progress::AwaitingQuiescence),
@@ -427,6 +713,7 @@ impl<S: SessionPort> Dispatcher<S> {
         match after {
             AfterCancel::ResumeSameSession => {
                 let token = self.next_token()?;
+                self.framed = false;
                 let active = self.active.as_mut().ok_or(Reject::Detached)?;
                 active.token = token;
                 active.phase = Phase::Open;
@@ -434,6 +721,7 @@ impl<S: SessionPort> Dispatcher<S> {
             }
             AfterCancel::Detach => {
                 let active = self.active.take().ok_or(Reject::Detached)?;
+                self.framed = false;
                 Ok(Transition::Detached(active.session))
             }
         }
@@ -677,6 +965,201 @@ mod tests {
         }
         assert_eq!(a.advance(token), Ok(Progress::Idle));
         assert!(locked(&session.log).is_empty());
+        Ok(())
+    }
+
+    struct FrameHarness {
+        seen: Vec<(FrameStamp, Vec<&'static str>)>,
+        result: FrameResult,
+    }
+    impl FrameSink<Harness> for FrameHarness {
+        fn handle_frame(&mut self, _: &Arc<Harness>, stamp: FrameStamp, actions: &[&'static str]) -> FrameResult {
+            self.seen.push((stamp, actions.to_vec()));
+            self.result
+        }
+    }
+    fn number(n: u64) -> Check<NonZeroU64> {
+        NonZeroU64::new(n).ok_or_else(|| "invalid fixture frame".into())
+    }
+
+    #[test]
+    fn sealed_frame_preserves_original_multiple_core_call_action_order_and_atomic_retry() -> Check {
+        let (mut d, session, token) = bridge()?;
+        let up = Request::Contact(Command::Up { id: 1, sample: None });
+        let frame = d.submit_frame(token, number(10)?, vec![down(1), up]).map_err(detail)?;
+        assert_eq!(d.queued(), (2, 2));
+        assert_eq!(frame.input_count(), 2);
+        assert_eq!(d.next_frame(token), Ok(Some(frame)));
+        assert!(d.framed(token).map_err(detail)?);
+        assert!(locked(&session.log).is_empty());
+        let refused = d.submit(token, down(2)).err().ok_or_else(|| "expected refusal".to_owned())?;
+        assert_eq!(refused.reason, Reject::Transition);
+        assert_eq!(d.advance(token), Err(Reject::Transition));
+        assert_eq!(d.advance_frame(frame), Ok(Progress::Executed));
+        assert_eq!(locked(&session.log).as_slice(), [("tilt", 1), ("down", 1), ("up", 1)]);
+        assert_eq!(d.pending_actions(), 3);
+        assert_eq!(d.pending_frame(token), Ok(Some(frame)));
+        let stale = FrameStamp { token, number: number(9)?, input_count: 2 };
+        assert_eq!(d.advance_frame(stale), Err(Reject::Stale));
+        let mut single = Sink(vec![], ActionResult::Applied, vec![]);
+        assert_eq!(d.handle_one(token, &mut single), Err(Reject::Transition));
+        let mut sink = FrameHarness { seen: vec![], result: FrameResult::Refused { at: 1 } };
+        assert_eq!(d.handle_frame(frame, &mut sink), Ok(FrameStep::Refused { at: 1 }));
+        assert_eq!(d.pending_actions(), 3);
+        assert_eq!(d.advance_frame(frame), Ok(Progress::ActionsPending));
+        sink.result = FrameResult::Complete { handled: 3 };
+        assert_eq!(d.handle_frame(frame, &mut sink), Ok(FrameStep::Complete { handled: 3 }));
+        assert_eq!(
+            sink.seen,
+            [(frame, vec!["first", "second", "up-action"]), (frame, vec!["first", "second", "up-action"])]
+        );
+        assert_eq!(d.pending_actions(), 0);
+        assert_eq!(d.pending_frame(token), Ok(None));
+        assert_eq!(d.handle_frame(frame, &mut sink), Err(Reject::Stale));
+        assert_eq!(d.advance_frame(frame), Err(Reject::Stale));
+        Ok(())
+    }
+
+    #[test]
+    fn frame_admission_is_all_or_original_custody_and_never_mixes_legacy_input() -> Check {
+        let (mut d, session, token) = bridge()?;
+        d.submit(token, down(1)).map_err(detail)?;
+        let attempt = vec![down(2)];
+        assert_eq!(
+            d.submit_frame(token, number(1)?, attempt.clone()).err().ok_or_else(|| "expected refusal".to_owned())?,
+            FrameRefused { reason: Reject::Busy, number: number(1)?, requests: attempt }
+        );
+        assert_eq!(d.queued(), (1, 1));
+        d.advance(token).map_err(detail)?;
+        let mut one = Sink(vec![], ActionResult::Applied, vec![]);
+        d.handle_one(token, &mut one).map_err(detail)?;
+        d.handle_one(token, &mut one).map_err(detail)?;
+        let bad = vec![down(2), Request::Reconcile(vec![3, 3])];
+        assert_eq!(
+            d.submit_frame(token, number(1)?, bad.clone()).err().ok_or_else(|| "expected refusal".to_owned())?,
+            FrameRefused { reason: Reject::Invalid, number: number(1)?, requests: bad }
+        );
+        let huge =
+            vec![down(2), Request::Simultaneous(vec![(1, sample()), (2, sample()), (3, sample()), (4, sample())])];
+        assert_eq!(
+            d.submit_frame(token, number(1)?, huge.clone()).err().ok_or_else(|| "expected refusal".to_owned())?,
+            FrameRefused { reason: Reject::Busy, number: number(1)?, requests: huge }
+        );
+        assert!(!d.framed(token).map_err(detail)?);
+        assert_eq!(d.queued(), (0, 0));
+        let empty = d
+            .submit_frame(token, number(1)?, vec![Request::Contact(Command::Move { id: 1, sample: sample() })])
+            .map_err(detail)?;
+        assert_eq!(d.advance_frame(empty), Ok(Progress::Executed));
+        assert_eq!(d.pending_frame(token), Ok(None));
+        assert_eq!(d.pending_actions(), 0);
+        let duplicate = vec![down(2)];
+        assert_eq!(
+            d.submit_frame(token, number(1)?, duplicate.clone()).err().ok_or_else(|| "expected refusal".to_owned())?,
+            FrameRefused { reason: Reject::Stale, number: number(1)?, requests: duplicate }
+        );
+        assert_eq!(locked(&session.log).as_slice(), [("tilt", 1), ("down", 1), ("move", 1)]);
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_or_uncertain_frame_receipt_retains_original_and_faults() -> Check {
+        for (result, expected) in [
+            (FrameResult::Complete { handled: 1 }, FrameStep::Faulted { processed_prefix: None, at: None }),
+            (
+                FrameResult::Uncertain { processed_prefix: 1, at: 1 },
+                FrameStep::Faulted { processed_prefix: Some(1), at: Some(1) },
+            ),
+        ] {
+            let (mut d, _, token) = bridge()?;
+            let frame = d.submit_frame(token, number(1)?, vec![down(1)]).map_err(detail)?;
+            d.advance_frame(frame).map_err(detail)?;
+            let mut sink = FrameHarness { seen: vec![], result };
+            assert_eq!(d.handle_frame(frame, &mut sink), Ok(expected));
+            assert_eq!(d.pending_actions(), 2);
+            assert_eq!(sink.seen, [(frame, vec!["first", "second"])]);
+            assert_eq!(d.handle_frame(frame, &mut sink), Err(Reject::Faulted));
+            assert_eq!(d.advance_frame(frame), Err(Reject::Faulted));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn real_cancel_and_due_tick_have_explicit_frames_and_no_fake_tick_boundary() -> Check {
+        let (mut d, session, token) = bridge()?;
+        let input = d.submit_frame(token, number(1)?, vec![down(1)]).map_err(detail)?;
+        d.begin_cancel(token, AfterCancel::ResumeSameSession).map_err(detail)?;
+        assert_eq!(d.advance_cancel_frame(token, number(2)?), Err(Reject::Busy));
+        assert_eq!(d.advance_frame(input), Ok(Progress::Executed));
+        let mut sink = FrameHarness { seen: vec![], result: FrameResult::Complete { handled: 2 } };
+        d.handle_frame(input, &mut sink).map_err(detail)?;
+        assert_eq!(d.advance(token), Err(Reject::Transition));
+        assert_eq!(d.advance_cancel_frame(token, number(2)?), Ok(Progress::Executed));
+        let cancel = d.pending_frame(token).map_err(detail)?.ok_or_else(|| "expected pending frame".to_owned())?;
+        assert_eq!(cancel.number(), number(2)?);
+        assert_eq!(d.poll_cancel_frame(token, 10.0, number(3)?), Ok(Progress::ActionsPending));
+        assert!(matches!(d.finish_cancel(token), Err(Reject::Busy)));
+        sink.result = FrameResult::Complete { handled: 1 };
+        d.handle_frame(cancel, &mut sink).map_err(detail)?;
+        assert_eq!(d.poll_cancel(token, 10.0), Err(Reject::Transition));
+        assert_eq!(d.poll_cancel_frame(token, 9.0, number(3)?), Ok(Progress::AwaitingQuiescence));
+        assert_eq!(d.poll_cancel_frame(token, 10.0, number(3)?), Ok(Progress::Executed));
+        let tick = d.pending_frame(token).map_err(detail)?.ok_or_else(|| "expected pending frame".to_owned())?;
+        assert_eq!(tick.number(), number(3)?);
+        d.handle_frame(tick, &mut sink).map_err(detail)?;
+        assert!(matches!(d.finish_cancel(token), Err(Reject::Busy)));
+        *locked(&session.verified) = true;
+        let Transition::Resumed(next) = d.finish_cancel(token).map_err(detail)? else {
+            return Err("expected resume".into());
+        };
+        assert!(!d.framed(next).map_err(detail)?);
+        assert!(matches!(
+            d.submit_frame(next, number(3)?, vec![down(1)]),
+            Err(FrameRefused { reason: Reject::Stale, .. })
+        ));
+        assert_eq!(
+            sink.seen,
+            [(input, vec!["first", "second"]), (cancel, vec!["cancel-action"]), (tick, vec!["deferred"]),]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn out_of_band_abort_preserves_returned_frame_and_retires_only_unrun_inputs() -> Check {
+        let (mut d, _, token) = bridge()?;
+        let first = d.submit_frame(token, number(1)?, vec![down(1)]).map_err(detail)?;
+        d.advance_frame(first).map_err(detail)?;
+        let _later = d.submit_frame(token, number(2)?, vec![down(2), down(3)]).map_err(detail)?;
+        assert_eq!(d.abort_queue(token, AfterCancel::Detach), Ok((2, 2)));
+        assert_eq!(d.pending_actions(), 2);
+        assert_eq!(d.pending_frame(token), Ok(Some(first)));
+        assert_eq!(d.advance_cancel_frame(token, number(3)?), Ok(Progress::ActionsPending));
+        let mut sink = FrameHarness { seen: vec![], result: FrameResult::Complete { handled: 2 } };
+        d.handle_frame(first, &mut sink).map_err(detail)?;
+        assert_eq!(d.advance_cancel_frame(token, number(2)?), Err(Reject::Stale));
+        assert_eq!(d.advance_cancel_frame(token, number(3)?), Ok(Progress::Executed));
+        Ok(())
+    }
+
+    #[test]
+    fn frame_sink_unwind_leaves_original_action_custody_faulted() -> Check {
+        struct Panics;
+        impl FrameSink<Harness> for Panics {
+            fn handle_frame(&mut self, _: &Arc<Harness>, _: FrameStamp, _: &[&'static str]) -> FrameResult {
+                std::panic::resume_unwind(Box::new("test sink unwind after potential effect"));
+            }
+        }
+        let (mut d, _, token) = bridge()?;
+        let frame = d.submit_frame(token, number(1)?, vec![down(1)]).map_err(detail)?;
+        d.advance_frame(frame).map_err(detail)?;
+        let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = d.handle_frame(frame, &mut Panics);
+        }));
+        assert!(failure.is_err());
+        assert_eq!(d.pending_actions(), 2);
+        let mut sink = FrameHarness { seen: vec![], result: FrameResult::Complete { handled: 2 } };
+        assert_eq!(d.handle_frame(frame, &mut sink), Err(Reject::Faulted));
+        assert!(sink.seen.is_empty());
         Ok(())
     }
 }
