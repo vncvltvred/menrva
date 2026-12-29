@@ -55,7 +55,7 @@ const NATIVE_BACKUP_RESTORE: &str = "menrva-native-backup-restore/1";
 /// another run left it in, whole or not: one this version left under that name (the app stopped just
 /// as an import ended), opened by one of them, was a whole artwork lost. Under a name of its own they
 /// never see it, and show an artwork whose document is written (written last).
-const IMPORTING: &str = "import.run";
+pub(crate) const IMPORTING: &str = "import.run";
 /// The artworks the gallery can't show that the person has been told of (see
 /// [`ArtworkStore::take_unreadable_said`]): their folders, one a line, from the gallery's own.
 const UNREADABLE_TOLD: &str = "unreadable.txt";
@@ -8015,39 +8015,221 @@ fn artwork_file_entry(name: &str) -> bool {
             || name == "about/signature.json")
 }
 
+// A legacy decoder's actual outputs, not all the entries that happen to
+// be in its destination when something fails. Retain directory identities
+// and metadata receipts, not an open handle per potentially numerous frame.
+struct LegacyImportWrites {
+    known: std::collections::HashMap<PathBuf, Arc<DuplicateDir>>,
+    created: Vec<(Arc<DuplicateDir>, Arc<DuplicateDir>, std::ffi::OsString)>,
+    outputs: Vec<(Arc<DuplicateDir>, std::ffi::OsString, crate::storage::OwnedPath)>,
+}
+
+impl LegacyImportWrites {
+    fn new() -> Self {
+        Self { known: Default::default(), created: Vec::new(), outputs: Vec::new() }
+    }
+
+    fn new_directory(parent: &DuplicateDir, leaf: &std::ffi::OsStr) -> std::io::Result<Arc<DuplicateDir>> {
+        parent.verify()?;
+        let path = parent.path.join(leaf);
+        #[cfg(unix)]
+        let owner = {
+            use rustix::fs::{Mode, OFlags, mkdirat, openat};
+            use std::os::unix::fs::MetadataExt as _;
+            mkdirat(&parent._file, leaf, Mode::from_bits_truncate(0o777))
+                .map_err(|e| crate::storage::noted(e.into()))?;
+            let file = fs::File::from(openat(
+                &parent._file,
+                leaf,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?);
+            let meta = file.metadata()?;
+            if !meta.is_dir() || meta.ino() == 0 {
+                return Err(duplicate_error("legacy import directory identity unavailable")); // i18n: literal — internal custody diagnostic
+            }
+            DuplicateDir { path, key: (meta.dev(), meta.ino()), _file: file }
+        };
+        #[cfg(windows)]
+        let owner = {
+            fs::create_dir(&path)?;
+            DuplicateDir::capture(&path)?
+        };
+        #[cfg(not(any(unix, windows)))]
+        return Err(duplicate_error("legacy import directory identity unavailable")); // i18n: literal — internal custody diagnostic
+        #[cfg(any(unix, windows))]
+        {
+            owner.verify()?;
+            parent.verify()?;
+            Ok(Arc::new(owner))
+        }
+    }
+
+    fn parent_for(&mut self, importing: &Importing, name: &Path) -> std::io::Result<Arc<DuplicateDir>> {
+        use std::path::Component::Normal;
+        let mut parent = importing.dir.clone();
+        let parent_path = name.parent().ok_or_else(|| duplicate_error("legacy import has no parent"))?; // i18n: literal — internal custody diagnostic
+        for part in parent_path.components() {
+            let Normal(leaf) = part else {
+                return Err(duplicate_error("invalid legacy import path")); // i18n: literal — internal custody diagnostic
+            };
+            importing.verify()?;
+            parent.verify()?;
+            let path = parent.path.join(leaf);
+            let child = if let Some(child) = self.known.get(&path) {
+                child.verify()?;
+                child.clone()
+            } else {
+                let child = Self::new_directory(&parent, leaf)?;
+                self.known.insert(path, child.clone());
+                self.created.push((parent.clone(), child.clone(), leaf.to_owned()));
+                child
+            };
+            parent = child;
+        }
+        Ok(parent)
+    }
+
+    fn write(&mut self, importing: &Importing, name: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        use std::io::Write as _;
+        let parent = self.parent_for(importing, name)?;
+        let leaf = name.file_name().ok_or_else(|| duplicate_error("legacy import has no leaf"))?.to_owned(); // i18n: literal — internal custody diagnostic
+        let path = parent.path.join(&leaf);
+        importing.verify()?;
+        parent.verify()?;
+        #[cfg(unix)]
+        let file = {
+            use rustix::fs::{Mode, OFlags, openat};
+            fs::File::from(
+                openat(
+                    &parent._file,
+                    leaf.as_os_str(),
+                    OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::from_bits_truncate(0o666),
+                )
+                .map_err(|e| crate::storage::noted(e.into()))?,
+            )
+        };
+        #[cfg(windows)]
+        let file = {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            fs::File::options()
+                .write(true)
+                .create_new(true)
+                .custom_flags(0x0020_0000)
+                .open(&path)
+                .map_err(crate::storage::noted)?
+        };
+        #[cfg(not(any(unix, windows)))]
+        return Err(duplicate_error("legacy import file identity unavailable")); // i18n: literal — internal custody diagnostic
+        #[cfg(any(unix, windows))]
+        {
+            let mut writer = crate::storage::File::from_exclusive_open(file, &path);
+            let result = writer.write_all(bytes).and_then(|_| writer.sync_new(&path));
+            let owner = writer.owned_path(&path)?;
+            self.outputs.push((parent.clone(), leaf, owner));
+            result?;
+            self.outputs.last().unwrap().2.verify()?;
+            parent.verify()?;
+            importing.verify()
+        }
+    }
+
+    fn rollback(self, importing: &Importing) {
+        // Interruption itself is recovered by the held import journal.
+        // Ordinary refusal can reclaim only the unchanged opened outputs
+        // and the empty child directories this writer actually created.
+        for (parent, leaf, owner) in self.outputs.into_iter().rev() {
+            if importing.verify().is_err() || parent.verify().is_err() {
+                continue;
+            }
+            #[cfg(unix)]
+            let removed = owner.remove_relative(&parent._file, &leaf);
+            #[cfg(windows)]
+            let removed = owner.remove();
+            #[cfg(any(unix, windows))]
+            if let Err(e) = removed {
+                log::warn!("legacy import retained uncertain output: {e}");
+            }
+        }
+        for (parent, child, leaf) in self.created.into_iter().rev() {
+            if importing.verify().is_err() || parent.verify().is_err() || child.verify().is_err() {
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                use rustix::fs::{AtFlags, unlinkat};
+                let _ = unlinkat(&parent._file, leaf.as_os_str(), AtFlags::REMOVEDIR);
+            }
+            #[cfg(windows)]
+            let _ = fs::remove_dir(&child.path);
+        }
+    }
+}
+
 /// An artwork as one file, as early versions of the app shared it (its folder: the document, every
 /// layer, the thumbnail and the time-lapse, in a zip at `path`), unzipped into the empty folder
 /// `dir`: only the files an artwork has are taken, read an entry at a time, none outside the
-/// folder. False if it isn't one (no `artwork.json` in it), or couldn't be written (nothing then
-/// kept in `dir`). Still read; artworks are shared as packages now.
+/// folder. False if it isn't one or couldn't be written; only exact admitted outputs are removed
+/// on refusal. Unknown contents survive. Still read; artworks are shared as packages now.
 #[uniffi::export]
 pub fn unpack_artwork_file(path: String, dir: String) -> bool {
-    let Some(zip) = menrva_engine::zip::ZipReader::open(Path::new(&path)) else { return false };
+    unpack_artwork_file_with(Path::new(&path), Path::new(&dir), |_| {})
+}
+
+fn unpack_artwork_file_with(path: &Path, root: &Path, after_write: impl FnMut(&Path)) -> bool {
+    let Some(zip) = menrva_engine::zip::ZipReader::open(path) else { return false };
     if !zip.names().any(|n| n == ARTWORK_FILE) {
         return false;
     }
-    let root = Path::new(&dir);
-    // the folder isn't an artwork until it is whole (taken away if the app stops meanwhile)
-    let Ok(importing) = Importing::begin(root) else { return false };
-    // the document last: there and whole, all the rest is (see `made_whole`)
     let (doc, rest): (Vec<&str>, Vec<&str>) =
         zip.names().filter(|n| artwork_file_entry(n)).partition(|n| *n == ARTWORK_FILE);
-    let wrote = rest.into_iter().chain(doc).try_for_each(|name| -> Result<(), ()> {
-        let bytes = zip.read(name).ok_or(())?;
-        let to = root.join(name);
-        to.parent().map_or(Ok(()), fs::create_dir_all).map_err(|_| ())?;
-        crate::storage::write(to, bytes).map_err(|_| ())?;
+    unpack_common_archive(&zip, root, doc, rest, after_write)
+}
+
+/// The legacy model entry accepts the same actual model ZIP members as
+/// before, but uses the same exact journal and document-last writer as the
+/// legacy ordinary artwork. Its arbitrary temporary pathname is not erase authority.
+pub(crate) fn unpack_common_model_artwork(path: &Path, root: &Path) -> bool {
+    let Some(zip) = menrva_engine::zip::ZipReader::open(path) else { return false };
+    if !crate::scene3d::is_model_artwork(zip.names())
+        || zip.names().any(|n| matches!(n.split('/').next(), Some(UNSAVED | MAKING | IMPORTING)))
+    {
+        return false;
+    }
+    let inside = |name: &str| {
+        !name.contains('\\') && !name.contains(':') && name.split('/').all(|p| !p.is_empty() && p != "." && p != "..")
+    };
+    let (doc, rest): (Vec<_>, Vec<_>) =
+        zip.names().filter(|n| !n.ends_with('/') && inside(n)).partition(|n| *n == ARTWORK_FILE);
+    unpack_common_archive(&zip, root, doc, rest, |_| {})
+}
+
+fn unpack_common_archive(
+    zip: &menrva_engine::zip::ZipReader<'_>,
+    root: &Path,
+    doc: Vec<&str>,
+    rest: Vec<&str>,
+    mut after_write: impl FnMut(&Path),
+) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    if doc.len() != 1 || rest.iter().any(|name| !seen.insert(*name)) {
+        return false;
+    }
+    // The folder isn't an artwork until it is whole. The document goes
+    // last so interrupt recovery keeps only a complete publication.
+    let Ok(importing) = Importing::begin(root) else { return false };
+    let mut writes = LegacyImportWrites::new();
+    let wrote = rest.into_iter().chain(doc).try_for_each(|name| -> std::io::Result<()> {
+        let bytes = zip.read(name).ok_or_else(|| duplicate_error("legacy archive entry unreadable"))?; // i18n: literal — internal custody diagnostic
+        writes.write(&importing, Path::new(name), &bytes)?;
+        after_write(&root.join(name));
         crate::project::cut_short::step();
         Ok(())
     });
-    if wrote.is_err() {
-        drop(importing);
-        if let Ok(entries) = fs::read_dir(root) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let _ = if path.is_dir() { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
-            }
-        }
+    if let Err(err) = wrote {
+        log::warn!("legacy artwork import refused: {err}");
+        writes.rollback(&importing);
         return false;
     }
     importing.done()
@@ -8150,6 +8332,104 @@ mod tests {
         fs::write(collision.join(MAKING), b"not ours").unwrap();
         assert!(Importing::begin(&collision).is_err());
         assert_eq!(fs::read(collision.join(MAKING)).unwrap(), b"not ours");
+    }
+
+    #[test]
+    fn legacy_unpack_rollback_retains_unrelated_and_replaced_contents() {
+        let root = std::env::temp_dir().join(format!("menrva-legacy-rollback-{}", fresh_name()));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        fs::create_dir_all(&root).unwrap();
+        let archive = root.join("fixture.zip");
+        let mut zip = menrva_engine::zip::ZipWriter::new();
+        zip.add(ARTWORK_FILE, br#"{"name":"Legacy","document":{"width":8,"height":8}}"#);
+        zip.add("layers/1.png", b"x");
+        fs::write(&archive, zip.finish()).unwrap();
+
+        let failed = root.join("failed");
+        fs::create_dir(&failed).unwrap();
+        let full = crate::storage::simulated::FullDisk::at(&failed, std::process::id().to_string().len() as u64 + 1);
+        assert!(!unpack_artwork_file_with(&archive, &failed, |written| {
+            assert!(written.ends_with("layers/1.png"));
+            fs::write(failed.join("unknown"), b"unrelated after first write").unwrap();
+        }));
+        assert!(full.refused() > 0);
+        drop(full);
+        assert!(!failed.join("layers/1.png").exists());
+        assert!(!failed.join(ARTWORK_FILE).exists());
+        assert!(!failed.join("layers").exists());
+        assert_eq!(fs::read(failed.join("unknown")).unwrap(), b"unrelated after first write");
+        assert!(failed.join(MAKING).is_file());
+
+        #[cfg(unix)]
+        {
+            let target = root.join("target");
+            let retired = root.join("retired");
+            assert!(!unpack_artwork_file_with(&archive, &target, |written| {
+                assert!(written.ends_with("layers/1.png"));
+                fs::rename(&target, &retired).unwrap();
+                fs::create_dir_all(target.join("layers")).unwrap();
+                fs::write(target.join("layers/1.png"), b"replacement layer").unwrap();
+                fs::write(target.join("unknown"), b"replacement sentinel").unwrap();
+            }));
+            assert_eq!(fs::read(retired.join("layers/1.png")).unwrap(), b"x");
+            assert_eq!(fs::read(target.join("layers/1.png")).unwrap(), b"replacement layer");
+            assert_eq!(fs::read(target.join("unknown")).unwrap(), b"replacement sentinel");
+            assert!(!target.join(ARTWORK_FILE).exists());
+        }
+        let valid = root.join("valid");
+        assert!(unpack_artwork_file_with(&archive, &valid, |_| {}));
+        assert_eq!(read_artwork(&valid).unwrap().name, "Legacy");
+        assert_eq!(fs::read(valid.join("layers/1.png")).unwrap(), b"x");
+        assert!(!valid.join(MAKING).exists());
+    }
+
+    #[test]
+    fn common_model_unpack_uses_journal_document_last_and_only_owned_rollback() {
+        let root = std::env::temp_dir().join(format!("menrva-common-model-{}", fresh_name()));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        fs::create_dir_all(&root).unwrap();
+        let archive = root.join("model.zip");
+        let document = br#"{"name":"Model","document":{"width":8,"height":8}}"#;
+        let mut zip = menrva_engine::zip::ZipWriter::new();
+        // The document comes first in the archive, but must not be visible
+        // before even the first model member is fully written.
+        zip.add(ARTWORK_FILE, document);
+        zip.add("model.obj", b"x");
+        fs::write(&archive, zip.finish()).unwrap();
+        let failed = root.join("failed");
+        fs::create_dir(&failed).unwrap();
+        fs::write(failed.join("sentinel"), b"unrelated model contents").unwrap();
+        let full = crate::storage::simulated::FullDisk::at(&failed, std::process::id().to_string().len() as u64 + 1);
+        assert!(!crate::scene3d::unpack_model_artwork(
+            archive.to_string_lossy().into_owned(),
+            failed.to_string_lossy().into_owned()
+        ));
+        assert!(full.refused() > 0);
+        drop(full);
+        assert_eq!(fs::read(failed.join("sentinel")).unwrap(), b"unrelated model contents");
+        assert!(!failed.join(ARTWORK_FILE).exists());
+        assert!(!failed.join("model.obj").exists());
+        assert!(failed.join(MAKING).is_file());
+        let valid = root.join("valid");
+        assert!(crate::scene3d::unpack_model_artwork(
+            archive.to_string_lossy().into_owned(),
+            valid.to_string_lossy().into_owned()
+        ));
+        assert_eq!(fs::read(valid.join(ARTWORK_FILE)).unwrap(), document);
+        assert_eq!(fs::read(valid.join("model.obj")).unwrap(), b"x");
+        assert!(!valid.join(MAKING).exists());
     }
 
     #[test]

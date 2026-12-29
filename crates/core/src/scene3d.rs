@@ -942,20 +942,16 @@ pub fn share_model_artwork(dir: String, path: String) -> Result<bool, MobileErro
 }
 
 /// Unpacks a model's artwork (see [`CanvasSession::export_model_artwork`]) from file `path` into
-/// the empty folder `dir`: false, with nothing kept, if it isn't one. Nothing goes outside `dir`.
+/// the empty folder `dir`. Unknown or replaced contents are retained on failure.
 #[uniffi::export]
 pub fn unpack_model_artwork(path: String, dir: String) -> bool {
-    unpack_model_artwork_inner(Path::new(&path), Path::new(&dir), false, || true)
+    crate::gallery::unpack_common_model_artwork(Path::new(&path), Path::new(&dir))
 }
 
 // The Gallery's reserved import owns its first-save marker and cleanup.
 // The reviewed reader never recursively erases a path, and never replaces
 // an existing file. Its caller publishes the exact retained marker.
 pub(crate) fn unpack_reviewed_model_artwork(path: &Path, root: &Path, current: impl Fn() -> bool) -> bool {
-    unpack_model_artwork_inner(path, root, true, current)
-}
-
-fn unpack_model_artwork_inner(path: &Path, root: &Path, reviewed: bool, current: impl Fn() -> bool) -> bool {
     let Ok(bytes) = fs::read(path) else { return false };
     let Some(zip) = menrva_engine::zip::ZipReader::new(&bytes) else { return false };
     if !is_model_artwork(zip.names()) || !current() {
@@ -965,42 +961,35 @@ fn unpack_model_artwork_inner(path: &Path, root: &Path, reviewed: bool, current:
         let parts = || name.split('/');
         !name.contains('\\') && !name.contains(':') && parts().all(|p| !p.is_empty() && p != "." && p != "..")
     };
-    if reviewed
-        && zip.names().any(|n| matches!(n.split('/').next(), Some(crate::gallery::UNSAVED | crate::gallery::MAKING)))
-    {
+    if zip.names().any(|n| {
+        matches!(
+            n.split('/').next(),
+            Some(crate::gallery::UNSAVED | crate::gallery::MAKING | crate::gallery::IMPORTING)
+        )
+    }) {
         return false;
     }
-    let names = || zip.names().filter(|n| !n.ends_with('/') && inside(n));
-    let write = |name: &str| {
-        if !current() {
-            return Err(());
-        }
-        let bytes = zip.read(name).ok_or(())?;
-        let to = root.join(name);
-        to.parent().map_or(Ok(()), fs::create_dir_all).map_err(|_| ())?;
-        if !current() {
-            return Err(());
-        }
-        if reviewed {
-            crate::storage::write_new_export_bytes(&to, &bytes).map(|_| ()).map_err(|_| ())
-        } else {
-            crate::storage::write(to, bytes).map_err(|_| ())
-        }
-    };
-    let wrote = if reviewed {
-        let (document, rest): (Vec<_>, Vec<_>) = names().partition(|n| *n == "artwork.json");
-        rest.into_iter().chain(document).try_for_each(write)
-    } else {
-        names().try_for_each(write)
-    };
-    if !reviewed {
-        if wrote.is_err() {
-            let _ = fs::remove_dir_all(root);
-        } else {
-            crate::gallery::artwork_made(root);
-        }
+    let (document, rest): (Vec<_>, Vec<_>) =
+        zip.names().filter(|n| !n.ends_with('/') && inside(n)).partition(|n| *n == "artwork.json");
+    let mut seen = std::collections::HashSet::new();
+    if document.len() != 1 || rest.iter().any(|name| !seen.insert(*name)) {
+        return false;
     }
-    wrote.is_ok()
+    rest.into_iter()
+        .chain(document)
+        .try_for_each(|name| {
+            if !current() {
+                return Err(());
+            }
+            let bytes = zip.read(name).ok_or(())?;
+            let to = root.join(name);
+            to.parent().map_or(Ok(()), fs::create_dir_all).map_err(|_| ())?;
+            if !current() {
+                return Err(());
+            }
+            crate::storage::write_new_export_bytes(&to, &bytes).map(|_| ()).map_err(|_| ())
+        })
+        .is_ok()
 }
 
 /// The model a zip of one holds (its path in the zip), as the gallery's Import opens it; none if
