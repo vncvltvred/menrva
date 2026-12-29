@@ -339,7 +339,14 @@ fn parse(name: &str, bytes: &[u8], role: Role) -> Result<Table, Error> {
             if !x.is_finite() || !(0.0..=bound).contains(&x) || (absent_tail && x != 0.0) {
                 return Err(Error::Numeric);
             }
-            v[j] = if unit == Unit::Percent { x / 100.0 } else { x };
+            let value = if unit == Unit::Percent { x / 100.0 } else { x };
+            // Parsing or percent conversion can round a nonzero sample
+            // to zero, even allowing a tiny negative through as -0.0.
+            // Only significand digits matter for an explicitly zero token.
+            if value == 0.0 && cell.bytes().take_while(|&b| b != b'e' && b != b'E').any(|b| matches!(b, b'1'..=b'9')) {
+                return Err(Error::Numeric);
+            }
+            v[j] = value;
         }
         if cells.next().is_some() {
             return Err(Error::Header);
@@ -1286,6 +1293,29 @@ mod tests {
         let mut bad = [0.0; N];
         bad[0] = 1.0;
         assert_eq!(compare_pair(&a, &b, &lamp(bad), &f), Err(Error::Normalization));
+    }
+
+    #[test]
+    fn spectral_csv_refuses_nonzero_samples_lost_on_import() {
+        let table = |unit: &str, value: &str| {
+            let text = String::from_utf8(scalar(&format!("wavelength_nm,{unit}"), [1.0; N])).unwrap();
+            text.replacen("380,1\n", &format!("380,{value}\n"), 1)
+        };
+        let sample = |unit: &str, value: &str| {
+            Reflectance::from_csv("A", table(unit, value).as_bytes(), method(), Origin::Synthetic, true)
+        };
+        for value in ["1e-400", "-1e-400"] {
+            assert_eq!(sample("reflectance_fraction", value), Err(Error::Numeric));
+        }
+        assert_eq!(sample("reflectance_percent", "5e-324"), Err(Error::Numeric));
+        assert_eq!(sample("reflectance_fraction", "5e-324").unwrap().values()[0].to_bits(), 1);
+        assert_eq!(sample("reflectance_percent", "5e-322").unwrap().values()[0].to_bits(), 1);
+        assert_eq!(sample("reflectance_percent", "-0.0E-400").unwrap().values()[0], 0.);
+        let light = table("relative_spd", "1e-400");
+        assert_eq!(Illuminant::from_csv("Light", light.as_bytes()), Err(Error::Numeric));
+        let functions = String::from_utf8(functions([[1.; 3]; N])).unwrap();
+        let bad = functions.replacen("380,1,1,1", "380,1,1,-1e-400", 1);
+        assert_eq!(Observer::from_csv("Observer", bad.as_bytes()), Err(Error::Numeric));
     }
 
     #[test]

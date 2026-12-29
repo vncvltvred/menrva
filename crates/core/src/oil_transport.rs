@@ -1037,6 +1037,29 @@ mod tests {
     }
 
     #[test]
+    fn clipped_brush_return_retains_every_unaccepted_channel() {
+        let charge = Stock::new([2, 4, 6, 8, 10]).unwrap();
+        let mut brush = BrushLoad::new(30, charge).unwrap();
+        let mut palette = Stock::new([BRUSH_CAP - 15, 0, 0, 0, 0]).unwrap();
+        // Exactly half of each constituent fits. A repeated return cannot
+        // silently discard the other half when the palette is full.
+        assert_eq!(brush.return_to(&mut palette, u32::MAX), 15);
+        assert_eq!(palette.units(), [BRUSH_CAP - 14, 2, 3, 4, 5]);
+        assert_eq!(brush.stock().units(), [1, 2, 3, 4, 5]);
+        let full = (palette, brush);
+        assert_eq!(brush.return_to(&mut palette, u32::MAX), 0);
+        assert_eq!((palette, brush), full);
+
+        let mut reserve = Stock::EMPTY;
+        assert_eq!(brush.return_to(&mut reserve, u32::MAX), 15);
+        assert_eq!(brush.stock(), Stock::EMPTY);
+        assert_eq!(reserve.units(), [1, 2, 3, 4, 5]);
+        assert_eq!(brush.fill_from(&mut reserve, u32::MAX), 15);
+        assert_eq!(reserve, Stock::EMPTY);
+        assert_eq!((palette, brush), full);
+    }
+
+    #[test]
     fn finite_volume_split_every_quantum_and_channel() {
         let original = Stock::new([37, 13, 97, 1, 42]).unwrap();
         for q in 0..=original.volume() {

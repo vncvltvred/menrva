@@ -90,6 +90,7 @@ struct Draft {
     backing: Backing,
     uv: Uv,
     setup: String,
+    setup_refusal: Option<super::SetupRefusal>,
     confirmation: Option<ConfirmedSource>,
     origin: Origin,
 }
@@ -104,6 +105,7 @@ impl Default for Draft {
             backing: Backing::Unknown,
             uv: Uv::Unknown,
             setup: String::new(),
+            setup_refusal: None,
             confirmation: None,
             origin: Origin::Declared,
         }
@@ -145,7 +147,23 @@ impl Draft {
         let path = self.path();
         self.refresh_automatic_name(&path);
     }
+    fn edit_setup(&mut self, ui: &mut Ui) -> egui::Response {
+        let response = super::setup_field(
+            ui,
+            tr("Same specific instrument/setup, reference, aperture and finish ID"),
+            &mut self.setup,
+            &mut self.setup_refusal,
+        );
+        if response.changed() || self.setup_refusal.is_some() {
+            self.confirmation = None;
+        }
+        response
+    }
     fn method(&self) -> Result<Method, String> {
+        use super::CompleteEditPolicy;
+        if let Some(reason) = self.setup_refusal {
+            return Err(super::SetupPolicy.message(reason));
+        }
         Method::new(self.geometry, self.backing, self.uv, &self.setup).map_err(|e| e.message().to_owned())
     }
     fn confirm_source(&mut self) -> Result<(), String> {
@@ -517,12 +535,14 @@ impl SpectralState {
                 ui.label(tr("Reported geometry"));select(ui,"geometry",&mut d.geometry,&Geometry::ALL,Geometry::label);
                 ui.label(tr("Backing"));select(ui,"backing",&mut d.backing,&Backing::ALL,Backing::label);
                 ui.label(tr("UV"));select(ui,"uv",&mut d.uv,&Uv::ALL,Uv::label);
-                let setup=field(ui,tr("Same specific instrument/setup, reference, aperture and finish ID"),&mut d.setup,96);
+                let setup=d.edit_setup(ui);
                 if old!=(d.origin,d.geometry,d.backing,d.uv) || setup.changed(){
                     d.confirmation=None;self.notice[i]=None;
                 }
                 let mut confirmed=d.confirmation.is_some();
-                let check=ui.checkbox(&mut confirmed,tr("Confirm bounded opaque passive nonfluorescent, non-emissive reflectance"));
+                let check=ui.add_enabled(d.setup_refusal.is_none(), egui::Checkbox::new(
+                    &mut confirmed,tr("Confirm bounded opaque passive nonfluorescent, non-emissive reflectance")
+                ));
                 #[cfg(test)]{self.hits.confirm=Some(check.rect);}
                 if check.changed(){
                     if confirmed {
@@ -538,7 +558,7 @@ impl SpectralState {
                 ui.label(tr("Changing the source path or declared protocol clears scope confirmation. Import rechecks the exact confirmed file bytes; changed bytes require new confirmation."));
             }
             ui.label("Editing the draft does not replace an admitted table. Import explicitly; a failed replacement preserves the old receipt.");
-            let import=ui.button("Import / replace admitted CSV");
+            let import=ui.add_enabled(d.setup_refusal.is_none(),egui::Button::new("Import / replace admitted CSV"));
             #[cfg(test)]{self.hits.import=Some(import.rect);}
             if import.clicked(){
                 let notice=match self.import(slot){
@@ -756,6 +776,45 @@ mod tests {
     use super::*;
     use egui::{Context, Event, Modifiers, PointerButton};
     use menrva_core::munsell::spectral::wavelengths;
+    #[test]
+    fn spectral_setup_refuses_truncated_protocol_and_recovers_on_complete_edit() {
+        let ctx = Context::default();
+        let mut draft = Draft { setup: "prior".into(), ..Default::default() };
+        draft.confirmation = Some(ConfirmedSource {
+            path: PathBuf::new(),
+            bytes: Box::default(),
+            method: draft.method().unwrap(),
+            origin: draft.origin,
+        });
+        let frame = |draft: &mut Draft, events| {
+            let mut output = ctx.clone().run_ui(RawInput { events, ..Default::default() }, |ui| {
+                draft.edit_setup(ui).request_focus();
+            });
+            output.textures_delta.clear();
+        };
+        let replace = |draft: &mut Draft, token| {
+            let key = |pressed| Event::Key {
+                key: egui::Key::A,
+                physical_key: Some(egui::Key::A),
+                pressed,
+                repeat: false,
+                modifiers: Modifiers { command: true, ctrl: true, ..Modifiers::NONE },
+            };
+            frame(draft, vec![key(true), key(false), Event::Paste(token)]);
+        };
+        frame(&mut draft, vec![]);
+        let limit = "é".repeat(96);
+        for token in [format!("{limit}X"), "scope\nB".to_owned()] {
+            replace(&mut draft, token);
+            assert_eq!(draft.setup, "prior");
+            assert!(draft.confirmation.is_none());
+            assert!(draft.method().is_err());
+        }
+        replace(&mut draft, limit.clone());
+        assert_eq!(draft.method().unwrap().setup(), limit);
+        assert!(draft.confirmation.is_none());
+    }
+
     fn pointer(p: Pos2, pressed: bool) -> Vec<Event> {
         vec![
             Event::PointerMoved(p),
@@ -871,8 +930,11 @@ mod tests {
                 time: Some(time),
                 ..Default::default()
             };
-            let aa = former.clone().run_ui(raw(), |ui| old_observers(s, ui));
-            let bb = current.clone().run_ui(raw(), |ui| s.plots(ui));
+            let mut aa = former.clone().run_ui(raw(), |ui| old_observers(s, ui));
+            let mut bb = current.clone().run_ui(raw(), |ui| s.plots(ui));
+            // This mesh comparison has no renderer to consume font texture updates.
+            aa.textures_delta.clear();
+            bb.textures_delta.clear();
             assert_eq!(aa.shapes, bb.shapes, "native chart backgrounds, labels and path shapes");
             let mut old_paths = Vec::new();
             let mut new_paths = Vec::new();

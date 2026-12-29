@@ -447,7 +447,12 @@ pub const NOTATION_MAX_BYTES: usize = 64;
 /// H V/C, N V[/0], compact N5, case and spacing variants, and 0BG=10G
 /// boundary aliases. Valid but untabulated notations intentionally return None.
 pub fn lookup_notation(input: &str) -> Option<usize> {
-    if input.len() > NOTATION_MAX_BYTES || !input.is_ascii() {
+    // Match the single-line Find and Shadow editors before trim can
+    // silently discard a line break or turn it into a token separator.
+    if input.len() > NOTATION_MAX_BYTES
+        || !input.is_ascii()
+        || input.bytes().any(|b| b.is_ascii_control() && b != b'\t')
+    {
         return None;
     }
     let upper = input.trim().to_ascii_uppercase();
@@ -584,6 +589,15 @@ pub fn nearest_in_gamut_reference(index: usize) -> Option<(usize, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exact_notation_obeys_single_line_editor_boundaries() {
+        let known = lookup_notation("5R 4/6").unwrap();
+        assert_eq!(lookup_notation("\t5R\t4 /\t6 "), Some(known));
+        for input in ["5R\n4/6", "5R 4/6\r\n", "N\r5/", "N 5/\u{c}"] {
+            assert_eq!(lookup_notation(input), None, "{input:?}");
+        }
+    }
+
     #[test]
     fn exact_notation_variants_and_all_discrete_roundtrips() {
         for (i, c) in chips().iter().enumerate() {

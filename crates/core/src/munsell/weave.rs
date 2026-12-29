@@ -204,15 +204,18 @@ mod tests {
                         assert_eq!(cell == Cell::Center, (4..8).contains(&(i % SIDE)) && (4..8).contains(&(i / SIDE)));
                     }
                 }
-                assert_eq!(s.rgb, [0x647F7C, 0xC8C8C8, 0x8A7573]);
+                // Archived 5G 5/2 has C xyY = (0.2978, 0.3392, 19.7700).
+                // Apply the 0.975 correction once, then adapt to D65 and quantize.
+                assert_eq!(s.rgb, [0x687F73, 0xC8C8C8, 0x8A7573]);
                 for (actual, expected) in
-                    s.linear_mean.into_iter().zip([0.34158050864355766, 0.3707925785953836, 0.36533198640322373])
+                    s.linear_mean.into_iter().zip([0.3464667017976929, 0.3707925785953835, 0.35194747393141274])
                 {
                     assert!((actual - expected).abs() < 1e-12);
                 }
-                assert!((s.relative_y - 0.3641867402877856).abs() < 1e-12);
-                assert_eq!(s.mean_preview, 0x9EA4A3);
-                assert!(s.receipt().contains("Relative Y (D65, Yw=1): 0.364186740"));
+                assert!((s.relative_y - 0.3642594765972623).abs() < 1e-12);
+                assert_eq!(s.mean_preview, 0x9FA4A0);
+                assert!(s.receipt().contains("Ground A: 5G 5/2 · #687F73 · 64 cells"));
+                assert!(s.receipt().contains("Relative Y (D65, Yw=1): 0.364259477"));
             }
         }
         let neutral = study([id("N 0/"), id("N 10/"), id("N 0/")], Pattern::Checker, Pitch::Fine).unwrap();
