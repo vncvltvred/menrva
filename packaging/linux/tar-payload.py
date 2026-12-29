@@ -86,10 +86,11 @@ def verify(archive, expected, epoch):
             if not reader.last_zero_block or reader.tell() != tar.offset + tarfile.BLOCKSIZE:
                 raise ValueError("missing portable tar end block")
         padding = 0
-        for chunk in iter(lambda: source.read(1024 * 1024), b""):
-            if chunk.strip(b"\0"):
-                raise ValueError("nonzero portable tar end padding")
+        for chunk in iter(lambda: source.read(64 * 1024), b""):
             padding += len(chunk)
+            # Match release_input.py's consumer limit after the first marker.
+            if padding > 1024**2 or chunk.strip(b"\0"):
+                raise ValueError("invalid portable tar end padding")
         if padding < tarfile.BLOCKSIZE or padding % tarfile.BLOCKSIZE:
             raise ValueError("incomplete portable tar end padding")
 

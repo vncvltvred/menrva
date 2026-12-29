@@ -46,9 +46,19 @@ with tempfile.TemporaryDirectory() as t:
         "one-tar-end-block": gzip.compress(raw[:end+512], mtime=0),
         "nonzero-first-end": gzip.compress(raw[:end]+b"X"+raw[end+1:], mtime=0),
         "nonzero-tail": gzip.compress(raw[:end+1024]+b"X"+raw[end+1025:], mtime=0),
+        # The first end block has already been consumed by the parser.
+        "excessive-zero-tail": gzip.compress(raw[:end+512]+b"\0"*(1024**2+512), mtime=0),
     }
     expected = m.inventory(root)
     m.verify(output, expected, 1000)
+    for label, content in {
+        "minimum-tail": gzip.compress(raw[:end+1024], mtime=0),
+        "maximum-tail": gzip.compress(raw[:end+512]+b"\0"*(1024**2), mtime=0),
+        "split-member-tail": gzip.compress(raw[:end+512], mtime=0)+gzip.compress(b"\0"*512, mtime=0),
+    }.items():
+        artifact = base / (label + ".gz")
+        artifact.write_bytes(content)
+        m.verify(artifact, expected, 1000)
     for label, content in mutations.items():
         artifact = base / (label + ".gz")
         artifact.write_bytes(content)
@@ -75,7 +85,7 @@ with tempfile.TemporaryDirectory() as t:
         finally:
             m.subprocess.run = original_run
         assert output.read_bytes()==first and not list(base.glob(".portable-*")), label
-    print("Eight corrupt compressed/tar framing cases refused in verify and publication.")
+    print("Nine malformed compressed/tar framing cases refused in verify and publication; three valid boundary/split-member controls passed.")
     bad=root/"foreign"
     bad.symlink_to("/etc/passwd")
     try:m.create(root,output,1000)
