@@ -1513,8 +1513,8 @@ impl Layers {
             && ui.is_rect_visible(tile)
             && self.admit_thumbnail(ui.ctx(), session, ThumbKey::Mesh(index, revision))
         {
-            let pose = self.mesh_pose.as_ref().expect("admitted mesh pose"); // i18n: literal
-            if let Some(t) = session.desktop_submesh_thumbnail(index as u32, THUMB_SIDE, pose) {
+            let pose = self.mesh_pose.as_ref();
+            if let Some(t) = pose.and_then(|pose| session.desktop_submesh_thumbnail(index as u32, THUMB_SIDE, pose)) {
                 let image = egui::ColorImage::from_rgba_premultiplied([t.width as usize, t.height as usize], &t.rgba);
                 let texture = ui.ctx().load_texture(format!("mesh {index}"), image, TextureOptions::LINEAR);
                 self.mesh_pictures.insert(index, (revision, texture));
@@ -1683,7 +1683,7 @@ impl Layers {
             }
             let picture = Rect::from_min_size(tile.min + vec2(6.0, 6.0), vec2(w - 12.0, 102.0));
             ui.painter().rect_filled(picture, 3, argb(THUMB_BACKGROUND));
-            if let Some(source) = sources.map(|sources| sources[c as usize]) {
+            if let Some(source) = sources.and_then(|s| s.get(c as usize).copied()) {
                 use ModelChannelThumbnailSource as Source;
                 let stale = match source {
                     Source::Missing => {
@@ -1714,8 +1714,9 @@ impl Layers {
                         // the actual receipt, not the now-resolved Pending observation.
                         if let Some((owner, row, sources)) = self.thumb_frame.channel_sources.as_mut()
                             && (*owner, *row) == (part, l.id)
+                            && let Some(slot) = sources.get_mut(c as usize)
                         {
-                            sources[c as usize] = Source::Rendered(version);
+                            *slot = Source::Rendered(version);
                         }
                     } else {
                         self.thumbnail_missing(key);

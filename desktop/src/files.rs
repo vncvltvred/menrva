@@ -1681,10 +1681,10 @@ impl Drop for ExportStaging {
             ExportCleanup::WriterSubtree => std::fs::remove_dir_all(&self.0),
             ExportCleanup::CheckedBytePayload => std::fs::remove_dir(&self.0),
         };
-        if let Err(e) = removed {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                log::warn!("cleaning owned export staging: {e}");
-            }
+        if let Err(e) = removed
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            log::warn!("cleaning owned export staging: {e}");
         }
     }
 }
@@ -2250,7 +2250,7 @@ fn write_gallery_artworks(
         let made = read_reviewed_gallery_artwork(&source, locks, |a| -> Result<StagedExport, String> {
             let staged = StagedExport::single(target).map_err(|e| e.to_string())?;
             write_artwork_open(
-                &a,
+                a,
                 format,
                 &staged.single_path().map_err(|e| e.to_string())?.to_string_lossy(),
                 pdf_quality,

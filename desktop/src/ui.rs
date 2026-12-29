@@ -2722,8 +2722,8 @@ impl Interface {
         let target = sample.at().map_or(HeldTarget::None, |at| self.held_target(ctx, session, at));
         let under = (target == HeldTarget::Gallery).then_some(crate::held_layers::Spring::Gallery);
         let lands = matches!(target, HeldTarget::Rows | HeldTarget::Canvas);
-        let outcome = self.held.as_mut().unwrap().frame(ctx, sample, under, lands);
-        match outcome {
+        let Some(held) = self.held.as_mut() else { return };
+        match held.frame(ctx, sample, under, lands) {
             crate::held_layers::Outcome::Holding => {}
             crate::held_layers::Outcome::Open(_) => self.actions.push(Action::Gallery),
             crate::held_layers::Outcome::Gone => self.held = None,

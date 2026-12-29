@@ -260,8 +260,8 @@ impl AnimatedExport {
                     return;
                 }
             };
-            let making = self.making.take().unwrap();
-            if !making.cancelled.load(Ordering::Relaxed)
+            if let Some(making) = self.making.take()
+                && !making.cancelled.load(Ordering::Relaxed)
                 && making.settings == self.settings()
                 && making.source.still_current(session)
             {
