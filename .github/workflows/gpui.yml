@@ -1,0 +1,103 @@
+name: GPUI qualification
+
+on:
+  pull_request:
+    paths:
+      - 'experiments/gpui-port/**'
+      - '.github/workflows/gpui.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gpui-qualification-${{ github.event.number }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    if: github.event.repository.visibility == 'public'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+        working-directory: experiments/gpui-port
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.0
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_TERM_COLOR: never
+      RUST_TEST_THREADS: "1"
+      PR_HEAD: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Check the exact PR head and pinned nested workspace
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$PR_HEAD"
+          git rev-parse HEAD 'HEAD^{tree}'
+          sha256sum Cargo.toml Cargo.lock rust-toolchain.toml ../../Cargo.lock
+          nproc
+          free -h
+          df -h "$RUNNER_TEMP"
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+          rustc -Vv
+          cargo -V
+          cargo clippy -V
+          rustfmt -V
+          python3 -B qualify.py preflight
+          python3 -B test_qualify.py
+          # Keep memory headroom for linking. Only compilation can use two jobs.
+          jobs=1
+          if (( $(nproc) >= 4 )) &&
+              awk '/^MemAvailable:/ {enough = $2 >= 12 * 1024 * 1024} END {exit !enough}' /proc/meminfo; then
+            jobs=2
+          fi
+          echo "Compiler jobs $jobs, test threads $RUST_TEST_THREADS"
+          work=$(mktemp -d "$RUNNER_TEMP/gpui.XXXXXXXX")
+          mkdir -m 700 "$work/runtime"
+          {
+            echo "CARGO_BUILD_JOBS=$jobs"
+            echo "XDG_RUNTIME_DIR=$work/runtime"
+            echo "CARGO_HOME=$work/cargo"
+            echo "CARGO_TARGET_DIR=$work/target"
+          } >> "$GITHUB_ENV"
+      - name: Prepare Linux libraries and resolve the locked host graphs
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config \
+            libfontconfig-dev libfreetype-dev libwayland-dev libx11-dev libxcb1-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libvulkan1 mesa-vulkan-drivers
+          pkg-config --modversion fontconfig freetype2 wayland-client x11 xcb xkbcommon xkbcommon-x11
+          host=$(rustc -Vv | sed -n 's/^host: //p')
+          test "$host" = x86_64-unknown-linux-gnu
+          cargo fetch --locked --target "$host"
+          python3 -B qualify.py graph
+          df -h "$RUNNER_TEMP"
+      - name: Check shell and Linux input targets
+        run: |
+          set -euo pipefail
+          cargo clippy --frozen --all-targets -- -D warnings
+          cargo clippy --frozen --all-targets --features gpui-input,wayland-tablet,x11-tablet -- -D warnings
+      - name: Link the shell and run its ordinary suites
+        run: bash ci-tests.sh default
+      - name: Check the connected Gallery, viewport and input targets
+        run: |
+          set -euo pipefail
+          # The core build script records GITHUB_SHA. This checkout is the PR head.
+          GITHUB_SHA="$PR_HEAD" cargo clippy --frozen --all-targets \
+            --features native-viewport,gpui-input,wayland-tablet,x11-tablet -- -D warnings
+      - name: Link the connected binary and run its ordinary suites
+        run: GITHUB_SHA="$PR_HEAD" bash ci-tests.sh native-viewport,gpui-input,wayland-tablet,x11-tablet
+      - name: Record runner headroom
+        if: always()
+        run: |
+          df -h "$RUNNER_TEMP"
+          free -h
+      - name: Verify source and lockfiles stayed unchanged
+        run: git -C ../.. diff --exit-code HEAD -- Cargo.toml Cargo.lock rust-toolchain.toml experiments/gpui-port

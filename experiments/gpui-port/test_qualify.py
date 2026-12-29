@@ -1,6 +1,8 @@
 """Regression checks for the GPUI serial test report. No device or Cargo required."""
 from contextlib import redirect_stdout
 from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import TestCase, main
 
 import qualify
@@ -76,6 +78,31 @@ class ReportTests(TestCase):
         for cases in [(device,), (pixel,), ("other ... ok", device), (pixel, "other ... ignored")]:
             with self.subTest(cases=cases), self.assertRaises(ValueError):
                 self.check(plan, suite(path, *cases))
+
+
+class LinkTests(TestCase):
+    def test_require_one_application_for_the_current_workspace_and_features(self):
+        with TemporaryDirectory() as tmp:
+            binary = Path(tmp) / qualify.PACKAGE
+            binary.write_bytes(b"fixture only")
+            binary.chmod(0o700)
+            target = dict(kind=["bin"], name=qualify.PACKAGE, src_path=str(qualify.PORT / "src/main.rs"))
+            package = dict(id="local", name=qualify.PACKAGE, targets=[target],
+                           manifest_path=str(qualify.PORT / "Cargo.toml"))
+            data = dict(workspace_root=str(qualify.PORT), packages=[package],
+                        workspace_members=["local"], target_directory=tmp)
+            app = dict(reason="compiler-artifact", target=target, package_id="local", features=[],
+                       manifest_path=package["manifest_path"], profile={"test": False},
+                       executable=str(binary), filenames=[str(binary)])
+            harness = dict(app, profile={"test": True})
+            end = dict(reason="build-finished", success=True)
+            with redirect_stdout(StringIO()):
+                qualify.verify_link("default", [harness, app, end], data)
+            for case in ([harness, end], [app, app, end], [app], [end, app], [app, dict(end, success=False)],
+                         [dict(app, package_id="wrong"), end], [dict(app, features=["gpui-input"]), end],
+                         [dict(app, executable=None), end], [dict(app, filenames=[]), end]):
+                with self.subTest(case=case), self.assertRaises(ValueError):
+                    qualify.verify_link("default", case, data)
 
 
 if __name__ == "__main__":

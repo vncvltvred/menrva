@@ -3,6 +3,7 @@ import argparse
 from dataclasses import dataclass
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -114,17 +115,22 @@ def inspect_port(data, lock):
     return packages
 
 
+def enabled_features(requested):
+    expected = set(requested)
+    if "native-viewport" in expected:
+        expected.add("core-adapter")
+    if "x11-tablet" in expected:
+        expected.add("native-window-handle")
+    return expected
+
+
 def inspect_graph(data, packages, requested, host, cfg):
     resolved = data["resolve"]
     require(resolved and resolved["root"] == data["workspace_members"][0], "missing root graph")
     nodes = {n["id"]: n for n in resolved["nodes"]}
     root = nodes[resolved["root"]]
     viewport = "native-viewport" in requested
-    expected = set(requested)
-    if viewport:
-        expected.add("core-adapter")
-    if "x11-tablet" in requested:
-        expected.add("native-window-handle")
+    expected = enabled_features(requested)
     require(set(root["features"]) == expected, "unexpected feature activation")
     enabled = "core-adapter" in expected
     # GPUI and the core can pull in the same crates transitively even with a direct gate off.
@@ -282,11 +288,48 @@ def verify_report(text, plan):
     require(not pending, f"missing target results: {sorted(pending)}")
 
 
+def verify_link(mode, records, metadata):
+    """Require the application binary itself, independently of libtest harnesses."""
+    require(Path(metadata["workspace_root"]).resolve() == PORT, "unexpected link workspace")
+    package, = metadata["packages"]
+    require(package["name"] == PACKAGE and metadata["workspace_members"] == [package["id"]]
+            and Path(package["manifest_path"]) == PORT / "Cargo.toml", "unexpected link package")
+    target, = [t for t in package["targets"] if t["name"] == PACKAGE and t["kind"] == ["bin"]
+               and Path(t["src_path"]) == PORT / "src/main.rs"]
+    finished = [r for r in records if r["reason"] == "build-finished"]
+    require(len(finished) == 1 and finished[0] is records[-1] and finished[0]["success"] is True,
+            "missing or failed Cargo build completion")
+    matches = [r for r in records if r["reason"] == "compiler-artifact" and r["target"] == target
+               and r["package_id"] == package["id"] and r["manifest_path"] == package["manifest_path"]
+               and r["profile"]["test"] is False]
+    require(len(matches) == 1, f"expected one linked application, found {len(matches)}")
+    artifact = matches[0]
+    requested = [] if mode == "default" else mode.split(",")
+    require(set(requested) <= FEATURE_EDGES.keys()
+            and set(artifact["features"]) == enabled_features(requested), "wrong application features")
+    path = artifact["executable"]
+    require(path and path in artifact["filenames"], "no linked executable")
+    binary = Path(path)
+    require(binary.is_absolute() and binary.is_file() and os.access(binary, os.X_OK)
+            and binary.resolve().is_relative_to(Path(metadata["target_directory"]).resolve()),
+            "invalid linked executable")
+    with binary.open("rb") as f:
+        print("Linked", mode, binary, "SHA-256", hashlib.file_digest(f, "sha256").hexdigest())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("preflight", "graph", "report"))
+    parser.add_argument("mode", choices=("preflight", "graph", "link", "report"))
     parser.add_argument("report", nargs="*", metavar="ARG")
     args = parser.parse_args()
+    if args.mode == "link":
+        if len(args.report) != 2:
+            parser.error("link requires MODE and a Cargo JSON stream")
+        mode, log = args.report
+        data = json.loads(run(["cargo", "metadata", "--frozen", "--no-deps", "--format-version", "1"]))
+        records = [json.loads(line) for line in Path(log).read_text(encoding="utf-8").splitlines()]
+        verify_link(mode, records, data)
+        return
     if args.mode == "report":
         if len(args.report) != 2:
             parser.error("report requires MODE and a combined Cargo log")
@@ -311,6 +354,7 @@ def main():
     if args.mode == "graph":
         cases += [("native-viewport",), ("gpui-input",), ("wayland-tablet",),
                   ("native-window-handle",), ("x11-tablet",),
+                  ("gpui-input", "wayland-tablet", "x11-tablet"),
                   ("native-viewport", "gpui-input", "wayland-tablet"),
                   ("native-viewport", "gpui-input", "wayland-tablet", "x11-tablet")]
     for requested in cases:
