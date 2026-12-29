@@ -358,18 +358,35 @@ impl<H: Clone + Eq> Registry<H> {
         self.route(decision)
     }
 
-    /// A fresh unmodified Tab from the actual rendered scope fallback can
-    /// enter the exposed controls. This is not a control's key press; never
-    /// admit an activation, shortcut, IME event or a retained held press.
+    /// Reject an event without letting a stale render cancel its successor.
+    pub(super) fn reject_native_input(&mut self, stamp: EventStamp) -> Route {
+        if self.current(stamp) {
+            self.cancel();
+        }
+        Route::Consume
+    }
+
+    /// A fresh Tab from the actual rendered scope fallback enters the scope.
+    /// A genuinely empty modal also retains its existing Escape dismissal.
+    /// Neither is a control's key press; never admit activation, shortcut,
+    /// IME input, or a retained held press.
     pub(super) fn key_from_fallback(&mut self, stamp: EventStamp, event: KeyDown) -> Route {
         if !self.current(stamp) {
             return Route::Consume;
         }
         self.cancel();
-        if event.key != Key::Tab || event.modifiers.other || event.held || event.composing || event.shortcut.is_some() {
+        if event.modifiers.other || event.held || event.composing || event.shortcut.is_some() {
             return Route::Consume;
         }
-        let decision = self.model.enter_from_fallback(stamp, event.modifiers.shift);
+        let decision = match event.key {
+            Key::Tab => self.model.enter_from_fallback(stamp, event.modifiers.shift),
+            Key::Escape
+                if !event.modifiers.shift && self.focused().is_none() && matches!(self.scope(), Scope::Modal(_)) =>
+            {
+                self.model.key_down(event, false)
+            }
+            _ => return Route::Consume,
+        };
         self.route(decision)
     }
 
@@ -383,6 +400,11 @@ impl<H: Clone + Eq> Registry<H> {
         event: KeyDown,
         document_ready: bool,
     ) -> Route {
+        // None is not evidence that the actual scope fallback owns input.
+        // Only the explicitly identified rendered fallback can enter that route.
+        if actual.is_none() {
+            return self.reject_native_input(stamp);
+        }
         if !self.observe(stamp, actual, Origin::Programmatic) {
             return Route::Consume;
         }
@@ -432,6 +454,11 @@ impl<H: Clone + Eq> Registry<H> {
         key: Key,
         modifiers: Modifiers,
     ) -> Route {
+        // None is not evidence that the actual scope fallback owns input.
+        // Only the explicitly identified rendered fallback can enter that route.
+        if actual.is_none() {
+            return self.reject_native_input(stamp);
+        }
         if !self.observe(stamp, actual, Origin::Programmatic) {
             return Route::Consume;
         }
@@ -659,6 +686,58 @@ mod tests {
         registry.set_active(true);
         assert_eq!(registry.key_from_fallback(stamp, down(Key::Tab)), Route::Consume);
         assert_eq!(registry.focused(), Some(APPLY));
+    }
+
+    #[test]
+    fn empty_modal_fallback_escape_dismisses_only_its_exact_owner() {
+        let mut registry = registry();
+        let workspace_stamp = registry.stamp();
+        assert_eq!(registry.key_down(workspace_stamp, Some(&101), "enter", down(Key::Enter), false), Route::Consume);
+        assert_eq!(registry.open_modal(workspace_stamp, NEW, None), Route::Focus(None));
+        let stamp = registry.stamp();
+        // Without a physical fallback witness, even an empty modal is inert.
+        assert_eq!(registry.key_down(stamp, None, "escape", down(Key::Escape), true), Route::Consume);
+        assert_eq!(registry.key_down(stamp, Some(&101), "escape", down(Key::Escape), true), Route::Consume);
+        assert_eq!(registry.key_from_fallback(stamp, down(Key::Enter)), Route::Consume);
+        assert_eq!(registry.key_from_fallback(stamp, down(Key::Space)), Route::Consume);
+        assert_eq!(registry.key_from_fallback(stamp, KeyDown { held: true, ..down(Key::Escape) }), Route::Consume);
+        assert_eq!(registry.key_from_fallback(stamp, KeyDown { composing: true, ..down(Key::Escape) }), Route::Consume);
+        assert_eq!(
+            registry.key_from_fallback(
+                stamp,
+                KeyDown { modifiers: Modifiers { shift: true, other: false }, ..down(Key::Escape) }
+            ),
+            Route::Consume
+        );
+        assert_eq!(registry.key_from_fallback(workspace_stamp, down(Key::Escape)), Route::Consume);
+        assert_eq!(registry.key_from_fallback(stamp, down(Key::Escape)), Route::Dismiss(NEW));
+        assert_eq!(registry.key_up(stamp, None, "escape", Key::Escape, Modifiers::default()), Route::Consume);
+        assert_eq!(registry.close_modal(stamp, NEW), Route::Focus(Some(FIRST)));
+        let returned = registry.stamp();
+        assert_eq!(registry.key_up(returned, Some(&101), "enter", Key::Enter, Modifiers::default()), Route::Consume);
+        assert_eq!(registry.key_from_fallback(stamp, down(Key::Escape)), Route::Consume);
+        assert_eq!(registry.pointer_or_assistive(workspace_stamp, FIRST, Origin::Assistive), Route::Consume);
+    }
+
+    #[test]
+    fn rejected_native_release_clears_only_the_current_press_not_its_successor() {
+        let mut registry = registry();
+        let stamp = registry.stamp();
+        assert_eq!(registry.open_modal(stamp, MODAL, Some(SEARCH)), Route::Focus(Some(SEARCH)));
+        let stamp = registry.stamp();
+        assert_eq!(registry.key_down(stamp, Some(&201), "a", down(Key::Other), false), Route::Owner(SEARCH));
+        assert_eq!(registry.key_up(stamp, None, "a", Key::Other, Modifiers::default()), Route::Consume);
+        assert_eq!(registry.key_up(stamp, Some(&201), "a", Key::Other, Modifiers::default()), Route::Consume);
+        // The native window pause/prompt rejection uses the same exact stamped
+        // cancellation path. A stale event must not clear the new press.
+        assert_eq!(registry.replace_frame(2, nodes(), handle), Ok(Route::Focus(Some(SEARCH))));
+        let current = registry.stamp();
+        assert_eq!(registry.key_down(current, Some(&201), "b", down(Key::Other), false), Route::Owner(SEARCH));
+        assert_eq!(registry.reject_native_input(stamp), Route::Consume);
+        assert_eq!(registry.key_up(current, Some(&201), "b", Key::Other, Modifiers::default()), Route::Owner(SEARCH));
+        assert_eq!(registry.key_down(current, Some(&201), "c", down(Key::Other), false), Route::Owner(SEARCH));
+        assert_eq!(registry.reject_native_input(current), Route::Consume);
+        assert_eq!(registry.key_up(current, Some(&201), "c", Key::Other, Modifiers::default()), Route::Consume);
     }
 
     #[test]
