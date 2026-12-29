@@ -1444,6 +1444,21 @@ mod tests {
     }
 
     #[test]
+    fn swapping_stylus_and_eraser_ids_requires_new_approval() {
+        let tip = Tablet { id: 20, eraser: false, paired_tilt: true };
+        let eraser = Tablet { id: 21, eraser: true, paired_tilt: true };
+        // Seat::devices reports in ID order. Approval order is immaterial.
+        let original = [eraser, tip];
+        let replacement = [Tablet { id: 20, ..eraser }, Tablet { id: 21, ..tip }];
+        let before = [(20, false, true), (21, true, true)];
+        let after = [(20, true, true), (21, false, true)];
+        assert!(approved(&original, before.into_iter()));
+        assert!(!approved(&original, after.into_iter()));
+        assert!(approved(&replacement, after.into_iter()));
+        assert!(!approved(&replacement, before.into_iter()));
+    }
+
+    #[test]
     fn stale_epoch_geometry_focus_and_dpi_fail_closed() {
         let (t, _, _, _) = setup();
         let (other, _, _, _) = setup();
