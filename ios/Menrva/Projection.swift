@@ -7,20 +7,27 @@ final class Projection {
     static let shared = Projection()
 
     /// The second display's view, while there is one.
-    private weak var view: ProjectionView?
+    private(set) weak var view: ProjectionView?
     /// The artwork open, while there is one.
     private weak var session: CanvasSession?
     private var attached = false
 
-    /// A second display came, or went (none).
-    func display(_ view: ProjectionView?) {
+    /// A replacement view has its own layer, even if its dimensions match.
+    func display(_ view: ProjectionView) {
+        if self.view !== view { detach() }
         self.view = view
         update()
     }
 
+    func disconnect(_ view: ProjectionView) {
+        guard self.view === view else { return }
+        detach()
+        self.view = nil
+    }
+
     /// An artwork opened, or (none) was left: before it lets go of its canvas.
     func artwork(_ session: CanvasSession?) {
-        if session == nil {
+        if self.session !== session {
             detach()
         }
         self.session = session
@@ -89,6 +96,7 @@ final class ProjectionView: UIView {
 /// `project.yml`'s scene manifest for the external display's role; the app's own scene is SwiftUI's.
 final class ProjectionSceneDelegate: NSObject, UIWindowSceneDelegate {
     var window: UIWindow?
+    private var projectionView: ProjectionView?
 
     func scene(_ scene: UIScene, willConnectTo _: UISceneSession, options _: UIScene.ConnectionOptions) {
         guard let scene = scene as? UIWindowScene else { return }
@@ -100,11 +108,13 @@ final class ProjectionSceneDelegate: NSObject, UIWindowSceneDelegate {
         window.rootViewController = controller
         window.isHidden = false
         self.window = window
+        projectionView = view
         Projection.shared.display(view)
     }
 
     func sceneDidDisconnect(_: UIScene) {
-        Projection.shared.display(nil)
+        if let projectionView { Projection.shared.disconnect(projectionView) }
+        projectionView = nil
         window = nil
     }
 }

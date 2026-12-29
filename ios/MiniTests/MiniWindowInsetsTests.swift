@@ -1,8 +1,21 @@
 import Foundation
+import UIKit
 import XCTest
 @testable import MenrvaMini
 
 final class MiniWindowInsetsTests: XCTestCase {
+    @MainActor
+    func testCanvasUsesTheApplicationSceneEvenWithProjectionConnected() throws {
+        let app = UIApplication.shared
+        let scene = try XCTUnwrap(menrvaApplicationScene())
+        XCTAssertEqual(scene.session.role, .windowApplication)
+        if app.connectedScenes.contains(where: {
+            $0.session.role == .windowApplication && $0.activationState == .foregroundActive
+        }) {
+            XCTAssertEqual(scene.activationState, .foregroundActive)
+        }
+    }
+
     func testEdgeToEdgeKeyboardObstructionIsNotCountedTwice() {
         XCTAssertEqual(miniResidualKeyboard(windowHeight: 800, layoutHeight: 800, keyboardHeight: 300), 300)
         XCTAssertEqual(miniResidualKeyboard(windowHeight: 800, layoutHeight: 500, keyboardHeight: 300), 0)
