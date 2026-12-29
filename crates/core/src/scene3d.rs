@@ -1211,6 +1211,8 @@ pub(crate) struct Scene {
     /// What the stroke on the current part's colour lays down in its roughness and metalness as
     /// well (a stroke on the colour paints all three), while it goes on.
     material_paint: Option<[MaterialPaint; 2]>,
+    #[cfg(test)]
+    refuse_material_begin: Option<usize>,
     /// A proved Color checkpoint whose linked previews still need to
     /// take turns in the one shared material target.
     material_preview: Option<MaterialPreview>,
@@ -1293,7 +1295,8 @@ fn carry_material_preview(
     }
     let Some(channels) = scene.channels.get_mut(part) else { return S::LostOwner };
     let owners = channels.each_ref().map(|s| s.as_ref().and_then(|s| s.canvas.as_ref()).map(|c| c.id()));
-    if channels.iter().zip(owners).any(|(s, owner)| s.is_some() != owner.is_some()) {
+    if owners != paint.map(|p| p.owner) || channels.iter().zip(owners).any(|(s, owner)| s.is_some() != owner.is_some())
+    {
         return S::LostOwner;
     }
     if owners.iter().all(Option::is_none) {
@@ -1451,7 +1454,12 @@ fn prove_final_materials(gpu: &Gpu, scene: &mut Scene, color: &Canvas, layer: La
         return None;
     }
     let channels = scene.channels.get_mut(part)?;
-    let count = channels.iter().flatten().count();
+    let owners = channels.each_ref().map(|s| s.as_ref().and_then(|s| s.canvas.as_ref()).map(|c| c.id()));
+    if owners != paint.map(|p| p.owner) || channels.iter().zip(owners).any(|(s, owner)| s.is_some() != owner.is_some())
+    {
+        return None;
+    }
+    let count = owners.iter().flatten().count();
     if count == 0 {
         return Some(None);
     }
@@ -1549,6 +1557,9 @@ fn prove_final_materials(gpu: &Gpu, scene: &mut Scene, color: &Canvas, layer: La
 /// amount all over).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct MaterialPaint {
+    /// Only a deliberately omitted, never-made same-value role has no
+    /// owner. A failed required role is not an omitted role.
+    owner: Option<u64>,
     amount: f32,
     tile: f32,
     source: Option<u64>,
@@ -2010,6 +2021,8 @@ impl Scene {
             stroking: false,
             ending: false,
             material_paint: None,
+            #[cfg(test)]
+            refuse_material_begin: None,
             material_preview: None,
             #[cfg(test)]
             former_unproved_material_preview: false,
@@ -5663,6 +5676,15 @@ impl State {
             scene.laying = Some(seen);
             canvas_style = StrokeStyle::new(StrokeTool::Laid, [0.0; 3], 1.0);
         }
+        if self.canvas.as_ref().is_none_or(|c| !c.admits_drawn_stroke_begin(current, None)) {
+            return;
+        }
+        if !laid && !prepare_material_strokes(gpu, scene, &self.doc, &brush, canvas_style, current) {
+            self.crop_edit.failure.get_or_insert_with(|| {
+                crate::tr("The model stroke could not start because its material channels are unavailable.").to_owned()
+            });
+            return;
+        }
         let Some((screen_doc, screen)) = scene.screen.as_mut() else { return };
         // the screen's canvas holds its own copies of the brush's shape and grain
         screen.use_sources(gpu, &mut style, &brush);
@@ -5705,66 +5727,7 @@ impl State {
         self.strokes = stroke_number;
         self.info.strokes = self.info.strokes.saturating_add(1);
         self.stroke = Some(Box::new(builder));
-        if !laid {
-            self.begin_material_strokes(&brush, canvas_style, current);
-        }
         self.painted_cursor.note(self);
-    }
-
-    /// A stroke on a part's colour paints its roughness and metalness too, on the same layer and
-    /// with the same coverage: the brush's amount of each through its source (an eraser takes
-    /// all three away). A stroke on one of those channels paints only it.
-    fn begin_material_strokes(&mut self, brush: &menrva_engine::brush::Brush, style: StrokeStyle, layer: LayerId) {
-        let structure = self.doc.clone();
-        let (Some(gpu), Some(scene)) = (self.gpu.as_ref(), self.scene.as_mut()) else { return };
-        scene.material_paint = None;
-        if scene.channel != 0 {
-            return;
-        }
-        let (part, side) = (scene.current, scene.texture_size);
-        let channels = [
-            (brush.setting("roughness_amount"), brush.setting("roughness_scale"), &brush.roughness),
-            (brush.setting("metallic_amount"), brush.setting("metallic_scale"), &brush.metallic),
-        ];
-        let follows_camera = brush.setting("grain_follows_camera") >= 0.5;
-        let mut paint = [MaterialPaint { amount: 0.0, tile: 1.0, source: None, follows_camera }; 2];
-        for (k, ((amount, scale, source), out)) in channels.into_iter().zip(&mut paint).enumerate() {
-            let value = scene.channel_value(part, k + 1);
-            let amount = amount.clamp(0.0, 1.0);
-            let key = crate::studio::source_key(source);
-            *out = MaterialPaint { amount, tile: (scale * MAX_GRAIN_SCALE).max(4.0), source: key, follows_camera };
-            // a channel never painted is the material's value all over (its Base Layer filled with
-            // it): a plain stroke of that very value onto that layer changes nothing, and the
-            // channel waits to be made until one does
-            let made = scene.slot(part, k + 1).is_some_and(|slot| slot.is_some());
-            let into_base = layer == base_layer() && structure.layer(layer).is_some();
-            if !made && into_base && key.is_none() && style.tool == StrokeTool::Paint && same_texel(amount, value) {
-                continue;
-            }
-            // the channel's document, made now if it never was, with the colour's layers
-            let stroke = scene.stroke(gpu, true);
-            let Some(slot) = scene.slot(part, k + 1) else { return };
-            let set = slot.get_or_insert_with(|| TextureSet::filled(side, &structure, opaque([value; 3])));
-            follow_layers(set, &structure, None);
-            if set_canvas(gpu, set, &stroke).is_err() {
-                return;
-            }
-            let Some(canvas) = set.canvas.as_mut() else { return };
-            // the colour's coverage, laid down plainly: no blend mode, grain or wet paint of its own
-            let plain =
-                StrokeStyle { color: [amount; 3], blend: 0, burnt_edges: 0.0, grain: None, wet_pull: None, ..style };
-            canvas.begin_drawn_stroke(layer, plain);
-            let cached = scene.material_sources.get(k).and_then(|c| c.as_ref()).map(|(key, _)| *key);
-            if key.is_some() && cached != key {
-                let made = crate::brush_files::material_pixels(source).and_then(|pixels| {
-                    menrva_gpu::material_source(gpu, menrva_engine::textures::TEXTURE_SIZE as u32, &pixels)
-                });
-                if let Some(slot) = scene.material_sources.get_mut(k) {
-                    *slot = key.zip(made);
-                }
-            }
-        }
-        scene.material_paint = Some(paint);
     }
 
     pub(crate) fn scene_stroke_add(&mut self, samples: &[PenSample], last: bool) {
@@ -5830,11 +5793,13 @@ impl State {
             // orders the cancel before any new stamps are projected.
             screen.cancel_stroke();
         }
-        if scene.material_paint.take().is_some()
+        if let Some(paint) = scene.material_paint.take()
             && let Some(channels) = scene.channels.get_mut(scene.current)
         {
-            for set in channels.iter_mut().flatten() {
-                if let Some(canvas) = set.canvas.as_mut() {
+            for (p, slot) in paint.iter().zip(channels.iter_mut()) {
+                if let Some(set) = slot.as_mut()
+                    && let Some(canvas) = set.canvas.as_mut().filter(|c| Some(c.id()) == p.owner)
+                {
                     canvas.cancel_stroke();
                     if let Some(gpu) = gpu {
                         canvas.settle_drawn_cancel(gpu, &mut set.doc);
@@ -6361,6 +6326,138 @@ impl State {
             });
         }
     }
+}
+
+/// Prepare all required linked material roles before opening or counting
+/// the screen or Color stroke. New canvases remain local candidates
+/// until even the second role has been admitted; an existing waiting
+/// owner with unavailable pixels is not a new, blank role. No previous
+/// open role may be implicitly ended by the preparation.
+fn prepare_material_strokes(
+    gpu: &Gpu,
+    scene: &mut Scene,
+    structure: &Document,
+    brush: &menrva_engine::brush::Brush,
+    style: StrokeStyle,
+    layer: LayerId,
+) -> bool {
+    if scene.material_paint.is_some() {
+        return false;
+    }
+    if scene.channel != 0 {
+        return true;
+    }
+    let (part, side) = (scene.current, scene.texture_size);
+    let values = [scene.channel_value(part, 1), scene.channel_value(part, 2)];
+    let sources = [&brush.roughness, &brush.metallic];
+    let amounts = [brush.setting("roughness_amount"), brush.setting("metallic_amount")].map(|v| v.clamp(0.0, 1.0));
+    let scales = [brush.setting("roughness_scale"), brush.setting("metallic_scale")];
+    let follows_camera = brush.setting("grain_follows_camera") >= 0.5;
+    let mut paint = std::array::from_fn::<_, 2, _>(|k| MaterialPaint {
+        owner: None,
+        amount: amounts[k],
+        tile: (scales[k] * MAX_GRAIN_SCALE).max(4.0),
+        source: crate::studio::source_key(sources[k]),
+        follows_camera,
+    });
+    // Retain the former lazy channel-table initialization, even where
+    // both ordinary plain default roles are intentionally omitted.
+    if scene.slot(part, 1).is_none() {
+        return false;
+    }
+    let Some(channels) = scene.channels.get_mut(part) else { return false };
+    let into_base = layer == base_layer() && structure.layer(layer).is_some();
+    let wanted = std::array::from_fn::<_, 2, _>(|k| {
+        channels[k].is_some()
+            || !(into_base
+                && paint[k].source.is_none()
+                && style.tool == StrokeTool::Paint
+                && same_texel(amounts[k], values[k]))
+    });
+    if !wanted.iter().any(|v| *v) {
+        scene.material_paint = Some(paint);
+        return true;
+    }
+    // A waiting persisted set whose canvas has not loaded is not
+    // replaceable by a new blank candidate. Let the ordinary frame
+    // loading path settle it; the user's next stroke can retry.
+    if channels.iter().flatten().any(|s| s.canvas.is_none()) {
+        return false;
+    }
+    let shared = match &scene.strokes[1] {
+        Some(stroke) => stroke.clone(),
+        None => match gpu.checked(|| SharedStroke::new(gpu, side, side)) {
+            Ok(stroke) => stroke,
+            Err(e) => {
+                log::warn!("linked material stroke target: {e}");
+                return false;
+            }
+        },
+    };
+    let mut staged: [Option<TextureSet>; 2] = [None, None];
+    for k in 0..2 {
+        if !wanted[k] {
+            continue;
+        }
+        if let Some(set) = channels[k].as_mut() {
+            let Some(c) = set.canvas.as_mut() else { return false };
+            if !c.draw_strokes_in(gpu, &shared) || !c.admits_drawn_stroke_begin(layer, Some(&shared)) {
+                return false;
+            }
+            paint[k].owner = Some(c.id());
+        } else {
+            let mut set = TextureSet::filled(side, structure, opaque([values[k]; 3]));
+            #[cfg(test)]
+            if scene.refuse_material_begin == Some(k) {
+                gpu.refuse_canvases(true);
+            }
+            let made = set_canvas(gpu, &mut set, &shared);
+            #[cfg(test)]
+            if scene.refuse_material_begin == Some(k) {
+                gpu.refuse_canvases(false);
+            }
+            if let Err(e) = made {
+                log::warn!("opening linked material role {k}: {e}");
+                return false;
+            }
+            let Some(c) = set.canvas.as_ref() else { return false };
+            if !c.admits_drawn_stroke_begin(layer, Some(&shared)) {
+                return false;
+            }
+            paint[k].owner = Some(c.id());
+            staged[k] = Some(set);
+        }
+    }
+    // All required actual owners are now admitted, including the second
+    // role. Only now may any layer topology follow or a new role become
+    // a member of the model. No subsequent allocation refusal can leave
+    // the first material stroke open by itself.
+    scene.strokes[1] = Some(shared);
+    for (k, candidate) in staged.into_iter().enumerate() {
+        if let Some(set) = candidate {
+            channels[k] = Some(set);
+        }
+    }
+    for k in 0..2 {
+        let Some(set) = channels[k].as_mut() else { continue };
+        follow_layers(set, structure, None);
+        let Some(c) = set.canvas.as_mut() else { return false };
+        let plain =
+            StrokeStyle { color: [amounts[k]; 3], blend: 0, burnt_edges: 0.0, grain: None, wet_pull: None, ..style };
+        c.begin_drawn_stroke(layer, plain);
+        let key = paint[k].source;
+        let cached = scene.material_sources.get(k).and_then(|c| c.as_ref()).map(|(key, _)| *key);
+        if key.is_some() && cached != key {
+            let made = crate::brush_files::material_pixels(sources[k]).and_then(|pixels| {
+                menrva_gpu::material_source(gpu, menrva_engine::textures::TEXTURE_SIZE as u32, &pixels)
+            });
+            if let Some(slot) = scene.material_sources.get_mut(k) {
+                *slot = key.zip(made);
+            }
+        }
+    }
+    scene.material_paint = Some(paint);
+    true
 }
 
 /// Carries actual Color into the shared stroke target. Its incremental
@@ -11228,6 +11325,184 @@ mod tests {
         let (same, with_frame) = run(true, false, true);
         assert_eq!(same, initial);
         assert_eq!(with_frame, clean, "an intervening frame cannot change B");
+        assert_eq!(gpu.errors(), 0);
+    }
+
+    #[test]
+    fn native_linked_material_begin_requires_every_requested_role_before_opening_color() {
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE LINKED MATERIAL BEGIN ADMISSION");
+        };
+        let setup = |roughness: f32, metallic: f32| {
+            let s = CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Cube".into(), 64).unwrap();
+            {
+                let mut st = s.shared.lock();
+                st.window_size = (200, 200);
+                st.gpu = Some(gpu.clone());
+                st.ensure_canvas();
+            }
+            frame(&s, 200);
+            {
+                let mut st = s.shared.lock();
+                st.strokes = 100;
+                st.color = [0.15, 0.25, 0.9];
+                assert_eq!(st.doc.current(), super::base_layer());
+                let (set, index) = st.brush_ref(st.tool);
+                let b = &mut st.library[set].brushes[index];
+                b.set_setting("roughness_amount", roughness);
+                b.set_setting("metallic_amount", metallic);
+                b.roughness = Default::default();
+                b.metallic = Default::default();
+            }
+            s
+        };
+        let capture = |s: &CanvasSession| {
+            let st = s.shared.lock();
+            let sc = st.scene.as_ref().unwrap();
+            let mut pixels =
+                [Some(st.canvas.as_ref().unwrap().read_layer(&gpu, st.doc.current()).unwrap()), None, None];
+            let state =
+                |c: &menrva_gpu::Canvas| (c.id(), c.steps_made(), c.undo_step(), c.redo_step(), c.strokes_ended());
+            let mut histories = [Some(state(st.canvas.as_ref().unwrap())), None, None];
+            if let Some(pair) = sc.channels.get(sc.current) {
+                for (k, set) in pair.iter().enumerate() {
+                    if let Some(set) = set {
+                        let c = set.canvas.as_ref().unwrap();
+                        pixels[k + 1] = Some(c.read_layer(&gpu, set.doc.current()).unwrap());
+                        histories[k + 1] = Some(state(c));
+                    }
+                }
+            }
+            (pixels, histories, st.strokes, st.info.strokes)
+        };
+        let begin = |s: &CanvasSession, refuse: Option<usize>| {
+            let mut st = s.shared.lock();
+            st.scene.as_mut().unwrap().refuse_material_begin = refuse;
+            st.scene_stroke_begin(PointerKind::Stylus, &[sample(90.0, 100.0, 0.0)]);
+            st.scene.as_mut().unwrap().refuse_material_begin = None;
+        };
+        let finish = |s: &CanvasSession| {
+            let mut st = s.shared.lock();
+            st.scene_stroke_add(&[sample(110.0, 100.0, 50.0)], true);
+        };
+        let clean = setup(0.2, 0.8);
+        let initial = capture(&clean);
+        assert!(initial.0[1..].iter().all(Option::is_none));
+        begin(&clean, None);
+        {
+            let st = clean.shared.lock();
+            let sc = st.scene.as_ref().unwrap();
+            let paint = sc.material_paint.unwrap();
+            assert!(sc.stroking);
+            assert!(paint.iter().all(|p| p.owner.is_some()));
+            for (p, set) in paint.iter().zip(&sc.channels[sc.current]) {
+                let c = set.as_ref().unwrap().canvas.as_ref().unwrap();
+                assert_eq!(p.owner, Some(c.id()));
+                assert!(c.has_stroke());
+            }
+        }
+        finish(&clean);
+        let expected = capture(&clean);
+        assert!(expected.0.iter().all(Option::is_some));
+        for k in 0..2 {
+            let s = setup(0.2, 0.8);
+            let before = capture(&s);
+            // The test toggles the actual GPU Canvas constructor's
+            // refused allocation, for precisely this new requested role.
+            begin(&s, Some(k));
+            {
+                let st = s.shared.lock();
+                let sc = st.scene.as_ref().unwrap();
+                assert!(st.stroke.is_none() && !sc.stroking && sc.material_paint.is_none());
+                assert!(!st.canvas.as_ref().unwrap().has_stroke());
+                assert!(sc.screen.as_ref().is_none_or(|(_, c)| !c.has_stroke()));
+                assert!(sc.channels.get(sc.current).is_none_or(|p| p.iter().all(Option::is_none)));
+                assert!(sc.strokes[1].is_none(), "no retained candidate shared resource");
+            }
+            finish(&s);
+            assert_eq!(capture(&s), before, "failed role {k} admits no stroke, new map, raw write or history");
+            assert!(s.take_failure().is_some());
+            begin(&s, None);
+            finish(&s);
+            let after = capture(&s);
+            assert_eq!(after.0, expected.0, "fresh retry after allocation refusal {k}");
+            assert_eq!(after.2, before.2.wrapping_add(1));
+            assert_eq!(after.3, before.3.saturating_add(1));
+            {
+                let st = s.shared.lock();
+                let sc = st.scene.as_ref().unwrap();
+                let joints = &sc.joint_steps[&sc.current];
+                assert_eq!(joints.len(), 1);
+                assert!(joints[0].steps.iter().all(Option::is_some));
+            }
+            assert!(s.undo().is_some());
+            let undone = capture(&s).0;
+            assert_eq!(undone[0], before.0[0]);
+            assert_eq!(undone[1], Some(vec![255; 64 * 64 * 4]));
+            assert_eq!(undone[2], Some([0, 0, 0, 255].repeat(64 * 64)));
+            assert!(s.redo().is_some());
+            assert_eq!(capture(&s).0, expected.0);
+        }
+
+        // The first role can also be an existing real owner, not a new
+        // candidate. A refused second allocation leaves it exactly as
+        // it was, including the canvas identity and its old history.
+        let existing = setup(0.2, 0.8);
+        existing.set_model_channel(1);
+        existing.set_model_channel(0);
+        let before = capture(&existing);
+        assert!(before.0[1].is_some() && before.0[2].is_none());
+        begin(&existing, Some(1));
+        {
+            let st = existing.shared.lock();
+            let sc = st.scene.as_ref().unwrap();
+            assert!(!sc.stroking && sc.material_paint.is_none());
+            let rough = sc.channels[sc.current][0].as_ref().unwrap().canvas.as_ref().unwrap();
+            assert!(!rough.has_stroke());
+        }
+        assert_eq!(capture(&existing), before);
+        assert!(existing.take_failure().is_some());
+        begin(&existing, None);
+        finish(&existing);
+        assert_eq!(capture(&existing).0, expected.0);
+
+        // Both exact, never-made model defaults are a legitimate
+        // omission, not a requested-role failure. No shared target or
+        // material Canvas is needed for that Color-only stroke.
+        let default = setup(1.0, 0.0);
+        let before = capture(&default);
+        begin(&default, Some(0));
+        {
+            let st = default.shared.lock();
+            let sc = st.scene.as_ref().unwrap();
+            assert!(sc.stroking && sc.material_paint.unwrap().iter().all(|p| p.owner.is_none()));
+            assert!(sc.strokes[1].is_none());
+        }
+        finish(&default);
+        let after = capture(&default);
+        assert_ne!(after.0[0], before.0[0]);
+        assert!(after.0[1..].iter().all(Option::is_none));
+        assert!(default.take_failure().is_none());
+
+        let one = setup(1.0, 0.8);
+        begin(&one, Some(0));
+        {
+            let st = one.shared.lock();
+            let sc = st.scene.as_ref().unwrap();
+            let p = sc.material_paint.unwrap();
+            assert!(sc.stroking && p[0].owner.is_none() && p[1].owner.is_some());
+        }
+        finish(&one);
+        let after = capture(&one);
+        assert!(after.0[1].is_none() && after.0[2].is_some());
+        assert!(one.take_failure().is_none());
+        {
+            let st = one.shared.lock();
+            let sc = st.scene.as_ref().unwrap();
+            let j = &sc.joint_steps[&sc.current];
+            assert_eq!(j.len(), 1);
+            assert!(j[0].steps[0].is_some() && j[0].steps[1].is_none() && j[0].steps[2].is_some());
+        }
         assert_eq!(gpu.errors(), 0);
     }
 

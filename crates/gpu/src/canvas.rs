@@ -6938,6 +6938,23 @@ impl Canvas {
         true
     }
 
+    /// The layer can begin an external drawing without implicitly ending
+    /// a different open stroke. A linked material role additionally
+    /// needs its exact shared target and no queued work that reads it.
+    pub fn admits_drawn_stroke_begin(&self, layer: LayerId, shared: Option<&SharedStroke>) -> bool {
+        self.active.is_none()
+            && self.picture_stroke.is_none()
+            && !self.oil_material_reserved_plane(layer)
+            && shared.is_none_or(|stroke| {
+                self.stroke == stroke.texture
+                    && self.ops.is_empty()
+                    && self.smudge.is_none()
+                    && self.tip.is_none()
+                    && self.second_tip.is_none()
+                    && self.in_place_tip.is_none()
+            })
+    }
+
     /// A still-open, externally drawn, plain material stroke on the
     /// exact admitted layer and shared destination. No queued internal
     /// work may consume or clear a different destination.
