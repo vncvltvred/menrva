@@ -72,3 +72,14 @@ pub mod paint_controls;
 pub mod layer_property_editor;
 
 pub mod studio_menu;
+
+#[cfg(feature = "native-viewport")]
+pub mod native_viewport;
+
+#[cfg(all(feature = "core-adapter", unix))]
+pub mod gallery_model;
+
+#[cfg(all(feature = "core-adapter", unix))]
+pub mod gallery_view;
+
+pub mod search_editor;
