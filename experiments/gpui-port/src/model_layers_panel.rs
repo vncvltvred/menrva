@@ -1125,6 +1125,64 @@ mod tests {
     }
 
     #[test]
+    fn claimed_model_effect_with_lost_readback_is_uncertain_and_never_retried() {
+        use std::sync::atomic::AtomicBool;
+
+        // The existing pure source fixture records the admitted effect. A
+        // lost readback AFTER that call is different from a pre-call refusal.
+        struct LostReadback {
+            source: Arc<Spy>,
+            available: AtomicBool,
+        }
+        impl ModelSource for LostReadback {
+            fn read_model(&self) -> Result<ReadModel, Refusal> {
+                if !self.available.load(Ordering::Relaxed) {
+                    return Err(Refusal::Stale);
+                }
+                self.source.read_model()
+            }
+            fn apply_model(&self, call: ModelCall) -> Result<(), Refusal> {
+                self.source.apply_model(call)?;
+                self.available.store(false, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+        let source = Arc::new(LostReadback { source: Spy::new(), available: AtomicBool::new(true) });
+        let mut owner = Inspector::new(&source).unwrap();
+        owner.refresh(Context::Ready).unwrap();
+        let old = owner.shared_snapshot().unwrap();
+        let key = mesh(&old, 0, 2);
+        let (request, duplicate) = std::thread::spawn({
+            let old = Arc::clone(&old);
+            move || {
+                (
+                    old.mesh_request(key, MeshAction::SetHidden(true)).unwrap(),
+                    old.mesh_request(key, MeshAction::SetHidden(true)).unwrap(),
+                )
+            }
+        })
+        .join()
+        .unwrap();
+
+        assert_eq!(owner.execute(request, Context::Ready), Outcome::Uncertain);
+        assert!(owner.shared_snapshot().is_none());
+        assert_eq!(owner.execute(duplicate, Context::Ready), Outcome::Refused(Refusal::Stale));
+        assert!(matches!(owner.refresh(Context::Ready), Err(Refusal::Stale)));
+        assert!(owner.shared_snapshot().is_none());
+        assert_eq!(source.source.calls.lock().unwrap().as_slice(), &[ModelCall::MeshHidden(2, true)]);
+
+        source.available.store(true, Ordering::Relaxed);
+        owner.refresh(Context::Ready).unwrap();
+        let fresh = owner.shared_snapshot().unwrap();
+        assert!(!Arc::ptr_eq(&old, &fresh));
+        assert_eq!(fresh.scope(), old.scope());
+        assert!(!old.mesh(key).unwrap().hidden);
+        assert!(fresh.mesh(key).unwrap().hidden);
+        assert_eq!(fresh.mesh_enabled(key, MeshAction::SetHidden(true)), Err(Refusal::NoChange));
+        assert_eq!(source.source.calls.lock().unwrap().as_slice(), &[ModelCall::MeshHidden(2, true)]);
+    }
+
+    #[test]
     fn detached_model_receipt_cannot_reauthorize_after_changed_scope_or_explicit_invalidation() {
         let src = Spy::new();
         let mut owner = Inspector::new(&src).unwrap();
@@ -1367,12 +1425,11 @@ mod tests {
     }
 }
 
-/// Real optional-core integration; a tiny unshown three-mesh OBJ avoids
-/// renderer/GPU setup. This is not a thumbnail or linked-history test.
+/// Real optional-core tests share a tiny unshown three-mesh OBJ. No renderer
+/// or GPU is attached, so these are metadata/admission, not history tests.
 #[cfg(all(test, feature = "core-adapter"))]
-#[test]
 #[allow(clippy::unwrap_used)]
-fn actual_model_same_numeric_row_is_not_same_material_or_channel() {
+fn actual_three_mesh_model() -> Arc<menrva_core::CanvasSession> {
     use menrva_core::CanvasSession;
     let obj = b"v 0 0 0\nv 1 0 0\nv 0 1 0\n\
         v 2 0 0\nv 3 0 0\nv 2 1 0\n\
@@ -1381,8 +1438,14 @@ fn actual_model_same_numeric_row_is_not_same_material_or_channel() {
         o Twin\nusemtl Shared\nf 1/1 2/2 3/3\n\
         o Peer\nf 4/1 5/2 6/3\n\
         o Twin\nusemtl Separate\nf 7/1 8/2 9/3\n";
-    let session =
-        CanvasSession::open_model(obj.to_vec(), "owners.obj".into(), Vec::new(), "Owners".into(), 64).unwrap();
+    CanvasSession::open_model(obj.to_vec(), "owners.obj".into(), Vec::new(), "Owners".into(), 64).unwrap()
+}
+
+#[cfg(all(test, feature = "core-adapter"))]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn actual_model_same_numeric_row_is_not_same_material_or_channel() {
+    let session = actual_three_mesh_model();
     session.pick_submesh(0);
     let mut inspector = Inspector::new(&session).unwrap();
     inspector.refresh(Context::Ready).unwrap();
@@ -1421,4 +1484,70 @@ fn actual_model_same_numeric_row_is_not_same_material_or_channel() {
     assert_eq!(second.layer(), first.layer());
     assert_ne!(second, first);
     assert!(session.layers().iter().all(|row| row.name != "Wrong channel" && row.name != "Wrong material"));
+}
+
+/// Only the already-qualified same-material look/tile actions: exact original
+/// shared snapshot is used to create a request off the document thread, then
+/// the same inspector gates the actual core call. No fake history or viewport.
+#[cfg(all(test, feature = "core-adapter"))]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn actual_model_same_set_hidden_and_color_tile_readback_revoke_original_receipts() {
+    let session = actual_three_mesh_model();
+    session.pick_submesh(0);
+    let mut inspector = Inspector::new(&session).unwrap();
+    inspector.refresh(Context::Ready).unwrap();
+    let prior = inspector.shared_snapshot().unwrap();
+    let scope = Scope { part: 0, channel: Channel::Color };
+    assert_eq!(prior.scope(), scope);
+    let active = prior.materials().find(|m| m.active).unwrap().key;
+    let foreign = prior.materials().find(|m| !m.active).unwrap().key;
+    let foreign_mesh = prior.meshes(foreign).unwrap().next().unwrap().key;
+    assert_eq!(
+        prior.mesh_enabled(foreign_mesh, MeshAction::PickOnly),
+        Err(Refusal::HostRequired(HostRoute::TextureSetSwitch))
+    );
+    assert_eq!(prior.mesh_enabled(foreign_mesh, MeshAction::PickMore), Err(Refusal::WrongScope));
+    let current = prior.rows(active).unwrap().find(|row| row.layer.current).unwrap().key;
+    assert_eq!(
+        prior.row_enabled(current, &RowAction::ChooseTile(Channel::Roughness)),
+        Err(Refusal::HostRequired(HostRoute::ChannelSwitch))
+    );
+
+    let (hide, stale_tile) = std::thread::spawn({
+        let prior = Arc::clone(&prior);
+        move || {
+            let peer = prior.meshes(active).unwrap().find(|m| m.key.index() == 1).unwrap().key;
+            (
+                prior.mesh_request(peer, MeshAction::SetHidden(true)).unwrap(),
+                prior.row_request(current, RowAction::ChooseTile(Channel::Color)).unwrap(),
+            )
+        }
+    })
+    .join()
+    .unwrap();
+    assert_eq!(session.submeshes_hidden(), [false, false, false]);
+    assert_eq!(inspector.execute(hide, Context::Ready), Outcome::Applied);
+    assert_eq!(inspector.execute(stale_tile, Context::Ready), Outcome::Refused(Refusal::Stale));
+    assert_eq!(session.submeshes_hidden(), [false, true, false]);
+    assert_eq!(session.texture_sets_hidden(), [false, false]);
+    assert_eq!(session.active_submeshes(), [0]);
+    assert!(!session.channel_tile_chosen());
+    assert!(inspector.shared_snapshot().is_none());
+    assert!(!prior.meshes(active).unwrap().any(|m| m.mesh.hidden));
+
+    inspector.refresh(Context::Ready).unwrap();
+    let fresh = inspector.shared_snapshot().unwrap();
+    assert_eq!(fresh.scope(), scope);
+    let choose = fresh.row_request(current, RowAction::ChooseTile(Channel::Color)).unwrap();
+    assert_eq!(inspector.execute(choose, Context::Ready), Outcome::Applied);
+    assert_eq!((session.texture_set(), session.model_channel(), session.channel_tile_chosen()), (0, 0, true));
+    inspector.refresh(Context::Ready).unwrap();
+    let tile = inspector.shared_snapshot().unwrap();
+    assert!(tile.tiles(current).unwrap().iter().any(|t| t.channel == Channel::Color && t.selected));
+    let leave = tile.row_request(current, RowAction::LeaveTile).unwrap();
+    assert_eq!(inspector.execute(leave, Context::Ready), Outcome::Applied);
+    assert_eq!((session.texture_set(), session.model_channel(), session.channel_tile_chosen()), (0, 0, false));
+    assert_eq!(session.submeshes_hidden(), [false, true, false]);
+    assert_eq!(session.active_submeshes(), [0]);
 }
