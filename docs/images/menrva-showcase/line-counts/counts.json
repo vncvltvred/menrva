@@ -1,6 +1,6 @@
 {
   "basis": "staged Git index (stage 0; intent-to-add excluded)",
-  "source_snapshot_sha256": "f0fc9d2a188b8691b932280b2ad34a08d371d1f0b05983bee2c6894cca3d5bf0",
+  "source_snapshot_sha256": "21247d4b0180c89f8382380a46a40602a716e4cc683bbfef86424e3e382e619b",
   "total_source_lines": 1090674,
   "lines": {
     "Rust": 875459,

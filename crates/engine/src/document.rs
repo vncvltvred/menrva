@@ -3056,7 +3056,7 @@ mod tests {
         let too_long = format!("{exact}a");
         assert_eq!(exact.len(), MOST_MARK_OWNER);
         assert_eq!(too_long.len(), MOST_MARK_OWNER + 1);
-        let check = |d: &mut Document, id, owner: &str, number, admitted| {
+        let check = |d: &mut Document, id, owner: &str, number, admitted: bool| {
             let before = d.clone();
             assert_eq!(d.can_set_mark(id, owner, number), admitted);
             assert_eq!(*d, before);
