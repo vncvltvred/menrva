@@ -493,3 +493,158 @@ fn close_during_resize_cannot_overtake_frame_release_or_accept_foreign_review() 
     // closure was fabricated; those remain the native acceptance tests.
     Ok(())
 }
+
+// The real Gallery pane exists only in the Unix native-viewport host. This
+// contract exercises its shared shell header/navigation and focus ownership,
+// not a fabricated Gallery row, artwork selection, picker, window or launch.
+#[cfg(unix)]
+#[test]
+fn gallery_header_chooser_cancel_and_back_restore_before_a_fresh_editor_owner() -> Check {
+    use shell::launch::Action;
+
+    let original = ShellLayout { layout: Layout::Animation, inspector: Inspector::Brush };
+    let mut nav = Navigation::new(original);
+    let mut focus = FocusHarness::default();
+
+    // Match Studio::availability and its actual launch controls for the
+    // disconnected native Unix host, with an independently supplied Gallery
+    // availability observation. No Gallery row or private artwork is created.
+    fn publish_header(
+        focus: &mut FocusHarness,
+        nav: &Navigation,
+        owner: OwnerEpoch,
+        status: Status,
+        gallery_present: bool,
+    ) -> Check<Route> {
+        let available = |panel| {
+            if panel == Panel::Settings || (panel == Panel::Files && gallery_present && status == Status::Disconnected)
+            {
+                Availability::Available
+            } else {
+                Availability::Unavailable("No native controller")
+            }
+        };
+        let plan = nav.plan(1280., 800.).0;
+        let retained = focus.registry.binding(shell::canvas(owner)).is_some_and(|b| b.handle.is_some());
+        let canvas_target = nav.canvas_target(status, focus.registry.scope(), plan, retained);
+        let mut controls = nav.controls(owner, focus.registry.scope(), plan, canvas_target, &[], available);
+        if status == Status::Disconnected && nav.feature.is_none() {
+            controls.extend(Action::ALL.map(|action| action.control(owner)));
+        }
+        focus.frame += 1;
+        okay(focus.registry.replace_frame(focus.frame, controls, |_| {
+            focus.next_handle += 1;
+            focus.next_handle
+        }))
+    }
+
+    publish_header(&mut focus, &nav, FIRST, Status::Disconnected, false)?;
+    let browse = Action::Browse.control(FIRST).id;
+    focus.move_to(browse)?;
+    assert_eq!(focus.key(false), Route::Consume);
+    let route = focus.key(true);
+    assert_eq!(Action::resolve(FIRST, focus.redeem(route)?, nav.page(), Status::Disconnected), Some(Action::Browse));
+    let browse_stamp = focus.registry.stamp();
+
+    // Model the actual successful Ready::Gallery branch. The source makes
+    // this drawer read-only; its selection does not itself start a document.
+    nav.feature = Some(Panel::Files);
+    publish_header(&mut focus, &nav, FIRST, Status::Disconnected, true)?;
+    assert_eq!(nav.page(), Page::Drawer(Panel::Files));
+    assert!(focus.registry.binding(browse).is_none());
+    assert!(focus.registry.binding(shell::canvas(FIRST)).is_none());
+    assert_eq!(Action::resolve(FIRST, browse, nav.page(), Status::Disconnected), None);
+    assert_eq!(focus.registry.pointer_or_assistive(browse_stamp, browse, Origin::Assistive), Route::Consume);
+    let back = shell::back(FIRST);
+    focus.move_to(back)?;
+    let back_stamp = focus.registry.stamp();
+    assert_eq!(focus.key(false), Route::Consume);
+
+    // A real Features header intent covers the Gallery before the held Back
+    // key is released. The modal's current selection is not yet a commit.
+    let launcher = workspace_trigger_id(FIRST, false);
+    let before = present(focus.registry.binding(launcher), "Gallery header launcher")?;
+    let route = focus.registry.pointer_or_assistive(focus.registry.stamp(), launcher, Origin::Assistive);
+    let admitted = focus.redeem(route)?;
+    let intent = present(workspace_intent(admitted, FIRST, None, nav.chooser, availability), "feature chooser opener")?;
+    assert!(nav.apply(intent, availability));
+    let initial = nav.chooser.cursor.map(|choice| workspace_choice_id(FIRST_MODAL, choice));
+    let _ = focus.registry.open_modal(focus.registry.stamp(), FIRST_MODAL, initial);
+    publish_header(&mut focus, &nav, FIRST, Status::Disconnected, true)?;
+    assert_eq!(nav.page(), Page::Chooser);
+    assert_eq!(focus.registry.scope(), Scope::Modal(FIRST_MODAL));
+    let gallery_choice = workspace_choice_id(FIRST_MODAL, Choice::Feature(Panel::Files));
+    assert_eq!(focus.registry.focused(), Some(gallery_choice));
+    assert!(focus.registry.binding(back).is_none());
+    assert_eq!(focus.key(true), Route::Consume);
+    assert_eq!(nav.layout, original);
+
+    let alternate = workspace_choice_id(FIRST_MODAL, Choice::Feature(Panel::Settings));
+    focus.move_to(alternate)?;
+    let chooser_stamp = focus.registry.stamp();
+    assert_eq!(focus.key(false), Route::Consume);
+    let actual = focus.registry.focused_handle().copied();
+    let dismiss = focus.registry.key_down(
+        chooser_stamp,
+        actual.as_ref(),
+        "escape",
+        KeyDown { key: Key::Escape, modifiers: Modifiers::default(), held: false, composing: false, shortcut: None },
+        false,
+    );
+    assert_eq!(dismiss, Route::Dismiss(FIRST_MODAL));
+    assert!(nav.apply(ControlIntent::Dismiss, availability));
+    assert_eq!(focus.registry.close_modal(chooser_stamp, FIRST_MODAL), Route::Focus(Some(launcher)));
+    publish_header(&mut focus, &nav, FIRST, Status::Disconnected, true)?;
+    assert_eq!(nav.page(), Page::Drawer(Panel::Files));
+    assert_eq!(nav.layout, original);
+    let restored = present(focus.registry.binding(launcher), "restored exact Gallery header")?;
+    assert_eq!(restored.handle, before.handle);
+    assert_eq!(restored.stable_id(), before.stable_id());
+    assert_ne!(restored.native_element_id(), before.native_element_id());
+    assert_eq!(focus.key(true), Route::Consume);
+    assert_eq!(focus.registry.pointer_or_assistive(chooser_stamp, alternate, Origin::Assistive), Route::Consume);
+    assert_eq!(focus.registry.pointer_or_assistive(back_stamp, back, Origin::Assistive), Route::Consume);
+
+    // A fresh real Back closes the drawer; only the Work page can now admit a
+    // separate import route. Do not treat a Gallery row as an editor opener.
+    focus.move_to(back)?;
+    assert_eq!(focus.key(false), Route::Consume);
+    let route = focus.key(true);
+    assert_eq!(focus.redeem(route)?, back);
+    assert!(nav.apply(ControlIntent::Dismiss, availability));
+    publish_header(&mut focus, &nav, FIRST, Status::Disconnected, true)?;
+    assert_eq!(nav.page(), Page::Work);
+    assert!(focus.registry.binding(back).is_none());
+    assert_eq!(focus.registry.focused(), Some(workspace_trigger_id(FIRST, true)));
+    let import = Action::Open.control(FIRST).id;
+    focus.move_to(import)?;
+    assert_eq!(focus.key(false), Route::Consume);
+    let route = focus.key(true);
+    assert_eq!(Action::resolve(FIRST, focus.redeem(route)?, nav.page(), Status::Disconnected), Some(Action::Open));
+    let import_stamp = focus.registry.stamp();
+
+    // Independently supplied successful editor attachment, matching actual
+    // reset_owner order. No import or renderer result is manufactured here.
+    nav.reset_transient();
+    focus.reset();
+    let mut gate = Gate::default();
+    publish_header(&mut focus, &nav, CONNECTED, gate.status(), true)?;
+    let editor_launcher = workspace_trigger_id(CONNECTED, true);
+    assert_eq!(focus.registry.focused(), Some(editor_launcher));
+    assert!(focus.registry.binding(import).is_none());
+    assert!(focus.registry.binding(back).is_none());
+    assert!(focus.registry.binding(shell::canvas(CONNECTED)).is_none());
+    assert_eq!(focus.registry.pointer_or_assistive(import_stamp, import, Origin::Assistive), Route::Consume);
+    assert_eq!(focus.key(true), Route::Consume);
+    gate.measured(Ok(Some(geometry()?)));
+    assert_eq!(gate.admission(true, false).focus, Focus::Inactive);
+    // Treat painted as an explicit test witness, never a real GPUI scene.
+    assert!(gate.painted());
+    publish_header(&mut focus, &nav, CONNECTED, gate.status(), true)?;
+    assert_eq!(focus.registry.focused(), Some(editor_launcher));
+    assert_eq!(gate.admission(true, false).focus, Focus::Interface);
+    focus.move_to(shell::canvas(CONNECTED))?;
+    assert_eq!(gate.admission(true, true).focus, Focus::Canvas);
+    assert_eq!(nav.layout, original);
+    Ok(())
+}
