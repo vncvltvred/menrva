@@ -1875,3 +1875,51 @@ mod study_dock_tests {
         assert!(StudyDock::measured(plan, Page::Drawer(Panel::Colour)).is_none());
     }
 }
+
+/// Only a native Composite holding this panel's current local admission
+/// can exercise these already-supported property navigation keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpacityCommand {
+    Decrease,
+    Increase,
+    Minimum,
+    Maximum,
+}
+
+pub fn opacity_key(key: &str, modified: bool, text: bool, held: bool) -> Option<OpacityCommand> {
+    if modified || text || held {
+        return None;
+    }
+    Some(match key {
+        "left" | "down" => OpacityCommand::Decrease,
+        "right" | "up" => OpacityCommand::Increase,
+        "home" => OpacityCommand::Minimum,
+        "end" => OpacityCommand::Maximum,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod layer_key_tests {
+    use super::*;
+    #[test]
+    fn only_unmodified_single_navigation_presses_address_opacity() {
+        use OpacityCommand::*;
+        for (key, action) in [
+            ("left", Decrease),
+            ("down", Decrease),
+            ("right", Increase),
+            ("up", Increase),
+            ("home", Minimum),
+            ("end", Maximum),
+        ] {
+            assert_eq!(opacity_key(key, false, false, false), Some(action));
+            for (modified, text, held) in [(true, false, false), (false, true, false), (false, false, true)] {
+                assert_eq!(opacity_key(key, modified, text, held), None);
+            }
+        }
+        for key in ["enter", "escape", "space", "r", "tab", "a", ""] {
+            assert_eq!(opacity_key(key, false, false, false), None);
+        }
+    }
+}

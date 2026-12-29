@@ -246,6 +246,8 @@ impl Studio {
     }
 
     fn focus_changed(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(all(feature = "native-viewport", unix))]
+        self.cancel_lost_layer_gesture(_window);
         #[cfg(feature = "native-viewport")]
         self.publish(_window);
         cx.notify();
@@ -284,6 +286,10 @@ impl Studio {
         }
         #[cfg(feature = "native-viewport")]
         if self.focus.scope() == Scope::Workspace {
+            #[cfg(unix)]
+            if self.opacity_key(_id, event, _window, _cx) {
+                return true;
+            }
             return self.panel_event(_id, native::PanelEvent::LocalKey(event), _window, _cx);
         }
         let Scope::Modal(owner) = self.focus.scope() else { return false };
@@ -2998,9 +3004,11 @@ pub mod native {
         }
 
         use menrva_gpui_experiment::{
-            document_worker::Refusal, layer_controller as layer, layer_focus_bridge as rows,
-            layer_inspector_view as inspector, layers_panel as flat, mounted_panel_focus as panels,
-            native_viewport::BindingWitness, panel_focus_contribution::BoundFrame,
+            document_worker::Refusal,
+            layer_controller as layer, layer_focus_bridge as rows, layer_inspector_view as inspector,
+            layers_panel as flat, mounted_panel_focus as panels,
+            native_viewport::BindingWitness,
+            panel_focus_contribution::{BoundFrame, LocalAdmission},
         };
 
         // No other consumer or session handle. The opaque return value exposes
@@ -3151,9 +3159,11 @@ pub mod native {
                     scope: Scope::Workspace,
                     tab_base: 200,
                     visible: true,
-                    blend_expanded: false,
+                    // Compact inspectors retain the original previous/next
+                    // blend actions. Only wide properties own the full list.
+                    blend_expanded: !placement.geometry.compact,
                 };
-                match p.layers.mount(surface, false) {
+                match p.layers.mount(surface, true) {
                     Ok(layer::Mounted::Publish { mount, contribution }) => {
                         Some(panels::Update::Layers { mount, contribution })
                     }
@@ -3368,8 +3378,150 @@ pub mod native {
                     button: theme.surface(SurfaceRole::Panel).hex(),
                 };
                 let dispatch: focus::Dispatch<Self> = Rc::new(Self::dispatch);
-                rows::native::rows(&mount, Some(bound), tokens, Self::access, &dispatch, cx)
-                    .map(IntoElement::into_any_element)
+                let body = rows::native::rows(&mount, Some(bound), tokens, Self::access, &dispatch, cx)?;
+                let stamp = mount.stamp();
+                let validate: rows::native::ValidateLocal<Self> =
+                    Rc::new(|studio, admission, window, cx| studio.admit_opacity(admission, window, cx));
+                // Keep the exact publication that supplied the original
+                // ticket, not a stamp sampled from a later visible layer.
+                let deliver: rows::native::Deliver<Self> =
+                    Rc::new(move |s, ticket, w, c| s.commit_property(stamp, ticket, w, c));
+                let Some(properties) = rows::native::properties(
+                    &mount,
+                    bound,
+                    tokens,
+                    None,
+                    Self::access,
+                    dispatch,
+                    validate,
+                    deliver,
+                    cx,
+                ) else {
+                    return Some(body.into_any_element());
+                };
+                let properties = div()
+                    .id("studio-layer-properties")
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(properties);
+                Some(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .child(body)
+                        .child(properties)
+                        .into_any_element(),
+                )
+            }
+            pub(crate) fn cancel_lost_layer_gesture(&self, window: &Window) {
+                if let Some(mount) = self.inspector.active.layers()
+                    && (!window.is_visible()
+                        || !window.is_window_active()
+                        || window.has_active_prompt()
+                        || self.focus.scope() != Scope::Workspace
+                        || mount.opacity_id() != self.focus.focused())
+                {
+                    mount.cancel_gesture();
+                }
+            }
+            fn commit_property(
+                &mut self,
+                stamp: PanelStamp,
+                ticket: inspector::Ticket,
+                w: &Window,
+                cx: &mut Context<Self>,
+            ) {
+                let Some(mount) = self.inspector.active.layers().filter(|m| m.stamp() == stamp) else { return };
+                let Some(LayerPort(port)) = self.canvas.as_ref().and_then(|l| l.host.layer_port()) else { return };
+                if !mount.publication_live() || !self.layer_current(&port, w) {
+                    port.borrow_mut().hide_layers();
+                } else {
+                    let mut p = port.borrow_mut();
+                    match p.layers.edit(stamp, ticket, flat::Context::Ready) {
+                        Ok(job) => p.queue_layer(job),
+                        Err(_) => {
+                            p.hide_layers();
+                            self.message = Some("Layer property expired");
+                        }
+                    }
+                }
+                cx.notify();
+            }
+
+            fn admit_opacity(&mut self, admission: LocalAdmission, w: &Window, cx: &mut Context<Self>) -> bool {
+                let Some(mount) = self.inspector.active.layers() else { return false };
+                if mount.stamp() != admission.stamp()
+                    || mount.opacity_id() != Some(admission.control())
+                    || self
+                        .inspector
+                        .active
+                        .validate_local(self.focus.stamp(), self.focus.scope(), self.focus.focused(), admission)
+                        .is_err()
+                {
+                    return false;
+                }
+                let Some(LayerPort(port)) = self.canvas.as_ref().and_then(|l| l.host.layer_port()) else {
+                    return false;
+                };
+                if !self.layer_current(&port, w) {
+                    port.borrow_mut().hide_layers();
+                    cx.notify();
+                    return false;
+                }
+                true
+            }
+
+            pub(crate) fn opacity_key(
+                &mut self,
+                id: FocusId,
+                event: &KeyDownEvent,
+                w: &Window,
+                cx: &mut Context<Self>,
+            ) -> bool {
+                let Some(mount) = self.inspector.active.layers().filter(|m| m.opacity_id() == Some(id)) else {
+                    return false;
+                };
+                let Some(key) = studio_shell::opacity_key(
+                    &event.keystroke.key,
+                    event.keystroke.modifiers.modified(),
+                    event.prefer_character_input,
+                    event.is_held,
+                ) else {
+                    return true;
+                };
+                let Ok(Some(admission)) = self.inspector.active.local_after_route(
+                    self.focus.stamp(),
+                    self.focus.scope(),
+                    self.focus.focused(),
+                    id,
+                ) else {
+                    return true;
+                };
+                if !self.admit_opacity(admission, w, cx) {
+                    return true;
+                }
+                let key = match key {
+                    studio_shell::OpacityCommand::Decrease => rows::OpacityKey::Decrease,
+                    studio_shell::OpacityCommand::Increase => rows::OpacityKey::Increase,
+                    studio_shell::OpacityCommand::Minimum => rows::OpacityKey::Minimum,
+                    studio_shell::OpacityCommand::Maximum => rows::OpacityKey::Maximum,
+                };
+                mount.cancel_gesture();
+                if let Ok(ticket) = self.inspector.active.layer_opacity_key(
+                    self.focus.stamp(),
+                    self.focus.scope(),
+                    self.focus.focused(),
+                    admission,
+                    key,
+                ) {
+                    self.commit_property(admission.stamp(), ticket, w, cx);
+                }
+                true
             }
             pub(crate) fn layer_activation(&mut self, id: FocusId, w: &Window, cx: &mut Context<Self>) -> bool {
                 let Some(mount) = self.inspector.active.layers().filter(|m| m.stamp().owner == id.owner) else {
