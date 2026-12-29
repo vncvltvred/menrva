@@ -444,7 +444,19 @@ impl<S: SessionPort> Dispatcher<S> {
 mod tests {
     use super::*;
     use crate::input_bridge::{Lean, Pressure};
-    use std::sync::Mutex;
+    use std::sync::{Mutex, MutexGuard};
+
+    type Check<T = ()> = Result<T, String>;
+
+    fn detail(error: impl std::fmt::Debug) -> String {
+        format!("{error:?}")
+    }
+
+    #[track_caller]
+    #[allow(clippy::expect_used, reason = "SessionPort callbacks cannot propagate poisoning and must fail the test")]
+    fn locked<T>(fixture: &Mutex<T>) -> MutexGuard<'_, T> {
+        fixture.lock().expect("dispatch fixture mutex poisoned")
+    }
 
     // Harness commands are opaque values, not a substitute for Menrva's enum.
     #[derive(Default)]
@@ -458,49 +470,49 @@ mod tests {
     impl SessionPort for Harness {
         type Action = &'static str;
         fn set_pen_tilt_known(&self, known: bool) {
-            self.log.lock().unwrap().push(("tilt", u64::from(known)));
+            locked(&self.log).push(("tilt", u64::from(known)));
         }
         fn touch_down(&self, id: u64, _: Kind, samples: Vec<CoreSample>) -> Vec<Self::Action> {
-            self.log.lock().unwrap().push(("down", id));
-            *self.sample.lock().unwrap() = samples.first().copied();
+            locked(&self.log).push(("down", id));
+            *locked(&self.sample) = samples.first().copied();
             vec!["first", "second"]
         }
         fn touch_move(&self, id: u64, _: Vec<CoreSample>) -> Vec<Self::Action> {
-            self.log.lock().unwrap().push(("move", id));
+            locked(&self.log).push(("move", id));
             vec![]
         }
         fn touch_moves(&self, moves: Vec<CoreMove>) -> Vec<Self::Action> {
-            self.log.lock().unwrap().push(("simultaneous", moves.len() as u64));
+            locked(&self.log).push(("simultaneous", moves.len() as u64));
             vec![]
         }
         fn touch_up(&self, id: u64, samples: Vec<CoreSample>) -> Vec<Self::Action> {
-            self.log.lock().unwrap().push(("up", id));
-            *self.sample.lock().unwrap() = samples.first().copied();
+            locked(&self.log).push(("up", id));
+            *locked(&self.sample) = samples.first().copied();
             vec!["up-action"]
         }
         fn touch_cancel_one(&self, id: u64) -> Vec<Self::Action> {
-            self.log.lock().unwrap().push(("cancel-one", id));
+            locked(&self.log).push(("cancel-one", id));
             vec![]
         }
         fn touch_cancel(&self) -> Vec<Self::Action> {
-            self.log.lock().unwrap().push(("cancel-all", 0));
-            *self.due.lock().unwrap() = Some(10.0);
+            locked(&self.log).push(("cancel-all", 0));
+            *locked(&self.due) = Some(10.0);
             vec!["cancel-action"]
         }
         fn touch_pointers(&self, ids: Vec<u64>) -> Vec<Self::Action> {
-            self.log.lock().unwrap().push(("reconcile", ids.len() as u64));
+            locked(&self.log).push(("reconcile", ids.len() as u64));
             vec![]
         }
         fn touch_tick(&self, _now_ms: f64) -> Vec<Self::Action> {
-            self.log.lock().unwrap().push(("tick", 0));
-            *self.due.lock().unwrap() = None;
+            locked(&self.log).push(("tick", 0));
+            *locked(&self.due) = None;
             vec!["deferred"]
         }
         fn touch_deadline(&self) -> Option<f64> {
-            *self.due.lock().unwrap()
+            *locked(&self.due)
         }
         fn cancellation_quiescent(&self) -> bool {
-            *self.verified.lock().unwrap()
+            *locked(&self.verified)
         }
     }
 
@@ -530,101 +542,113 @@ mod tests {
         Request::Contact(Command::Down { id, kind: Kind::Stylus, sample: sample(), tilt_known: true })
     }
 
-    fn bridge() -> (Dispatcher<Harness>, Arc<Harness>, SessionToken) {
-        let mut dispatcher = Dispatcher::new(4, 4).unwrap();
+    fn bridge() -> Check<(Dispatcher<Harness>, Arc<Harness>, SessionToken)> {
+        let mut dispatcher = Dispatcher::new(4, 4).map_err(detail)?;
         let session = Arc::new(Harness::default());
-        let token = dispatcher.attach(Arc::clone(&session)).unwrap();
-        (dispatcher, session, token)
+        let token = dispatcher.attach(Arc::clone(&session)).map_err(detail)?;
+        Ok((dispatcher, session, token))
     }
 
     #[test]
-    fn exact_pen_sample_and_opaque_action_order() {
-        let (mut d, session, token) = bridge();
-        d.submit(token, down(1)).unwrap();
-        d.submit(token, Request::Contact(Command::Up { id: 1, sample: None })).unwrap();
+    fn exact_pen_sample_and_opaque_action_order() -> Check {
+        let (mut d, session, token) = bridge()?;
+        assert_eq!(d.submit(token, down(1)), Ok(()));
+        assert_eq!(d.submit(token, Request::Contact(Command::Up { id: 1, sample: None })), Ok(()));
         assert_eq!(d.advance(token), Ok(Progress::Executed));
-        assert_eq!(session.log.lock().unwrap().as_slice(), [("tilt", 1), ("down", 1)]);
-        assert_eq!(*session.sample.lock().unwrap(), Some(sample().into()));
+        assert_eq!(locked(&session.log).as_slice(), [("tilt", 1), ("down", 1)]);
+        assert_eq!(*locked(&session.sample), Some(sample().into()));
         assert_eq!(d.advance(token), Ok(Progress::ActionsPending));
         let mut sink = Sink(vec![], ActionResult::Applied, vec![]);
         assert_eq!(d.handle_one(token, &mut sink), Ok(ActionStep::Applied));
         assert_eq!(d.advance(token), Ok(Progress::ActionsPending));
         assert_eq!(d.handle_one(token, &mut sink), Ok(ActionStep::Applied));
         assert_eq!(d.advance(token), Ok(Progress::Executed));
-        assert_eq!(*session.sample.lock().unwrap(), None);
+        assert_eq!(*locked(&session.sample), None);
         assert_eq!(d.handle_one(token, &mut sink), Ok(ActionStep::Applied));
         assert_eq!(sink.0, ["first", "second", "up-action"]);
         assert_eq!(sink.2, [false, true, true]);
+        Ok(())
     }
 
     #[test]
-    fn bounded_request_weight_preserves_refused_terminal_event() {
-        let (mut d, _, token) = bridge();
-        d.submit(token, Request::Simultaneous(vec![(1, sample()), (2, sample()), (3, sample()), (4, sample())]))
-            .unwrap();
+    fn bounded_request_weight_preserves_refused_terminal_event() -> Check {
+        let (mut d, _, token) = bridge()?;
+        assert_eq!(
+            d.submit(token, Request::Simultaneous(vec![(1, sample()), (2, sample()), (3, sample()), (4, sample())])),
+            Ok(())
+        );
         let up = Request::Contact(Command::Up { id: 1, sample: None });
-        let refused = d.submit(token, up.clone()).unwrap_err();
+        let Err(refused) = d.submit(token, up.clone()) else {
+            return Err("full queue admitted a terminal event".into());
+        };
         assert_eq!(refused, Refused { reason: Reject::Busy, request: up });
         assert_eq!(d.queued(), (1, 4));
         assert_eq!(d.advance(token), Ok(Progress::Executed));
-        d.submit(token, refused.request).unwrap();
+        assert_eq!(d.submit(token, refused.request), Ok(()));
         assert_eq!(d.queued(), (1, 1));
+        Ok(())
     }
 
     #[test]
-    fn cancellation_barrier_waits_for_actions_and_actual_quiescence() {
-        let (mut d, session, token) = bridge();
-        d.submit(token, down(1)).unwrap();
-        d.begin_cancel(token, AfterCancel::Detach).unwrap();
+    fn cancellation_barrier_waits_for_actions_and_actual_quiescence() -> Check {
+        let (mut d, session, token) = bridge()?;
+        assert_eq!(d.submit(token, down(1)), Ok(()));
+        assert_eq!(d.begin_cancel(token, AfterCancel::Detach), Ok(()));
         assert!(matches!(d.submit(token, down(2)), Err(Refused { reason: Reject::Transition, .. })));
         assert_eq!(d.advance(token), Ok(Progress::Executed));
         let mut sink = Sink(vec![], ActionResult::Applied, vec![]);
         assert_eq!(d.handle_one(token, &mut sink), Ok(ActionStep::Applied));
         assert_eq!(d.handle_one(token, &mut sink), Ok(ActionStep::Applied));
         assert_eq!(d.advance(token), Ok(Progress::Executed));
-        assert_eq!(session.log.lock().unwrap().last(), Some(&("cancel-all", 0)));
+        assert_eq!(locked(&session.log).last(), Some(&("cancel-all", 0)));
         assert_eq!(d.poll_cancel(token, 10.0), Ok(Progress::ActionsPending));
         assert!(matches!(d.finish_cancel(token), Err(Reject::Busy)));
-        d.handle_one(token, &mut sink).unwrap();
+        assert_eq!(d.handle_one(token, &mut sink), Ok(ActionStep::Applied));
         assert_eq!(d.poll_cancel(token, 9.0), Ok(Progress::AwaitingQuiescence));
         assert_eq!(d.poll_cancel(token, 10.0), Ok(Progress::Executed));
         assert!(matches!(d.finish_cancel(token), Err(Reject::Busy)));
-        d.handle_one(token, &mut sink).unwrap();
+        assert_eq!(d.handle_one(token, &mut sink), Ok(ActionStep::Applied));
         assert!(matches!(d.finish_cancel(token), Err(Reject::Busy)));
-        *session.verified.lock().unwrap() = true;
-        let Transition::Detached(old) = d.finish_cancel(token).unwrap() else { panic!("expected detach") };
+        *locked(&session.verified) = true;
+        let Transition::Detached(old) = d.finish_cancel(token).map_err(detail)? else {
+            return Err("expected detach".into());
+        };
         assert!(Arc::ptr_eq(&old, &session));
         assert_eq!(sink.0, ["first", "second", "cancel-action", "deferred"]);
-        let next = d.attach(Arc::new(Harness::default())).unwrap();
+        let next = d.attach(Arc::new(Harness::default())).map_err(detail)?;
         assert_ne!(token, next);
         assert_eq!(d.advance(token), Err(Reject::Stale));
+        Ok(())
     }
 
     #[test]
-    fn full_queue_cannot_block_out_of_band_cancellation() {
-        let (mut d, session, token) = bridge();
+    fn full_queue_cannot_block_out_of_band_cancellation() -> Check {
+        let (mut d, session, token) = bridge()?;
         for id in 1..=4 {
-            d.submit(token, down(id)).unwrap();
+            assert_eq!(d.submit(token, down(id)), Ok(()));
         }
         assert_eq!(d.abort_queue(token, AfterCancel::ResumeSameSession), Ok((4, 4)));
         assert_eq!(d.advance(token), Ok(Progress::Executed));
-        assert_eq!(session.log.lock().unwrap().as_slice(), [("cancel-all", 0)]);
+        assert_eq!(locked(&session.log).as_slice(), [("cancel-all", 0)]);
         let mut sink = Sink(vec![], ActionResult::Applied, vec![]);
-        d.handle_one(token, &mut sink).unwrap();
-        d.poll_cancel(token, 10.0).unwrap();
-        d.handle_one(token, &mut sink).unwrap();
-        *session.verified.lock().unwrap() = true;
-        let Transition::Resumed(next) = d.finish_cancel(token).unwrap() else { panic!("expected resume") };
+        assert_eq!(d.handle_one(token, &mut sink), Ok(ActionStep::Applied));
+        assert_eq!(d.poll_cancel(token, 10.0), Ok(Progress::Executed));
+        assert_eq!(d.handle_one(token, &mut sink), Ok(ActionStep::Applied));
+        *locked(&session.verified) = true;
+        let Transition::Resumed(next) = d.finish_cancel(token).map_err(detail)? else {
+            return Err("expected resume".into());
+        };
         assert_ne!(next, token);
         assert_eq!(d.advance(token), Err(Reject::Stale));
         assert_eq!(d.advance(next), Ok(Progress::Idle));
+        Ok(())
     }
 
     #[test]
-    fn refused_actions_stay_queued_and_uncertain_never_auto_retry() {
-        let (mut d, _, token) = bridge();
-        d.submit(token, down(1)).unwrap();
-        d.advance(token).unwrap();
+    fn refused_actions_stay_queued_and_uncertain_never_auto_retry() -> Check {
+        let (mut d, _, token) = bridge()?;
+        assert_eq!(d.submit(token, down(1)), Ok(()));
+        assert_eq!(d.advance(token), Ok(Progress::Executed));
         let mut sink = Sink(vec![], ActionResult::Refused, vec![]);
         assert_eq!(d.handle_one(token, &mut sink), Ok(ActionStep::Refused));
         assert_eq!(d.pending_actions(), 2);
@@ -636,12 +660,13 @@ mod tests {
         assert_eq!(d.pending_actions(), 1);
         assert_eq!(d.handle_one(token, &mut sink), Err(Reject::Faulted));
         assert_eq!(d.advance(token), Err(Reject::Faulted));
+        Ok(())
     }
 
     #[test]
-    fn foreign_tokens_and_invalid_group_requests_do_not_touch_session() {
-        let (mut a, session, token) = bridge();
-        let (_, _, foreign) = bridge();
+    fn foreign_tokens_and_invalid_group_requests_do_not_touch_session() -> Check {
+        let (mut a, session, token) = bridge()?;
+        let (_, _, foreign) = bridge()?;
         assert!(matches!(a.submit(foreign, down(1)), Err(Refused { reason: Reject::Stale, .. })));
         for bad in [
             Request::Simultaneous(vec![(1, sample()), (1, sample())]),
@@ -651,6 +676,7 @@ mod tests {
             assert!(matches!(a.submit(token, bad), Err(Refused { reason: Reject::Invalid, .. })));
         }
         assert_eq!(a.advance(token), Ok(Progress::Idle));
-        assert!(session.log.lock().unwrap().is_empty());
+        assert!(locked(&session.log).is_empty());
+        Ok(())
     }
 }
