@@ -861,6 +861,17 @@ def nix_checksum_fixtures(base):
     )
     for label, contents, chosen in positives:
         run(label, contents, chosen)
+    # These are complete GNU rows, not malformed selected basenames:
+    # whitespace after the mode byte is part of a distinct real filename.
+    # Generate both producer modes rather than manually labeling valid rows
+    # with leading/trailing filename whitespace as malformed.
+    distinct = (" " + selected, selected + " ", selected + " other")
+    for name in distinct:
+        (base / name).write_bytes(b"distinct literal filename")
+    for mode in ("--text", "--binary"):
+        literal_rows = subprocess.check_output(["sha256sum", mode, "--", *distinct], cwd=base)
+        run("literal-whitespace-legacy-" + mode, old + literal_rows, "procraft")
+        run("literal-whitespace-modern-" + mode, new + literal_rows, "menrva")
     # A recognizable selected basename in a noncanonical row must not
     # supply a digest, vanish into legacy selection, or evade duplicate
     # detection alongside a valid selected pair.
@@ -871,11 +882,7 @@ def nix_checksum_fixtures(base):
         "missing-digest": b"  " + modern_x86 + b"\n",
         "single-space": digest + b" " + modern_x86 + b"\n",
         "tab-delimiter": digest + b"\t" + modern_x86 + b"\n",
-        "triple-space": digest + b"   " + modern_x86 + b"\n",
-        "separated-binary-marker": digest + b" * " + modern_x86 + b"\n",
         "leading-space": b" " + new_row,
-        "trailing-space": new_row.rstrip(b"\n") + b" \n",
-        "trailing-field": new_row.rstrip(b"\n") + b" other\n",
         "uppercase-digest": digest.upper() + b"  " + modern_x86 + b"\n",
         "short-digest": digest[:-1] + b"  " + modern_x86 + b"\n",
         "gnu-tagged": new_tagged_row,
@@ -914,7 +921,7 @@ def nix_checksum_fixtures(base):
     run("partial-curl-failure", new, curl_status="7")
     # A genuine subsequent receipt update must still succeed after refusal.
     run("successful-retry", new_binary, "menrva")
-    print(f"Nix checksum selection: {len(positives) + 2 * len(malformed) + len(negatives) + 2} "
+    print(f"Nix checksum selection: {len(positives) + 4 + 2 * len(malformed) + len(negatives) + 2} "
           "actual updater cases; exact GNU rows, stem precedence and previous receipt custody.")
 
 
