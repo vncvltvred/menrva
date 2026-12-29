@@ -52,6 +52,30 @@ impl<G: Copy + Eq> FrameWake<G> {
     }
 }
 
+// A detached UI keeps no artwork, device or image alive. The pool counts
+// payload leases only. It cannot witness a compositor or GPU fence.
+#[cfg(any(test, feature = "native-viewport"))]
+struct Retirement<G, S> {
+    token: G,
+    session: std::sync::Weak<S>,
+    pool: crate::staging::StagingPool,
+}
+
+#[cfg(any(test, feature = "native-viewport"))]
+impl<G: Copy + Eq, S> Retirement<G, S> {
+    fn settled(&self, current: Option<G>, pending: usize) -> bool {
+        current == Some(self.token) && pending == 0 && self.empty()
+    }
+
+    fn empty(&self) -> bool {
+        self.pool.in_use() == (crate::staging::InUse { frames: 0, bytes: 0 })
+    }
+
+    fn resumes(&self, next: G, session: &std::sync::Weak<S>) -> bool {
+        next != self.token && session.ptr_eq(&self.session) && self.empty()
+    }
+}
+
 #[cfg(feature = "native-viewport")]
 pub mod native {
     use std::{
@@ -70,7 +94,7 @@ pub mod native {
         document_session::HostWork,
         document_worker::{Command, DocumentWorker, Refusal, Ticket, WorkerHost},
         frame_publisher::{FrameTask, Reply},
-        native_viewport::{Binding, SessionSource, SourceError},
+        native_viewport::{Binding, NativeViewport, SessionSource, SourceError, ViewError},
         staging::StagingPool,
         viewport::TargetLimits,
     };
@@ -99,10 +123,50 @@ pub mod native {
 
     pub type Worker<J> = DocumentWorker<Request<J>, Receipt<<J as Job>::Delivery>>;
 
+    /// After the matching close review, with ingress sealed and every gate
+    /// ticket returned. Use the same pool as this connection's renderer.
+    /// Detach without querying the device, even if it was lost during review.
+    pub fn retire_presentation(
+        view: &mut NativeViewport,
+        pool: &StagingPool,
+        token: SessionToken,
+        session: &Weak<CanvasSession>,
+    ) -> Result<Retired, ViewError> {
+        view.attach(None)?;
+        Ok(Retired(super::Retirement { token, session: session.clone(), pool: pool.clone() }))
+    }
+
+    /// Drop after Commit succeeds. A refused commit can instead restore the
+    /// binding once, after the document owner reports a new active token.
+    #[must_use]
+    pub struct Retired(super::Retirement<SessionToken, CanvasSession>);
+
+    impl Retired {
+        /// Only declares the UI's share of the handoff. The worker also
+        /// checks its own host work. Ordinary saves keep their visible front.
+        pub fn work<J: Job>(&self, worker: &Worker<J>) -> HostWork {
+            if self.0.settled(worker.ticket().generation(), worker.pending()) {
+                HostWork::Settled
+            } else {
+                HostWork::Outstanding
+            }
+        }
+
+        pub fn restore<J>(self, next: SessionToken) -> Request<J> {
+            Request { token: next, operation: Operation::Restore(self) }
+        }
+    }
+
+    enum Operation<J> {
+        Bind,
+        Draw(J),
+        Restore(Retired),
+    }
+
     #[must_use]
     pub struct Request<J> {
         token: SessionToken,
-        job: Option<J>,
+        operation: Operation<J>,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,11 +207,11 @@ pub mod native {
         /// Submit once after Opened or a committed replacement. Resumed uses
         /// the original producer and does not bind a second device.
         pub fn bind(token: SessionToken) -> Self {
-            Self { token, job: None }
+            Self { token, operation: Operation::Bind }
         }
 
         pub fn draw(token: SessionToken, job: J) -> Self {
-            Self { token, job: Some(job) }
+            Self { token, operation: Operation::Draw(job) }
         }
 
         /// Pass the worker ticket captured at admission. The queue checks
@@ -179,7 +243,10 @@ pub mod native {
             Receipt::Unstarted {
                 token: self.token,
                 reason,
-                cancelled: self.job.map(|job| job.cancel(SourceError::NoDraw)),
+                cancelled: match self.operation {
+                    Operation::Draw(job) => Some(job.cancel(SourceError::NoDraw)),
+                    Operation::Bind | Operation::Restore(_) => None,
+                },
             }
         }
     }
@@ -191,7 +258,7 @@ pub mod native {
         device: Option<F>,
         limits: TargetLimits,
         pool: StagingPool,
-        source: Option<(Weak<CanvasSession>, SessionSource)>,
+        source: Option<(Weak<CanvasSession>, SessionToken, SessionSource)>,
         job: PhantomData<fn(J)>,
     }
 
@@ -222,40 +289,59 @@ pub mod native {
                 return request.refuse(Refused::WrongSession);
             }
             let identity = Arc::downgrade(session);
-            let Some(job) = request.job else {
-                // Consume the factory even on failure. use_gpu inserts once
-                // and a failed canvas creation must never be rebound in place.
-                let Some(device) = self.device.take() else {
-                    return if self.source.is_some() {
-                        Receipt::BindFailed { token, error: SourceError::SessionAlreadyBound }
-                    } else {
-                        request.refuse(Refused::PreviousBindFailed)
+            let job = match request.operation {
+                Operation::Draw(job) => job,
+                Operation::Restore(retired) => {
+                    // The worker only calls frame for its active session.
+                    // Refused close keeps the source. Never repeat use_gpu.
+                    let Some((bound, last, source)) = &mut self.source else {
+                        return Receipt::Unstarted { token, reason: Refused::NotBound, cancelled: None };
                     };
-                };
-                let source = device().map_err(SourceError::Gpu).and_then(|gpu| {
-                    SessionSource::bind_unshown(
-                        Arc::clone(session),
-                        gpu,
-                        self.limits,
-                        self.pool.clone(),
-                        Instant::now(),
-                    )
-                });
-                return match source {
-                    Ok(source) => {
-                        let binding = Box::new(source.binding());
-                        self.source = Some((identity.clone(), source));
-                        Receipt::Bound { token, session: identity, binding }
+                    if *last == token || !bound.ptr_eq(&identity) || !retired.0.resumes(token, &identity) {
+                        return Receipt::Unstarted { token, reason: Refused::WrongSession, cancelled: None };
                     }
-                    Err(error) => Receipt::BindFailed { token, error },
-                };
+                    if self.pool.in_use().frames != 0 {
+                        return Receipt::Unstarted { token, reason: Refused::Owner(Reject::Busy), cancelled: None };
+                    }
+                    *last = token;
+                    return Receipt::Bound { token, session: identity, binding: Box::new(source.binding()) };
+                }
+                Operation::Bind => {
+                    // Consume the factory even on failure. use_gpu inserts once
+                    // and a failed canvas creation must never be rebound in place.
+                    let Some(device) = self.device.take() else {
+                        return if self.source.is_some() {
+                            Receipt::BindFailed { token, error: SourceError::SessionAlreadyBound }
+                        } else {
+                            Receipt::Unstarted { token, reason: Refused::PreviousBindFailed, cancelled: None }
+                        };
+                    };
+                    let source = device().map_err(SourceError::Gpu).and_then(|gpu| {
+                        SessionSource::bind_unshown(
+                            Arc::clone(session),
+                            gpu,
+                            self.limits,
+                            self.pool.clone(),
+                            Instant::now(),
+                        )
+                    });
+                    return match source {
+                        Ok(source) => {
+                            let binding = Box::new(source.binding());
+                            self.source = Some((identity.clone(), token, source));
+                            Receipt::Bound { token, session: identity, binding }
+                        }
+                        Err(error) => Receipt::BindFailed { token, error },
+                    };
+                }
             };
-            let Some((bound, source)) = &mut self.source else {
+            let Some((bound, last, source)) = &mut self.source else {
                 return Request::draw(token, job).refuse(Refused::NotBound);
             };
             if !bound.ptr_eq(&identity) {
                 return Request::draw(token, job).refuse(Refused::WrongSession);
             }
+            *last = token;
             Receipt::Finished { token, delivery: job.run(source) }
         }
 
@@ -357,6 +443,70 @@ mod tests {
     }
 
     #[test]
+    fn retirement_waits_for_the_exact_reply_and_does_not_republish_without_credit() -> Result<(), String> {
+        let pool = StagingPool::new(1, 16);
+        let mut rows = Rows { pool: pool.clone(), reads: 0, address: 0, alpha: 255, due: None };
+        let geometry = Geometry::new(
+            LogicalRect { left: 0., top: 0., width: 1., height: 2. },
+            1.,
+            TargetLimits { max_edge: 2, max_bytes: 8 },
+        )
+        .map_err(detail)?;
+        let owner = Arc::new(());
+        let weak = Arc::downgrade(&owner);
+        let mut view = FramePublisher::<(), Vec<u8>>::new().map_err(detail)?;
+        view.attach(Some(Arc::clone(&owner))).map_err(detail)?;
+        view.set_geometry(Some(geometry)).map_err(detail)?;
+        let publish = |bytes: Vec<u8>, _: Extent| Ok::<_, ()>(bytes);
+        let task = view.begin().map_err(detail)?.ok_or("front")?;
+        let front = task.ticket();
+        assert_eq!(view.publish(task.run(&mut rows), publish), Ok(Completion::Accepted));
+        let check = |bytes: &Vec<u8>| {
+            assert_eq!(bytes.as_slice(), &[0, 37, 255, 255, 201, 12, 0, 255]);
+            Ok::<_, ()>(())
+        };
+        assert_eq!(view.paint(check), Ok(Some(front)));
+        // With one credit the producer cannot replace the visible front.
+        // Neither the image constructor nor a second read should run.
+        view.request_redraw();
+        let denied = view.begin().map_err(detail)?.ok_or("denied")?.run(&mut rows);
+        assert_eq!(
+            view.publish(denied, |_, _| Err::<Vec<u8>, _>("image")),
+            Err(PublishError::Producer(StageError::BudgetExhausted))
+        );
+        assert_eq!(view.acknowledged(), Some(front));
+        assert_eq!(view.paint(check), Ok(Some(front)));
+        assert!(view.begin().map_err(detail)?.is_none());
+        assert_eq!(rows.reads, 1);
+        let receipt = Retirement { token: 10, session: weak.clone(), pool: pool.clone() };
+        assert!(!receipt.settled(Some(10), 0));
+        view.request_redraw();
+        let late = view.begin().map_err(detail)?.ok_or("cancel")?;
+        view.attach(None).map_err(detail)?;
+        assert_eq!(pool.in_use().frames, 0);
+        assert!(!receipt.settled(Some(10), 1));
+        assert!(!receipt.settled(Some(11), 0));
+        assert!(!receipt.settled(None, 0));
+        assert_eq!(view.publish(late.cancel("unstarted"), publish), Ok(Completion::Stale));
+        assert!(receipt.settled(Some(10), 0));
+        assert!(!receipt.resumes(10, &weak));
+        assert!(!receipt.resumes(11, &Arc::downgrade(&Arc::new(()))));
+        assert!(receipt.resumes(11, &weak));
+        assert_eq!(view.paint(check), Ok(None));
+        view.attach(Some(Arc::clone(&owner))).map_err(detail)?;
+        let readback = view.begin().map_err(detail)?.ok_or("restored")?.run(&mut rows);
+        view.attach(None).map_err(detail)?;
+        assert!(!receipt.settled(Some(10), 0));
+        assert!(!receipt.resumes(11, &weak));
+        assert_eq!(view.publish(readback, |_, _| Err::<Vec<u8>, _>("stale")), Ok(Completion::Stale));
+        assert_eq!(pool.in_use(), InUse { frames: 0, bytes: 0 });
+        assert_eq!(rows.reads, 2);
+        drop(owner);
+        assert!(weak.upgrade().is_none());
+        Ok(())
+    }
+
+    #[test]
     fn coalesced_wake_retains_front_and_rejects_late_or_failed_replacements() -> Result<(), String> {
         let mut view = FramePublisher::<(), Vec<u8>>::new().map_err(detail)?;
         let geometry = |left| {
@@ -430,12 +580,12 @@ mod tests {
 mod worker_tests {
     use super::{
         FrameWake,
-        native::{Receipt, Refused, Renderer, Request, Worker},
+        native::{Receipt, Refused, Renderer, Request, Worker, retire_presentation},
     };
     use crate::{
         app_actions::DirectCoreOnly,
         dispatch::{Progress, SessionToken},
-        document_session::{HostWork, Leave, Next, Start},
+        document_session::{HostWork, Leave, Next, Save, SaveResult, Start},
         document_worker::{Command, Config, Event, Outcome, Refusal, Ticket},
         frame_publisher::{FrameTask, Reply},
         native_viewport::{NativeViewport, SourceError, ViewError},
@@ -466,14 +616,14 @@ mod worker_tests {
         }
     }
 
-    fn wait(worker: &mut Worker<Task>, ticket: Ticket) -> Check<Response> {
+    fn outcome(worker: &mut Worker<Task>, ticket: Ticket) -> Check<Result<Response, crate::document_session::Error>> {
         let limit = Instant::now() + Duration::from_secs(60);
         loop {
             if let Some(reply) = worker.poll().map_err(detail)? {
                 assert_eq!(reply.ticket, ticket);
                 assert_eq!(reply.current, worker.ticket().generation());
                 return match reply.outcome {
-                    Outcome::Ran(result) => result.map_err(detail),
+                    Outcome::Ran(result) => Ok(result),
                     Outcome::Returned(reason, _) => Err(detail(reason)),
                 };
             }
@@ -482,6 +632,10 @@ mod worker_tests {
             }
             thread::park_timeout(Duration::from_millis(1));
         }
+    }
+
+    fn wait(worker: &mut Worker<Task>, ticket: Ticket) -> Check<Response> {
+        outcome(worker, ticket)?.map_err(detail)
     }
 
     fn send(worker: &mut Worker<Task>, command: Command<Request<Task>>) -> Check<Response> {
@@ -524,6 +678,7 @@ mod worker_tests {
         let gallery = scratch.0.join("gallery").into_os_string().into_string().map_err(|_| "gallery path")?;
         let config =
             Config { store: ArtworkStore::open(gallery), locks, capacity: 1, request_limit: 4, weight_limit: 32 };
+        let destination = config.store.capture_new_artwork_destination(None).ok_or("test gallery")?;
         let pool = StagingPool::new(2, 2 * 65 * 37 * 4);
         let limit = TargetLimits { max_edge: 65, max_bytes: 65 * 37 * 4 };
         let worker_pool = pool.clone();
@@ -581,15 +736,34 @@ mod worker_tests {
             assert_eq!(view.acknowledged(), None);
         }
         assert_eq!(pool.in_use(), InUse { frames: 1, bytes: 63 * 37 * 4 });
-        assert!(view.resize(Bounds::default(), 1.).map_err(detail)?.is_none());
-        assert_eq!(pool.in_use().frames, 0);
         let stamp = review(&mut worker)?;
+        let retired = retire_presentation(&mut view, &pool, token, &identity).map_err(detail)?;
+        assert_eq!(pool.in_use().frames, 0);
+        assert!(matches!(view.begin(), Err(ViewError::Detached)));
+        assert_eq!(retired.work(&worker), HostWork::Settled);
+        // An unsaved new canvas is dirty. The owner must refuse clean-only
+        // close and preserve the source for a reviewed resume.
+        let ticket = worker.ticket();
+        worker
+            .submit(ticket, Command::Commit(stamp, Leave::OnlyIfClean, Next::Close, retired.work(&worker)))
+            .map_err(|(e, _)| detail(e))?;
+        assert_eq!(retired.work(&worker), HostWork::Outstanding);
+        assert!(matches!(outcome(&mut worker, ticket)?, Err(crate::document_session::Error::Dirty)));
         let Event::Resumed { next, source } = send(&mut worker, Command::Resume(stamp))? else {
             return Err("resume unavailable".into());
         };
         assert_ne!(token, next);
         assert!(source.ptr_eq(&identity));
+        assert_eq!(retired.work(&worker), HostWork::Outstanding);
         let mut current = FrameWake::new(next);
+        let Receipt::Bound { token: owner, session, binding } =
+            frame(&mut worker, &mut current, retired.restore(next))?
+        else {
+            return Err("original renderer unavailable".into());
+        };
+        assert_eq!(owner, next);
+        assert!(session.ptr_eq(&identity));
+        view.attach(Some(*binding)).map_err(detail)?;
         let ticket = worker.ticket();
         let Err((Refusal::Stale, Command::Frame(old))) = Request::bind(token).submit(&mut worker, ticket, &mut current)
         else {
@@ -605,15 +779,51 @@ mod worker_tests {
         };
         assert_eq!(next, owner);
         assert_eq!(view.publish(delivery).map_err(detail)?, Completion::Accepted);
-        view.attach(None).map_err(detail)?;
-        assert_eq!(pool.in_use(), InUse { frames: 0, bytes: 0 });
         let stamp = review(&mut worker)?;
-        // A newly created document has no saved binding. Discard only the
-        // explicitly reviewed blank fixture in this private temporary store.
-        assert!(matches!(send(&mut worker, Command::Snapshot)?, Event::Snapshot(s) if s.dirty && s.stamp == stamp));
-        let close = Command::Commit(stamp, Leave::DiscardReviewedChanges, Next::Close, HostWork::Settled);
-        assert!(matches!(send(&mut worker, close)?, Event::Committed { next: None, .. }));
+        let retired = retire_presentation(&mut view, &pool, next, &identity).map_err(detail)?;
+        assert_eq!(pool.in_use(), InUse { frames: 0, bytes: 0 });
+        assert_eq!(retired.work(&worker), HostWork::Settled);
+        // Save only this reviewed fixture into its private Gallery. Reopen
+        // must replace the source even though the display size is unchanged.
+        let save = Command::Save(stamp, Save::As(destination), retired.work(&worker));
+        let Event::Saved(SaveResult::Saved { stamp: saved, .. }) = send(&mut worker, save)? else {
+            return Err("fixture save unavailable".into());
+        };
+        let reopen = Command::Commit(saved, Leave::OnlyIfClean, Next::Reopen, retired.work(&worker));
+        let Event::Committed { next: Some(reopened), .. } = send(&mut worker, reopen)? else {
+            return Err("reopen unavailable".into());
+        };
         assert!(identity.upgrade().is_none());
+        assert_ne!(next, reopened);
+        let mut live = FrameWake::new(reopened);
+        let Receipt::Bound { token: owner, session: fresh, binding } =
+            frame(&mut worker, &mut live, Request::bind(reopened))?
+        else {
+            return Err("reopened renderer unavailable".into());
+        };
+        assert_eq!(owner, reopened);
+        assert!(!fresh.ptr_eq(&identity));
+        assert!(matches!(
+            frame(&mut worker, &mut live, retired.restore(reopened))?,
+            Receipt::Unstarted { reason: Refused::WrongSession, cancelled: None, .. }
+        ));
+        view.attach(Some(*binding)).map_err(detail)?;
+        view.resize(bounds(65.), 1.).map_err(detail)?.ok_or("reopened layout")?;
+        let task = view.begin().map_err(detail)?.ok_or("reopened frame")?;
+        let Receipt::Finished { token: owner, delivery } =
+            frame(&mut worker, &mut live, Request::draw(reopened, task))?
+        else {
+            return Err("reopened draw unavailable".into());
+        };
+        assert_eq!(owner, reopened);
+        assert_eq!(view.publish(delivery).map_err(detail)?, Completion::Accepted);
+        let stamp = review(&mut worker)?;
+        let final_receipt = retire_presentation(&mut view, &pool, reopened, &fresh).map_err(detail)?;
+        assert_eq!(final_receipt.work(&worker), HostWork::Settled);
+        let close = Command::Commit(stamp, Leave::OnlyIfClean, Next::Close, final_receipt.work(&worker));
+        assert!(matches!(send(&mut worker, close)?, Event::Committed { next: None, .. }));
+        assert!(fresh.upgrade().is_none());
+        assert_eq!(pool.in_use(), InUse { frames: 0, bytes: 0 });
         assert!(matches!(send(&mut worker, Command::Stop)?, Event::Stopped));
         let limit = Instant::now() + Duration::from_secs(5);
         while !worker.try_join().map_err(detail)? {
