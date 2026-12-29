@@ -46,6 +46,7 @@ import hex.vncvltvred.menrva.core.Adjustment
 import hex.vncvltvred.menrva.core.CanvasSession
 import hex.vncvltvred.menrva.core.SelectKind
 import hex.vncvltvred.menrva.core.SelectionDisplay
+import hex.vncvltvred.menrva.core.WandSource
 import hex.vncvltvred.menrva.core.TextAlignment
 import hex.vncvltvred.menrva.core.TextInfo
 import hex.vncvltvred.menrva.core.TransformAction
@@ -56,6 +57,7 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 
 /** The adjustments in the phone's four groups, each with its name. */
 val ADJUSTMENT_GROUPS: List<List<Pair<Adjustment, String>>> by localized { listOf(
@@ -249,16 +251,18 @@ fun SelectionSheet(vm: PocketViewModel, session: CanvasSession) {
         val feather = page == SelectionPage.Feather
         // leaving Feather (Back, the sheet pulled down or closed) makes its feathering one step
         DisposableEffect(page) { onDispose { if (feather) vm.featherDone() } }
-        ToolSheet(vm, true, { if (!it) page = SelectionPage.Tools }, SelectionPageSize.Tall) {
+        ToolSheet(vm, true, { if (!it) page = SelectionPage.Tools }, if (page == SelectionPage.Wand) 330.dp else SelectionPageSize.Tall) {
             if (feather) {
                 FeatherPage(vm.featherAmount, { vm.featherTo(it) }) { page = SelectionPage.Tools }
+            } else if (page == SelectionPage.Wand) {
+                WandOptionsPage(selecting) { page = SelectionPage.Tools }
             } else {
                 SavedSelectionsPage(vm.savedSelections, selected, { vm.saveSelection() }, { vm.loadSelection(it) }) { page = SelectionPage.Tools }
             }
         }
         return
     }
-    ToolSheet(vm, tall, { tall = it }) {
+    ToolSheet(vm, tall, { tall = it }, if (selecting.kind == SelectKind.AUTOMATIC) 310.dp else null) {
         Segmented(SELECT_KINDS.map { it.second }, SELECT_KINDS.indexOfFirst { it.first == selecting.kind }, stretched(if (tall) PocketSize.SegmentedTallWidth else PocketSize.SegmentedSmallWidth, LocalWidthExtra.current), if (tall) PocketSize.SegmentedTallHeight else PocketSize.SegmentedSmallHeight) {
             selecting.choose(SELECT_KINDS[it].first)
             vm.changed(lapse = false)
@@ -272,11 +276,35 @@ fun SelectionSheet(vm: PocketViewModel, session: CanvasSession) {
                 tool(PcIcons.ColorFill, true) { session.setSelectionDisplay(SelectionDisplay.COLOUR_FILL) },
                 tool(PcIcons.ClearSelection, selected || selecting.drawing) { selecting.clear(); vm.changed() },
             ), lit = if (selecting.removes) 1 else 0)
+            if (selecting.kind == SelectKind.AUTOMATIC) {
+                RowGroup { GroupRow(tr("Options"), onClick = { page = SelectionPage.Wand }) { Chevron() } }
+            }
             RowGroup {
                 GroupRow(tr("Feather"), enabled = selected, onClick = { vm.featherBegin(); page = SelectionPage.Feather }) { Chevron() }
             }
             RowGroup {
                 GroupRow(tr("Save & Load"), enabled = selected, onClick = { vm.refreshSavedSelections(); page = SelectionPage.Saved }) { Chevron() }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WandOptionsPage(selecting: PocketSelecting, onBack: () -> Unit) {
+    val colors = LocalPocketColors.current
+    SheetHeader(tr("Automatic"), onTitle = onBack) {
+        RoundButton(PcIcons.Tick, tr("Done"), onClick = onBack)
+    }
+    SliderRow(tr("Close gaps"), selecting.wandGap / 8f, if (selecting.wandGap == 0) tr("None") else "${selecting.wandGap} px") {
+        selecting.chooseWandGap((it * 8f).roundToInt())
+    }
+    SectionHeader(tr("Sample layer"))
+    RowGroup {
+        listOf(WandSource.AUTOMATIC to tr("Automatic"), WandSource.ACTIVE_LAYER to tr("Active layer"), WandSource.REFERENCE_LAYER to tr("Reference layer")).forEach { (source, label) ->
+            val available = source != WandSource.REFERENCE_LAYER || selecting.wandReferenceAvailable
+            GroupRow(label, enabled = available, onClick = { selecting.chooseWandSource(source) }) {
+                if (!available) Text(tr("None"), color = colors.rowText.copy(alpha = 0.4f), fontSize = 14.sp)
+                else if (selecting.wandSource == source) Icon(PcIcons.Tick, contentDescription = null, tint = colors.accent, modifier = Modifier.size(24.dp))
             }
         }
     }
@@ -354,7 +382,7 @@ fun TransformSheet(vm: PocketViewModel, session: CanvasSession) {
 }
 
 /** Selection's sheet shows its tools, or the Feather or Save & Load page. */
-enum class SelectionPage { Tools, Feather, Saved }
+enum class SelectionPage { Tools, Feather, Saved, Wand }
 
 /** Transform's sheet shows its tools, or the Snapping or Interpolation page. */
 enum class TransformPage { Tools, Snapping, Interpolation }

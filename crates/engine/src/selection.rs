@@ -277,6 +277,129 @@ fn threshold_cut(threshold: f32) -> u16 {
     (threshold.clamp(0.0, 1.0) * f32::from(APART_MOST)) as u16
 }
 
+/// Greatest virtual gap closed, in canvas pixels. No additional work or memory when zero.
+pub const MAX_WAND_GAP: u32 = 8;
+
+/// Grayscale closing (dilate, then erode) of the distance field, using a square window with
+/// `gap + 1` samples on each axis. Thresholding commutes with this min/max operation, so the
+/// same virtual closure can be reused as the threshold changes. Short gaps in color barriers
+/// close without writing to the original image; a large setting can also close narrow passages.
+fn close_gaps(apart: &mut [u16], w: usize, h: usize, gap: usize) -> Option<()> {
+    let mut scratch = Vec::new();
+    scratch.try_reserve_exact(apart.len()).ok()?;
+    scratch.resize(apart.len(), 0);
+    let window = gap + 1;
+    // Forward max, backward min: the opposite anchors keep even-sized windows aligned.
+    local_extreme(apart, &mut scratch, w, h, window, false, true, true);
+    local_extreme(&scratch, apart, w, h, window, true, true, true);
+    local_extreme(apart, &mut scratch, w, h, window, true, false, false);
+    local_extreme(&scratch, apart, w, h, window, false, false, false);
+    Some(())
+}
+
+/// A bounded separable min/max pass. The maximum radius is eight; contiguous row slices
+/// make the short reductions vectorizable and avoid strided column reads. Existing engine
+/// row-band scheduling shares the work across its admitted cores.
+fn local_extreme(
+    source: &[u16],
+    target: &mut [u16],
+    w: usize,
+    h: usize,
+    window: usize,
+    vertical: bool,
+    forward: bool,
+    maximum: bool,
+) {
+    fn reduce(target: &mut [u16], source: &[u16], maximum: bool) {
+        if maximum {
+            for (a, &b) in target.iter_mut().zip(source) {
+                *a = (*a).max(b);
+            }
+        } else {
+            for (a, &b) in target.iter_mut().zip(source) {
+                *a = (*a).min(b);
+            }
+        }
+    }
+    by_bands(target, w, |first, rows| {
+        for (offset, row) in rows.chunks_exact_mut(w).enumerate() {
+            let y = first + offset;
+            let input = &source[y * w..(y + 1) * w];
+            row.copy_from_slice(input);
+            if vertical {
+                let limit = if forward { h - 1 - y } else { y };
+                for shift in 1..=limit.min(window - 1) {
+                    let yy = if forward { y + shift } else { y - shift };
+                    reduce(row, &source[yy * w..(yy + 1) * w], maximum);
+                }
+            } else {
+                for shift in 1..=(w - 1).min(window - 1) {
+                    if forward {
+                        reduce(&mut row[..w - shift], &input[shift..], maximum);
+                    } else {
+                        reduce(&mut row[shift..], &input[..w - shift], maximum);
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod wand_closure_tests {
+    use super::*;
+
+    #[test]
+    fn malformed_or_overflowing_dimensions_are_rejected() {
+        assert!(ColourFlood::with_gap(u32::MAX, u32::MAX, &[], (0, 0), 8).is_none());
+        assert!(ColourFlood::with_gap(9, 9, &[0; 12], (0, 0), 1).is_none());
+        assert!(ColourFlood::with_gap(0, 9, &[], (0, 0), 1).is_none());
+    }
+
+    #[test]
+    fn virtual_closure_matches_direct_two_dimensional_oracle() {
+        let mut rng = 0x83ae_976fu32;
+        for h in 1..=11 {
+            for w in 1..=12 {
+                let original = (0..w * h)
+                    .map(|_| {
+                        rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                        (rng >> 24) as u16
+                    })
+                    .collect::<Vec<_>>();
+                for gap in 1..=MAX_WAND_GAP as usize {
+                    let mut dilated = vec![0; w * h];
+                    let mut expected = vec![0; w * h];
+                    for y in 0..h {
+                        for x in 0..w {
+                            for yy in y..=(y + gap).min(h - 1) {
+                                for xx in x..=(x + gap).min(w - 1) {
+                                    dilated[y * w + x] = dilated[y * w + x].max(original[yy * w + xx]);
+                                }
+                            }
+                        }
+                    }
+                    for y in 0..h {
+                        for x in 0..w {
+                            let mut minimum = u16::MAX;
+                            for yy in y.saturating_sub(gap)..=y {
+                                for xx in x.saturating_sub(gap)..=x {
+                                    minimum = minimum.min(dilated[yy * w + xx]);
+                                }
+                            }
+                            expected[y * w + x] = minimum;
+                        }
+                    }
+                    let mut actual = original.clone();
+                    close_gaps(&mut actual, w, h, gap).unwrap();
+                    assert_eq!(actual, expected, "{w}x{h}, gap {gap}");
+                    assert!(actual.iter().zip(&original).all(|(a, b)| a >= b));
+                }
+            }
+        }
+    }
+}
+
 /// An automatic selection's measure of a layer from a seed, kept while its threshold is dragged:
 /// each pixel's colour difference from the seed's (see [`channels_apart`]), and, once worked out
 /// on a thread of its own, each pixel's reach (the least difference at which the selection gets to
@@ -293,21 +416,37 @@ impl ColourFlood {
     /// `pixels` (premultiplied RGBA8, `width` x `height`) measured from the pixel at `seed`; None
     /// when the seed is off the picture.
     pub fn new(width: u32, height: u32, pixels: &[u8], seed: (u32, u32)) -> Option<ColourFlood> {
+        Self::with_gap(width, height, pixels, seed, 0)
+    }
+
+    /// A wand with optional closing of narrow gaps in its comparison field. The closure is
+    /// computed once, before threshold dragging, so every threshold uses the same virtual barriers.
+    /// The original pixels are never changed. Zero preserves the original flood exactly.
+    pub fn with_gap(width: u32, height: u32, pixels: &[u8], seed: (u32, u32), gap: u32) -> Option<ColourFlood> {
         let (w, h) = (width as usize, height as usize);
         let (sx, sy) = (seed.0 as usize, seed.1 as usize);
-        if sx >= w || sy >= h || pixels.len() < w * h * 4 {
+        let count = w.checked_mul(h)?;
+        if sx >= w || sy >= h || pixels.len() < count.checked_mul(4)? {
             return None;
         }
         let i = (sy * w + sx) * 4;
         let target: [u8; 4] = pixels.get(i..i + 4)?.try_into().ok()?;
         // each worked out once, in bands side by side
         let colours = pixels.as_chunks::<4>().0;
-        let mut apart = vec![0u16; w * h];
+        let mut apart = Vec::new();
+        apart.try_reserve_exact(count).ok()?;
+        apart.resize(count, 0u16);
         by_bands(&mut apart, w, |first, rows| {
             for (n, p) in rows.iter_mut().zip(colours.iter().skip(first * w)) {
                 *n = channels_apart(p, &target);
             }
         });
+        let gap = gap.min(MAX_WAND_GAP) as usize;
+        if gap != 0 {
+            close_gaps(&mut apart, w, h, gap)?;
+            // Even a narrow region the artist explicitly tapped must remain reachable from its seed.
+            apart[sy * w + sx] = 0;
+        }
         Some(ColourFlood { width, height, seed, apart: Arc::new(apart), reach: Arc::new(OnceLock::new()) })
     }
 
@@ -1069,6 +1208,57 @@ mod tests {
         let all = Mask::by_colour(6, 1, &px, (0, 0), 1.0);
         assert!(all.data.iter().all(|&v| v == 255));
         assert!(Mask::by_colour(6, 1, &px, (9, 0), 0.5).is_empty());
+    }
+
+    #[test]
+    fn optional_gap_closing_seals_a_short_open_or_faint_boundary_without_changing_pixels() {
+        let side = 9u32;
+        let ring = |opening: usize, alpha: u8| {
+            let mut pixels = vec![0u8; (side * side * 4) as usize];
+            for y in 2..=6 {
+                for x in 2..=6 {
+                    if x == 2 || x == 6 || y == 2 || y == 6 {
+                        pixels[((y * side + x) * 4 + 3) as usize] = 255;
+                    }
+                }
+            }
+            for x in 3..3 + opening {
+                pixels[(2 * side as usize + x) * 4 + 3] = alpha;
+            }
+            pixels
+        };
+        let seed = (4, 4);
+        for alpha in [0, 96] {
+            let pixels = ring(1, alpha);
+            let before = pixels.clone();
+            let plain = ColourFlood::new(side, side, &pixels, seed).unwrap();
+            assert_eq!(plain.mask(0.5).data[0], 255);
+            let closed = ColourFlood::with_gap(side, side, &pixels, seed, 1).unwrap();
+            for threshold in [0.4, 0.5, 0.9] {
+                let mask = closed.mask(threshold);
+                assert_eq!(mask.data[0], 0);
+                assert_eq!(mask.data.iter().filter(|&&v| v == 255).count(), 9);
+            }
+            assert_eq!(pixels, before);
+        }
+        let pixels = ring(2, 0);
+        assert_eq!(ColourFlood::with_gap(side, side, &pixels, seed, 1).unwrap().mask(0.5).data[0], 255);
+        assert_eq!(ColourFlood::with_gap(side, side, &pixels, seed, 2).unwrap().mask(0.5).data[0], 0);
+        let intact = ring(0, 0);
+        assert_eq!(
+            ColourFlood::with_gap(side, side, &intact, seed, 1).unwrap().mask(0.5),
+            Mask::by_colour(side, side, &intact, seed, 0.5)
+        );
+        assert_eq!(
+            ColourFlood::with_gap(side, side, &pixels, seed, 0).unwrap().mask(0.5),
+            Mask::by_colour(side, side, &pixels, seed, 0.5)
+        );
+        let empty = vec![0u8; (side * side * 4) as usize];
+        assert!(ColourFlood::with_gap(side, side, &empty, seed, 8).unwrap().mask(0.0).data.iter().all(|&v| v == 255));
+        assert_eq!(
+            ColourFlood::with_gap(side, side, &pixels, seed, u32::MAX).unwrap().mask(0.5),
+            ColourFlood::with_gap(side, side, &pixels, seed, MAX_WAND_GAP).unwrap().mask(0.5)
+        );
     }
 
     /// #480: a ring of black ink at more than half cover all round (grainy: 140 to 255, as a firm

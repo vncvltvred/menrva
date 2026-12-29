@@ -1,4 +1,7 @@
 pub(super) const MESSAGES: &super::Messages = &[
+    ("Close gaps", "Boşlukları kapat"),
+    ("Sample layer", "Örnekleme katmanı"),
+    ("Active layer", "Etkin katman"),
     (
         "Community plugins are off. Turn off Restricted mode to use them.",
         "Topluluk eklentileri kapalı. Kullanmak için kısıtlı modu kapatın.",

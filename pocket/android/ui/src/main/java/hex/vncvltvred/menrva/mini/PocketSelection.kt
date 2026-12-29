@@ -12,6 +12,7 @@ import hex.vncvltvred.menrva.core.SelectKind
 import hex.vncvltvred.menrva.core.SelectTouch
 import hex.vncvltvred.menrva.core.SelectionDisplay
 import hex.vncvltvred.menrva.core.SelectionJoin
+import hex.vncvltvred.menrva.core.WandSource
 import hex.vncvltvred.menrva.core.TouchCommand
 import hex.vncvltvred.menrva.ui.SelectionMarks
 import hex.vncvltvred.menrva.ui.SelectionMarksOver
@@ -84,9 +85,33 @@ class PocketSelecting(
     /** A freehand path is open (drawn or tapped out, not closed yet). */
     val drawing by derivedStateOf { path.isNotEmpty() }
 
+    var wandGap by mutableStateOf(0)
+        private set
+    var wandSource by mutableStateOf(WandSource.AUTOMATIC)
+        private set
+    val wandReferenceAvailable: Boolean get() = session?.wandHasReference() == true
+
+    fun chooseWandGap(gap: Int) {
+        val s = session ?: return
+        wandGap = gap.coerceIn(0, 8)
+        s.setWandOptions(wandSource, wandGap.toUInt())
+        touchEnded()
+        refresh()
+    }
+
+    fun chooseWandSource(source: WandSource) {
+        val s = session ?: return
+        if (source == WandSource.REFERENCE_LAYER && !wandReferenceAvailable) return
+        wandSource = source
+        s.setWandOptions(wandSource, wandGap.toUInt())
+        touchEnded()
+        refresh()
+    }
+
     /** The tool opens on [s]: Freehand, adding. */
     fun begin(s: CanvasSessionInterface) {
         session = s
+        s.setWandOptions(wandSource, wandGap.toUInt())
         open = true
         look(s)
         refresh()

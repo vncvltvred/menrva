@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use egui::{
     Align2, Color32, Id, LayerId, Order, Pos2, Rect, Sense, Shape, Stroke, TextureHandle, TextureOptions, pos2, vec2,
 };
-use menrva_core::{CanvasSession, SelectKind, SelectTouch, SelectionDisplay, SelectionJoin};
+use menrva_core::{CanvasSession, SelectKind, SelectTouch, SelectionDisplay, SelectionJoin, WandSource};
 
 use crate::icons;
 use crate::look::{Look, Themed, Weight, argb, text};
@@ -37,6 +37,7 @@ enum Popup {
     None,
     Feather,
     Saved,
+    Wand,
 }
 
 pub struct Selection {
@@ -46,6 +47,8 @@ pub struct Selection {
     removes: bool,
     /// The colour selection's threshold, kept from one to the next; while slid, where and how far.
     threshold: f32,
+    wand_source: WandSource,
+    wand_gap: u32,
     sliding: Option<(Pos2, f32)>,
     /// A rectangle or ellipse being dragged out (window pixels).
     drag: Option<(Pos2, Pos2)>,
@@ -86,6 +89,8 @@ impl Default for Selection {
             kind: SelectKind::Freehand,
             removes: false,
             threshold: 0.5,
+            wand_source: WandSource::Automatic,
+            wand_gap: 0,
             sliding: None,
             drag: None,
             has: false,
@@ -131,6 +136,7 @@ impl Selection {
     /// The touches select as the tool is set: selecting by colour always adds, and so does anything
     /// with nothing selected yet.
     fn touches(&self, session: &CanvasSession) {
+        session.set_wand_options(self.wand_source, self.wand_gap);
         session.set_touch_selecting(Some(SelectTouch {
             kind: self.kind,
             join: self.join(),
@@ -269,7 +275,13 @@ impl Selection {
             .collect();
         let mut buttons = vec![
             Button::new(&icons::SELECT_ADD, tr("Add"), 44.0).active(!removable || !self.removes),
-            Button::new(&icons::SELECT_REMOVE, tr("Remove"), 44.0).active(removable && self.removes).enabled(removable),
+            if joins {
+                Button::new(&icons::SELECT_REMOVE, tr("Remove"), 44.0)
+                    .active(removable && self.removes)
+                    .enabled(removable)
+            } else {
+                Button::new(&icons::GEAR, tr("Options"), 44.0).active(self.popup == Popup::Wand)
+            },
             Button::new(&icons::INVERT, tr("Invert"), 44.0).enabled(has),
             Button::new(&icons::SELECT_COPY_PASTE, tr("Copy & Paste"), 44.0).enabled(has || drawing),
             Button::new(&icons::FEATHER, tr("Feather"), 44.0)
@@ -291,10 +303,14 @@ impl Selection {
             Some(Tapped::Segment(k)) => {
                 session.close_freehand();
                 self.kind = KINDS.get(k).copied().unwrap_or(SelectKind::Freehand);
+                if self.kind != SelectKind::Automatic && self.popup == Popup::Wand {
+                    self.set_popup(session, Popup::None);
+                }
                 self.touches(session);
                 self.changed(session);
             }
             Some(Tapped::Button(0)) => self.choose_removes(session, false),
+            Some(Tapped::Button(1)) if self.kind == SelectKind::Automatic => self.open_popup(ctx, session, Popup::Wand),
             Some(Tapped::Button(1)) => self.choose_removes(session, true),
             Some(Tapped::Button(2)) => {
                 session.select_invert();
@@ -372,10 +388,18 @@ impl Selection {
         if self.popup == Popup::None {
             return;
         }
-        let index = if self.popup == Popup::Feather { 4 } else { 5 };
+        let index = match self.popup {
+            Popup::Wand => 1,
+            Popup::Feather => 4,
+            _ => 5,
+        };
         let (tip_x, tip_y) = button_tip(ctx, BUTTON_ROOMY, index, 8);
-        let width = if self.popup == Popup::Feather { FEATHER_WIDTH } else { MENU_WIDTH };
-        let height = if self.popup == Popup::Feather { 40.0 + 4.0 + 59.0 + 16.0 } else { 40.0 + 8.0 + 172.0 } + 20.0;
+        let width = if matches!(self.popup, Popup::Feather | Popup::Wand) { FEATHER_WIDTH } else { MENU_WIDTH };
+        let height = match self.popup {
+            Popup::Wand => 270.0,
+            Popup::Feather => 119.0,
+            _ => 220.0,
+        } + 20.0;
         let screen = ctx.content_rect();
         let left = crate::panel::within(tip_x - width / 2.0, screen.left(), screen.right() - width);
         let rect = Rect::from_min_size(pos2(left, tip_y - MENU_ARROW - height), vec2(width, height));
@@ -399,6 +423,81 @@ impl Selection {
                 // let go, the line where the selection fades out goes
                 if let_go {
                     session.select_feather_let_go();
+                }
+                return;
+            }
+            if self.popup == Popup::Wand {
+                menu_title(ui, inner, tr("Automatic"));
+                let group = Rect::from_min_size(pos2(inner.left(), inner.top() + 44.0), vec2(inner.width(), 75.0));
+                ui.painter().rect_filled(group, 13, argb(MENU_GROUP));
+                let row = Rect::from_min_size(group.min + vec2(0.0, 8.0), vec2(group.width(), 59.0));
+                let shown = if self.wand_gap == 0 { tr("None").to_owned() } else { format!("{} px", self.wand_gap) };
+                let (value, _) = menu_slider_let_go(ui, row, tr("Close gaps"), self.wand_gap as f32 / 8.0, &shown);
+                if let Some(v) = value {
+                    self.wand_gap = (v * 8.0).round() as u32;
+                    self.sliding = None;
+                    self.touches(session);
+                    self.changed(session);
+                }
+                let at = pos2(inner.left() + 12.0, group.bottom() + 17.0);
+                text(ui.painter(), at, Align2::LEFT_CENTER, tr("Sample layer"), 16.0, Weight::Regular, argb(MENU_TEXT));
+                let has_reference = session.wand_has_reference();
+                for (i, (source, label)) in [
+                    (WandSource::Automatic, tr("Automatic")),
+                    (WandSource::ActiveLayer, tr("Active layer")),
+                    (WandSource::ReferenceLayer, tr("Reference layer")),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let row = Rect::from_min_size(
+                        pos2(inner.left(), group.bottom() + 32.0 + 36.0 * i as f32),
+                        vec2(inner.width(), 35.0),
+                    );
+                    let chosen = self.wand_source == source;
+                    let available = source != WandSource::ReferenceLayer || has_reference;
+                    let ink = if !available {
+                        Color32::GRAY
+                    } else if chosen {
+                        Color32::WHITE
+                    } else {
+                        argb(MENU_TEXT)
+                    };
+                    ui.painter().rect_filled(
+                        row,
+                        8,
+                        if chosen && available { argb(crate::look::pc::ACCENT) } else { argb(MENU_GROUP) },
+                    );
+                    text(
+                        ui.painter(),
+                        pos2(row.left() + 11.0, row.center().y),
+                        Align2::LEFT_CENTER,
+                        label,
+                        15.0,
+                        Weight::Regular,
+                        ink,
+                    );
+                    if !available {
+                        text(
+                            ui.painter(),
+                            pos2(row.right() - 11.0, row.center().y),
+                            Align2::RIGHT_CENTER,
+                            tr("None"),
+                            13.0,
+                            Weight::Regular,
+                            ink,
+                        );
+                    } else if chosen {
+                        look.icon(ui, &icons::TICK, pos2(row.right() - 20.0, row.center().y), 24.0, ink);
+                    }
+                    if available
+                        && ui.interact(row, ui.scope_id().with((Popup::Wand as u8, i)), Sense::click()).clicked()
+                    {
+                        self.wand_source = source;
+                        self.sliding = None;
+                        self.touches(session);
+                        self.changed(session);
+                    }
                 }
                 return;
             }

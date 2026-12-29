@@ -1,4 +1,7 @@
 pub(super) const MESSAGES: &super::Messages = &[
+    ("Close gaps", "Fermer les espaces"),
+    ("Sample layer", "Calque échantillonné"),
+    ("Active layer", "Calque actif"),
     (
         "Community plugins are off. Turn off Restricted mode to use them.",
         "Les plugins de la communauté sont désactivés. Désactivez le mode restreint pour les utiliser.",

@@ -7648,9 +7648,25 @@ fn an_automatic_selection_reads_the_reference_layer_as_colordrop_does() {
     };
     assert!(selected(50, 50) && selected(60, 45));
     assert!(!selected(5, 5) && !selected(95, 50), "outside the ring left out");
-    // with no reference, the current layer: all of the empty layer
+    // An active-layer override ignores a designated reference.
+    s.select_none();
+    s.set_wand_options(crate::WandSource::ActiveLayer, 0);
+    s.select_by_colour(50.0, 50.0, 0.2, SelectionJoin::Add, false);
+    assert!(selected(50, 50) && selected(5, 5));
+    s.select_none();
+    s.set_wand_options(crate::WandSource::ReferenceLayer, 0);
+    s.select_by_colour(50.0, 50.0, 0.2, SelectionJoin::Add, false);
+    assert!(selected(50, 50) && !selected(5, 5));
+    // An explicit missing reference must not select the empty active layer.
     s.select_none();
     assert!(s.set_layer_reference(bottom, false));
+    assert!(!s.wand_has_reference());
+    s.select_by_colour(50.0, 50.0, 0.2, SelectionJoin::Add, false);
+    assert!(!s.has_selection());
+    s.set_wand_options(crate::WandSource::Automatic, u32::MAX);
+    assert_eq!(s.wand_options().gap, menrva_engine::selection::MAX_WAND_GAP);
+    // With no reference, automatic mode selects the current layer.
+    s.set_wand_options(crate::WandSource::Automatic, 0);
     s.select_by_colour(50.0, 50.0, 0.2, SelectionJoin::Add, false);
     assert!(selected(50, 50) && selected(5, 5));
 }

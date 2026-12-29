@@ -47,6 +47,7 @@ import hex.vncvltvred.menrva.canvas.CanvasViewModel
 import hex.vncvltvred.menrva.canvas.SelectionKind
 import hex.vncvltvred.menrva.canvas.SelectionPopup
 import hex.vncvltvred.menrva.canvas.toScreen
+import hex.vncvltvred.menrva.core.WandSource
 import kotlin.math.roundToInt
 
 /** The selection toolbar's buttons with room for all of it (landscape), its widest icon, and its ways' pill. */
@@ -90,7 +91,11 @@ fun SelectionToolbar(vm: CanvasViewModel, screenWidth: Dp, modifier: Modifier = 
         ToolbarButton(PcIcons.SelectAdd, tr("Add"), active = !removable || !vm.selectionRemoves, width = w, iconSize = 44.dp) {
             if (joins) vm.chooseSelectionRemoves(false)
         }
-        ToolbarButton(PcIcons.SelectRemove, tr("Remove"), active = removable && vm.selectionRemoves, enabled = removable, width = w, iconSize = 44.dp) { vm.chooseSelectionRemoves(true) }
+        if (joins) {
+            ToolbarButton(PcIcons.SelectRemove, tr("Remove"), active = removable && vm.selectionRemoves, enabled = removable, width = w, iconSize = 44.dp) { vm.chooseSelectionRemoves(true) }
+        } else {
+            ToolbarButton(PcIcons.Gear, tr("Options"), active = vm.selectionPopup == SelectionPopup.WAND, width = w, iconSize = 44.dp) { vm.openSelectionPopup(SelectionPopup.WAND) }
+        }
         ToolbarButton(PcIcons.Invert, tr("Invert"), enabled = has, width = w, iconSize = 44.dp) { vm.invertSelection() }
         ToolbarButton(PcIcons.SelectCopyPaste, tr("Copy & Paste"), enabled = has || drawing, width = w, iconSize = 44.dp, labelSize = long) { vm.copySelectionToLayer() }
         ToolbarButton(PcIcons.Feather, tr("Feather"), active = vm.selectionPopup == SelectionPopup.FEATHER, enabled = has || drawing, width = w, iconSize = 44.dp) {
@@ -111,9 +116,10 @@ fun SelectionToolbar(vm: CanvasViewModel, screenWidth: Dp, modifier: Modifier = 
 fun SelectionPopover(vm: CanvasViewModel, screenWidth: Dp, screenHeight: Dp) {
     val popup = vm.selectionPopup
     if (popup == SelectionPopup.NONE) return
-    val width = if (popup == SelectionPopup.FEATHER) FeatherWidth else MenuWidth
+    val width = minOf(if (popup == SelectionPopup.SAVED) MenuWidth else FeatherWidth, screenWidth)
     val layout = toolbarLayout(screenWidth, 8, SelectionButtonRoomy, SelectionIcon, SelectionPill)
-    val centre = toolbarButtonCentre(screenWidth, layout, if (popup == SelectionPopup.FEATHER) 4 else 5, 8)
+    val index = when (popup) { SelectionPopup.WAND -> 1; SelectionPopup.FEATHER -> 4; else -> 5 }
+    val centre = toolbarButtonCentre(screenWidth, layout, index, 8)
     val left = (centre - width / 2).coerceIn(0.dp, screenWidth - width)
     MenuPopover(centre - left, left, toolbarButtonsTop(screenHeight), width) {
         when (popup) {
@@ -126,7 +132,35 @@ fun SelectionPopover(vm: CanvasViewModel, screenWidth: Dp, screenHeight: Dp) {
                 }
             }
             SelectionPopup.SAVED -> SavedSelections(vm)
+            SelectionPopup.WAND -> WandOptionsMenu(vm)
             SelectionPopup.NONE -> Unit
+        }
+    }
+}
+
+@Composable
+private fun WandOptionsMenu(vm: CanvasViewModel) {
+    MenuTitle(tr("Automatic"))
+    Spacer(Modifier.height(4.dp))
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(MenuGroupCorner)).background(MenuGroup).padding(vertical = 8.dp)) {
+        SliderRow(tr("Close gaps"), vm.wandGap / 8f, if (vm.wandGap == 0) tr("None") else "${vm.wandGap} px", onEnd = {}) {
+            vm.chooseWandGap((it * 8).roundToInt())
+        }
+    }
+    Spacer(Modifier.height(8.dp))
+    MenuLabel(tr("Sample layer"), modifier = Modifier.padding(horizontal = 12.dp))
+    Spacer(Modifier.height(4.dp))
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(MenuGroupCorner)).background(MenuGroup)) {
+        val choices = listOf(WandSource.AUTOMATIC to tr("Automatic"), WandSource.ACTIVE_LAYER to tr("Active layer"), WandSource.REFERENCE_LAYER to tr("Reference layer"))
+        choices.forEach { (source, label) ->
+            val available = source != WandSource.REFERENCE_LAYER || vm.wandReferenceAvailable
+            val selected = source == vm.wandSource && available
+            Row(Modifier.fillMaxWidth().height(38.dp).background(if (selected) Pc.Accent else Color.Transparent)
+                .then(if (available) Modifier.tap { vm.chooseWandSource(source) } else Modifier).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                MenuLabel(label, if (selected) Color.White else if (available) MenuText else MenuText.copy(alpha = 0.45f), Modifier.weight(1f))
+                if (!available) MenuLabel(tr("None"), MenuText.copy(alpha = 0.45f))
+                else if (selected) Icon(PcIcons.MenuTick, contentDescription = null, tint = Color.White, modifier = Modifier.size(24.dp))
+            }
         }
     }
 }

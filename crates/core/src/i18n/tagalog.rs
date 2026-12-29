@@ -1,4 +1,7 @@
 pub(super) const MESSAGES: &super::Messages = &[
+    ("Close gaps", "Isara ang mga puwang"),
+    ("Sample layer", "Layer na pagsasampolan"),
+    ("Active layer", "Aktibong layer"),
     (
         "Community plugins are off. Turn off Restricted mode to use them.",
         "Naka-off ang mga plugin ng komunidad. I-off ang Limitadong mode para magamit ang mga ito.",

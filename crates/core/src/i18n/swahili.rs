@@ -1,4 +1,7 @@
 pub(super) const MESSAGES: &super::Messages = &[
+    ("Close gaps", "Funga mapengo"),
+    ("Sample layer", "Tabaka la sampuli"),
+    ("Active layer", "Tabaka amilifu"),
     (
         "Community plugins are off. Turn off Restricted mode to use them.",
         "Programu jalizi za jumuiya zimezimwa. Zima hali yenye vizuizi ili uzitumie.",

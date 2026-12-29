@@ -1,4 +1,7 @@
 pub(super) const MESSAGES: &super::Messages = &[
+    ("Close gaps", "ফাঁক বন্ধ করুন"),
+    ("Sample layer", "নমুনা স্তর"),
+    ("Active layer", "সক্রিয় স্তর"),
     (
         "Community plugins are off. Turn off Restricted mode to use them.",
         "কমিউনিটি প্লাগইন বন্ধ আছে। এগুলি ব্যবহার করতে সীমিত মোড নিষ্ক্রিয় করুন।",

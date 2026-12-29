@@ -79,6 +79,32 @@ pub(crate) struct SavedSelectionStep {
 /// oldest payload goes, its exact native history boundary goes too.
 const MOST_SAVED_SELECTION_STEPS: usize = 64;
 
+/// The source pixels read by Automatic selection. Automatic preserves the legacy choice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, uniffi::Enum)]
+pub enum WandSource {
+    #[default]
+    Automatic,
+    ActiveLayer,
+    ReferenceLayer,
+}
+
+impl WandSource {
+    fn layer(self, current: LayerId, reference: Option<LayerId>) -> Option<LayerId> {
+        match self {
+            Self::Automatic => Some(reference.unwrap_or(current)),
+            Self::ActiveLayer => Some(current),
+            Self::ReferenceLayer => reference,
+        }
+    }
+}
+
+/// Optional wand controls; gap size is measured in canvas pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, uniffi::Record)]
+pub struct WandOptions {
+    pub source: WandSource,
+    pub gap: u32,
+}
+
 /// While a colour selection's threshold is dragged: the layer it goes by (the current one, or
 /// the reference layer when another is it), read once as the drag began at the artwork's
 /// `revision` then, and measured from where it began.
@@ -504,6 +530,28 @@ impl CanvasSession {
         self.select_window_polygon(&window, join, crate::message!("close selection"), true);
     }
 
+    /// Sets Automatic selection's non-destructive controls; a previous unfinished preview must
+    /// not survive a change of sampling or closure. Reapplying identical options is a no-op.
+    pub fn set_wand_options(&self, source: WandSource, gap: u32) {
+        let mut st = self.shared.lock();
+        let options = WandOptions { source, gap: gap.min(menrva_engine::selection::MAX_WAND_GAP) };
+        if st.wand_options != options {
+            st.wand_options = options;
+            if st.take_back_colour_drag() {
+                self.shared.frame(&mut st);
+            }
+        }
+    }
+
+    pub fn wand_options(&self) -> WandOptions {
+        self.shared.lock().wand_options
+    }
+
+    /// False when the explicit Reference Layer choice has no designated reference to sample.
+    pub fn wand_has_reference(&self) -> bool {
+        self.shared.lock().doc.reference().is_some()
+    }
+
     /// Selects by colour: the pixels of the current layer (or of the reference layer, when another
     /// layer is it, as ColorDrop reads) joined to window point (`x`, `y`) whose colour is within
     /// `threshold` (0..1) of its colour join the selection. While `live` (the
@@ -514,7 +562,14 @@ impl CanvasSession {
         let Some(seed) = st.window_texel(x, y) else { return };
         let (w, h) = (st.doc.width(), st.doc.height());
         let current = st.doc.current();
-        let layer = st.doc.reference().filter(|&r| r != current).unwrap_or(current);
+        let options = st.wand_options;
+        let Some(layer) = options.source.layer(current, st.doc.reference()) else {
+            // An explicitly requested reference must not silently become the active layer.
+            if st.take_back_colour_drag() {
+                self.shared.frame(st);
+            }
+            return;
+        };
         // the layer is read and measured from the seed once for the whole drag: kept while it is
         // still the layer to go by and nothing has changed since
         let (pixels, flood) = match st.colour_source.take() {
@@ -534,12 +589,15 @@ impl CanvasSession {
             }
         };
         let Some(flood) = flood.or_else(|| {
-            let flood = ColourFlood::new(w, h, &pixels, seed)?;
+            let flood = ColourFlood::with_gap(w, h, &pixels, seed, options.gap)?;
             if live {
                 flood.work_out_reach();
             }
             Some(flood)
         }) else {
+            if st.take_back_colour_drag() {
+                self.shared.frame(st);
+            }
             return;
         };
         let shape = flood.mask(threshold);

@@ -1,4 +1,7 @@
 pub(super) const MESSAGES: &super::Messages = &[
+    ("Close gaps", "ఖాళీలను మూసివేయి"),
+    ("Sample layer", "నమూనా లేయర్"),
+    ("Active layer", "సక్రియ లేయర్"),
     (
         "Community plugins are off. Turn off Restricted mode to use them.",
         "కమ్యూనిటీ ప్లగిన్‌లు ఆఫ్‌లో ఉన్నాయి. వాటిని వాడాలంటే పరిమిత మోడ్‌ను ఆఫ్ చేయండి.",

@@ -45,7 +45,7 @@ enum SelectionKind: String, CaseIterable {
 
 /// A popover over the selection toolbar.
 enum SelectionPopup {
-    case none, feather, saved
+    case none, feather, saved, wand
 }
 
 /// The selection tool's state: the core keeps the selection, this what the tool shows of it.
@@ -78,6 +78,28 @@ final class SelectionTool {
     private(set) var thresholdDrag: (at: CGPoint, threshold: Float)?
     /// Where a colour selection's threshold starts.
     private(set) var threshold: Float
+    private(set) var wandGap: UInt32 = 0
+    private(set) var wandSource: WandSource = .automatic
+    var wandReferenceAvailable: Bool { model.session.wandHasReference() }
+
+    func chooseWandGap(_ gap: UInt32) {
+        guard wandGap != min(gap, 8) else { return }
+        thresholdDrag = nil
+        wandGap = min(gap, 8)
+        UserDefaults.standard.set(Int(wandGap), forKey: "wandGap")
+        model.session.setWandOptions(source: wandSource, gap: wandGap)
+        changed()
+    }
+
+    func chooseWandSource(_ source: WandSource) {
+        guard source != .referenceLayer || wandReferenceAvailable else { return }
+        guard wandSource != source else { return }
+        thresholdDrag = nil
+        wandSource = source
+        UserDefaults.standard.set(source == .automatic ? 0 : source == .activeLayer ? 1 : 2, forKey: "wandSource")
+        model.session.setWandOptions(source: wandSource, gap: wandGap)
+        changed()
+    }
     /// While the tool is open on a plugin's layer: the box round the strokes the selection takes
     /// (four corners, x then y, canvas pixels), else empty.
     private(set) var takenBox: [Float] = []
@@ -96,6 +118,12 @@ final class SelectionTool {
         kind = d.string(forKey: Self.kindKey).flatMap(SelectionKind.init(rawValue:)) ?? .freehand
         threshold = d.object(forKey: Self.thresholdKey) as? Float ?? 0.5
         colorFill = d.bool(forKey: Self.colorFillKey)
+        wandGap = UInt32(clamping: max(0, min(8, d.integer(forKey: "wandGap"))))
+        switch d.integer(forKey: "wandSource") {
+        case 1: wandSource = .activeLayer
+        case 2: wandSource = .referenceLayer
+        default: wandSource = .automatic
+        }
     }
 
     /// Each time the tool opens, shapes add to the selection.
@@ -118,6 +146,7 @@ final class SelectionTool {
         // the freehand shapes waiting (an open path closed first) are settled as they joined
         settleShapes()
         kind = next
+        if kind != .automatic, popup == .wand { setPopup(.none) }
         UserDefaults.standard.set(next.rawValue, forKey: Self.kindKey)
         showLook()
     }
@@ -337,6 +366,7 @@ final class SelectionTool {
     /// Bands over what is not selected, except while selecting by colour, which tints what is, and
     /// with Color Fill on in the selection tool, which covers it with the colour.
     func showLook() {
+        if model.selecting { model.session.setWandOptions(source: wandSource, gap: wandGap) }
         let display: SelectionDisplay
         if model.selecting, colorFill {
             display = .colourFill
@@ -396,8 +426,10 @@ struct SelectionToolbar: View {
                     tool.chooseRemoves(false)
                 }
             }
-            ToolbarButton(icon: PcIcons.selectRemove, label: tr("Remove"), active: removable && tool.removes, enabled: removable, width: w, iconSize: 44) {
-                tool.chooseRemoves(true)
+            if joins {
+                ToolbarButton(icon: PcIcons.selectRemove, label: tr("Remove"), active: removable && tool.removes, enabled: removable, width: w, iconSize: 44) { tool.chooseRemoves(true) }
+            } else {
+                ToolbarButton(icon: PcIcons.gear, label: tr("Options"), active: tool.popup == .wand, width: w, iconSize: 44) { tool.openPopup(.wand) }
             }
             ToolbarButton(icon: PcIcons.invert, label: tr("Invert"), enabled: has, width: w, iconSize: 44) { tool.invert() }
             ToolbarButton(icon: PcIcons.selectCopyPaste, label: tr("Copy & Paste"), enabled: has || drawing, width: w, iconSize: 44) {
@@ -429,9 +461,10 @@ struct SelectionPopover: View {
     var body: some View {
         let tool = model.selection
         if tool.popup != .none {
-            let width = tool.popup == .feather ? featherWidth : toolbarMenuWidth
+            let width = min(tool.popup == .saved ? toolbarMenuWidth : featherWidth, screen.width)
             let layout = ToolbarLayout(screenWidth: screen.width, count: 8, roomy: buttonRoomy, narrow: buttonNarrow)
-            let centre = layout.buttonCentre(tool.popup == .feather ? 4 : 5, screenWidth: screen.width)
+            let index = tool.popup == .wand ? 1 : tool.popup == .feather ? 4 : 5
+            let centre = layout.buttonCentre(index, screenWidth: screen.width)
             let left = min(max(centre - width / 2, 0), screen.width - width)
             ToolbarPopover(
                 arrowX: centre - left, left: left, bottom: ToolbarLayout.buttonsTop(screenHeight: screen.height),
@@ -449,9 +482,49 @@ struct SelectionPopover: View {
                             onLetGo: { tool.featherLetGo() }
                         )
                     }
+                } else if tool.popup == .wand {
+                    WandOptionsPopover(tool: tool)
                 } else {
                     SavedSelections(tool: tool)
                 }
+            }
+        }
+    }
+}
+
+private struct WandOptionsPopover: View {
+    let tool: SelectionTool
+
+    var body: some View {
+        ToolbarMenuTitle(text: tr("Automatic"))
+            .padding(.bottom, 4)
+        ToolbarMenuGroup {
+            PanelSlider(label: tr("Close gaps"), value: Float(tool.wandGap) / 8,
+                shown: tool.wandGap == 0 ? tr("None") : "\(tool.wandGap) px",
+                onChange: { tool.chooseWandGap(UInt32(($0 * 8).rounded())) }, onLetGo: {})
+        }
+        ToolbarMenuLabel(text: tr("Sample layer"))
+            .padding(.top, 8)
+            .padding(.bottom, 4)
+        ToolbarMenuGroup {
+            let sources: [(WandSource, String)] = [(.automatic, tr("Automatic")), (.activeLayer, tr("Active layer")), (.referenceLayer, tr("Reference layer"))]
+            ForEach(sources.indices, id: \.self) { i in
+                let (source, label) = sources[i]
+                let available = source != .referenceLayer || tool.wandReferenceAvailable
+                let selected = available && source == tool.wandSource
+                if i > 0 { ToolbarMenuLine() }
+                HStack(spacing: 0) {
+                    ToolbarMenuLabel(text: label, color: selected ? .white : nil)
+                    Spacer(minLength: 0)
+                    if !available { ToolbarMenuLabel(text: tr("None")) }
+                    else if selected { PcIconView(PcIcons.menuTick, size: 24, color: .white) }
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 38)
+                .background(selected ? Pc.accent : Color.clear)
+                .opacity(available ? 1 : 0.45)
+                .contentShape(Rectangle())
+                .onTapGesture { if available { tool.chooseWandSource(source) } }
             }
         }
     }

@@ -1,4 +1,7 @@
 pub(super) const MESSAGES: &super::Messages = &[
+    ("Close gaps", "Закрити розриви"),
+    ("Sample layer", "Шар вибірки"),
+    ("Active layer", "Активний шар"),
     (
         "Community plugins are off. Turn off Restricted mode to use them.",
         "Плагіни спільноти вимкнено. Щоб користуватися ними, вимкніть обмежений режим.",

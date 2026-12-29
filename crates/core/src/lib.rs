@@ -578,7 +578,7 @@ pub use scroll::{
     scroll_fling_velocity, scroll_motion, scroll_motion_at, scroll_motion_relative, scroll_motion_relative_at,
     scroll_pull_distance,
 };
-pub use selection::{SelectionDisplay, SelectionJoin};
+pub use selection::{SelectionDisplay, SelectionJoin, WandOptions, WandSource};
 
 /// Rust-only desktop editing receipt for an authored light and list revision.
 pub use scene3d::DesktopModelLightOwner;
@@ -1426,6 +1426,7 @@ pub(crate) struct State {
     /// While a colour selection's threshold is dragged: the selection before it, and the layer read once.
     selection_before: Option<Option<menrva_engine::selection::Mask>>,
     colour_source: Option<selection::ColourSource>,
+    wand_options: selection::WandOptions,
     /// An adjustment is open on the current layer, and what it last drew.
     adjusting: bool,
     /// The open adjustment's values, as the apps show them (adjusting.rs).
@@ -4302,6 +4303,7 @@ impl CanvasSession {
             display_lut: None,
             selection_before: None,
             colour_source: None,
+            wand_options: selection::WandOptions::default(),
             feather_base: None,
             feather_edge: false,
             selection_outlines: Vec::new(),

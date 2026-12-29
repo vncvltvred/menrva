@@ -1,4 +1,7 @@
 pub(super) const MESSAGES: &super::Messages = &[
+    ("Close gaps", "隙間を閉じる"),
+    ("Sample layer", "参照するレイヤー"),
+    ("Active layer", "アクティブレイヤー"),
     (
         "Community plugins are off. Turn off Restricted mode to use them.",
         "コミュニティプラグインはオフです。使うには制限モードを無効にしてください。",

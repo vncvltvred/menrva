@@ -82,6 +82,7 @@ import hex.vncvltvred.menrva.core.LayerType
 import hex.vncvltvred.menrva.core.MobileException
 import hex.vncvltvred.menrva.core.SelectionDisplay
 import hex.vncvltvred.menrva.core.SelectionJoin
+import hex.vncvltvred.menrva.core.WandSource
 import hex.vncvltvred.menrva.core.SwipeAdjustment
 import hex.vncvltvred.menrva.core.LiquifyBrush
 import hex.vncvltvred.menrva.core.LiquifyKind
@@ -268,7 +269,7 @@ enum class TransformPopup { NONE, SNAPPING, INTERPOLATION }
 enum class SelectionKind(val label: String) { AUTOMATIC(tr("Automatic")), FREEHAND(tr("Freehand")), RECTANGLE(tr("Rectangle")), ELLIPSE(tr("Ellipse")) }
 
 /** A popover over the selection toolbar. */
-enum class SelectionPopup { NONE, FEATHER, SAVED }
+enum class SelectionPopup { NONE, FEATHER, SAVED, WAND }
 
 private fun brushShareStem(name: String): String =
     name.replace(Regex("[^\\p{L}\\p{M}\\p{N} _-]"), "_").trim()
@@ -1765,6 +1766,32 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** The colour selection's threshold, kept from one selection to the next (0..1). */
     var selectionThreshold by mutableFloatStateOf(transformPrefs.getFloat(SELECTION_THRESHOLD, 0.5f))
         private set
+    var wandGap by mutableIntStateOf(transformPrefs.getInt("wandGap", 0).coerceIn(0, 8))
+        private set
+    var wandSource by mutableStateOf(runCatching { WandSource.valueOf(transformPrefs.getString("wandSource", WandSource.AUTOMATIC.name) ?: WandSource.AUTOMATIC.name) }.getOrDefault(WandSource.AUTOMATIC))
+        private set
+    val wandReferenceAvailable: Boolean get() = session?.wandHasReference() == true
+
+    fun chooseWandGap(gap: Int) {
+        if (wandGap == gap.coerceIn(0, 8)) return
+        colourDue = null
+        thresholdDrag = null
+        wandGap = gap.coerceIn(0, 8)
+        transformPrefs.edit().putInt("wandGap", wandGap).apply()
+        session?.setWandOptions(wandSource, wandGap.toUInt())
+        selectionChanged()
+    }
+
+    fun chooseWandSource(source: WandSource) {
+        if (source == WandSource.REFERENCE_LAYER && !wandReferenceAvailable) return
+        if (wandSource == source) return
+        colourDue = null
+        thresholdDrag = null
+        wandSource = source
+        transformPrefs.edit().putString("wandSource", source.name).apply()
+        session?.setWandOptions(wandSource, wandGap.toUInt())
+        selectionChanged()
+    }
 
     /** The plugin's filter open, for its panel: its name and its controls. */
     var pluginFilter by mutableStateOf<hex.vncvltvred.menrva.core.PluginFilterShown?>(null)
@@ -10984,6 +11011,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         // the freehand shapes waiting (an open path closed first) are settled as they joined
         settleSelectionShapes()
         selectionKind = kind
+        if (kind != SelectionKind.AUTOMATIC && selectionPopup == SelectionPopup.WAND) selectionPopup = SelectionPopup.NONE
         transformPrefs.edit().putString(SELECTION_KIND, kind.name).apply()
         showSelectionLook()
     }
@@ -11650,6 +11678,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * with Color Fill on in the selection tool, which covers it with the colour.
      */
     private fun showSelectionLook() {
+        if (selecting) session?.setWandOptions(wandSource, wandGap.toUInt())
         val look = when {
             selecting && colorFill -> SelectionDisplay.COLOUR_FILL
             selecting && selectionKind == SelectionKind.AUTOMATIC -> SelectionDisplay.TINT
