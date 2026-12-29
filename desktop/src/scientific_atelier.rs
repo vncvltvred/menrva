@@ -186,21 +186,46 @@ struct AnalysisSet {
     b: Result<RegionRead, String>,
     compare: Option<RegionContrast>,
 }
+#[cfg(test)]
+std::thread_local! {
+    static REGION_SUMMARY_ADMISSIONS: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+}
 fn compute(source: &ScientificSnapshot, config: &Config) -> AnalysisSet {
+    compute_with_region_reuse::<true>(source, config)
+}
+/// The false specialization keeps the former two-summary route for native
+/// comparison. Reuse belongs only to this immutable source and configuration.
+fn compute_with_region_reuse<const REUSE: bool>(source: &ScientificSnapshot, config: &Config) -> AnalysisSet {
     let (w, h) = (source.pixels.width, source.pixels.height);
     let regs = config.regions.unwrap_or_else(|| RegionBox::defaults(w, h)).map(|r| r.kept(w, h));
     let run = |r| {
         analysis::analyze(w, h, &source.pixels.rgba, source.encoding, &options(r, config)).map_err(|e| e.to_string())
     };
-    let full = run(RegionBox { x: 0, y: 0, w, h });
+    let whole = RegionBox { x: 0, y: 0, w, h };
+    let full = run(whole);
     let [ra, rb] = regs;
-    // Compare one same explicit source and alpha policy. Keep only region
-    // numeric summaries, not two more persistent full-size pyramids.
-    let summary = |r| {
+    // Compare one same explicit source and alpha policy. A successful full
+    // report already owns the exact base summary for this same rectangle.
+    // A failed full report is not an answer for a potentially valid subset.
+    let summary = |r: RegionBox| {
+        if REUSE && r == whole {
+            if let Ok(report) = &full {
+                return Ok(analysis::RegionSummary { included: report.included, contrasts: report.contrasts });
+            }
+        }
+        #[cfg(test)]
+        REGION_SUMMARY_ADMISSIONS.with(|probe| {
+            if let Some((calls, cells)) = probe.get() {
+                probe.set(Some((calls + 1, cells + r.w as usize * r.h as usize)));
+            }
+        });
         analysis::analyze_summary(w, h, &source.pixels.rgba, source.encoding, &options(r, config))
             .map_err(|e| e.to_string())
     };
-    let (a, b) = (summary(ra), summary(rb));
+    let a = summary(ra);
+    // Equal *clamped* bounds have identical admission, including errors.
+    // Different regions still require separate edge/coverage analysis.
+    let b = if REUSE && ra == rb { a.clone() } else { summary(rb) };
     let compare = match (&a, &b) {
         (Ok(a), Ok(b)) => Some(analysis::compare_contrasts(&a.contrasts, &b.contrasts)),
         _ => None,
@@ -1098,6 +1123,235 @@ fn region_inputs(ui: &mut Ui, name: &str, r: &mut RegionBox, w: u32, h: u32) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn roi_summary_snapshot(
+        session: &Arc<CanvasSession>,
+        w: u32,
+        h: u32,
+        alpha: impl Fn(u32) -> u8,
+    ) -> ScientificSnapshot {
+        let mut bytes = Vec::with_capacity(w as usize * h as usize * 4);
+        for i in 0..w * h {
+            bytes.extend_from_slice(&[(i * 29 % 256) as u8, (i * 47 % 256) as u8, (i * 97 % 256) as u8, alpha(i)]);
+        }
+        let image = image::RgbaImage::from_raw(w, h, bytes.clone()).unwrap();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        session.set_reference_picture(png.into_inner());
+        let snapshot = session.scientific_snapshot(ScientificSource::Reference(0)).unwrap();
+        assert_eq!((snapshot.pixels.width, snapshot.pixels.height), (w, h));
+        assert_eq!(snapshot.pixels.rgba, bytes);
+        snapshot
+    }
+
+    fn roi_contrast_bits(c: &analysis::Contrast) -> [u32; 10] {
+        [
+            c.mean_luminance,
+            c.min_luminance,
+            c.max_luminance,
+            c.rms_luminance,
+            c.rms_contrast,
+            c.mean_luma_edge,
+            c.mean_chroma_edge,
+            c.mean_oklab[0],
+            c.mean_oklab[1],
+            c.mean_oklab[2],
+        ]
+        .map(f32::to_bits)
+    }
+
+    fn assert_roi_report_bits(a: &Report, b: &Report) {
+        assert_eq!(a, b);
+        assert_eq!(roi_contrast_bits(&a.contrasts), roi_contrast_bits(&b.contrasts));
+        assert_eq!(a.contrasts.weight, b.contrasts.weight);
+        assert_eq!(a.quantiles.map(f32::to_bits), b.quantiles.map(f32::to_bits));
+        for (x, y) in a.bands.iter().zip(&b.bands) {
+            assert_eq!([x.lower, x.upper].map(f32::to_bits), [y.lower, y.upper].map(f32::to_bits));
+        }
+        for (x, y) in a.levels.iter().zip(&b.levels) {
+            for (p, q) in [
+                (&x.luminance, &y.luminance),
+                (&x.coverage, &y.coverage),
+                (&x.luma_edge, &y.luma_edge),
+                (&x.chroma_edge, &y.chroma_edge),
+            ] {
+                assert!(p.iter().zip(q).all(|(p, q)| p.to_bits() == q.to_bits()));
+            }
+        }
+    }
+    fn assert_roi_summary_bits(a: &Result<RegionRead, String>, b: &Result<RegionRead, String>) {
+        match (a, b) {
+            (Ok(a), Ok(b)) => {
+                assert_eq!((a.n, a.weight), (b.n, b.weight));
+                assert_eq!(
+                    [a.mean, a.min, a.max, a.luma, a.chroma].map(f32::to_bits),
+                    [b.mean, b.min, b.max, b.luma, b.chroma].map(f32::to_bits)
+                );
+            }
+            (Err(a), Err(b)) => assert_eq!(a, b),
+            _ => panic!("region summary admission changed"),
+        }
+    }
+    fn compare_roi_reuse(
+        source: &ScientificSnapshot,
+        config: &Config,
+        old_count: (usize, usize),
+        new_count: (usize, usize),
+    ) -> AnalysisSet {
+        REGION_SUMMARY_ADMISSIONS.with(|probe| probe.set(Some((0, 0))));
+        let old = compute_with_region_reuse::<false>(source, config);
+        assert_eq!(REGION_SUMMARY_ADMISSIONS.with(|probe| probe.replace(Some((0, 0)))), Some(old_count));
+        let new = compute(source, config);
+        assert_eq!(REGION_SUMMARY_ADMISSIONS.with(|probe| probe.replace(None)), Some(new_count));
+        assert_eq!(old.regions, new.regions);
+        match (&old.full, &new.full) {
+            (Ok(a), Ok(b)) => assert_roi_report_bits(a, b),
+            (Err(a), Err(b)) => assert_eq!(a, b),
+            _ => panic!("full report admission changed"),
+        }
+        assert_roi_summary_bits(&old.a, &new.a);
+        assert_roi_summary_bits(&old.b, &new.b);
+        let difference_bits =
+            |c: RegionContrast| [c.delta_luminance, c.michelson_mean, c.mean_oklab_distance].map(f32::to_bits);
+        assert_eq!(old.compare.map(difference_bits), new.compare.map(difference_bits));
+        // In addition to visible fields, compare every base contrast bit
+        // when a successful full report owns the matching summary.
+        if let Ok(report) = &new.full {
+            let whole = RegionBox { x: 0, y: 0, w: source.pixels.width, h: source.pixels.height };
+            if new.regions.contains(&whole) {
+                let summary = analysis::analyze_summary(
+                    whole.w,
+                    whole.h,
+                    &source.pixels.rgba,
+                    source.encoding,
+                    &options(whole, config),
+                )
+                .unwrap();
+                assert_eq!(report.included, summary.included);
+                assert_eq!(report.contrasts.weight, summary.contrasts.weight);
+                assert_eq!(roi_contrast_bits(&report.contrasts), roi_contrast_bits(&summary.contrasts));
+            }
+        }
+        new
+    }
+
+    #[test]
+    fn native_scientific_region_summary_reuses_exact_clamped_regions_and_keeps_failures() {
+        let session = CanvasSession::new(16, 16);
+        let source = roi_summary_snapshot(&session, 13, 11, |i| [0, 1, 127, 128, 254, 255][(i % 6) as usize]);
+        let before = (
+            session.edits(),
+            session.layers(),
+            session.color(),
+            session.reference_picture(),
+            session.reference_window(),
+            source.pixels.clone(),
+        );
+        let whole = RegionBox { x: 0, y: 0, w: 13, h: 11 };
+        let oversized = RegionBox { x: 0, y: 0, w: u32::MAX, h: u32::MAX };
+        let half = RegionBox { x: 3, y: 2, w: 10, h: 9 };
+        let same_half = RegionBox { x: 3, y: 2, w: u32::MAX, h: u32::MAX };
+        let other = RegionBox { x: 0, y: 0, w: 3, h: 2 };
+        let transparent = RegionBox { x: 0, y: 0, w: 1, h: 1 };
+        for neutral in [None, Some(0), Some(117), Some(255)] {
+            let mut config = Config { neutral, ..Default::default() };
+            for (pair, former, current) in [
+                ([whole, oversized], (2, 286), (0, 0)),
+                ([half, same_half], (2, 180), (1, 90)),
+                ([whole, half], (2, 233), (1, 90)),
+                ([half, whole], (2, 233), (1, 90)),
+                ([half, other], (2, 96), (2, 96)),
+            ] {
+                config.regions = Some(pair);
+                let result = compare_roi_reuse(&source, &config, former, current);
+                assert!(result.a.is_ok() && result.b.is_ok() && result.compare.is_some());
+            }
+        }
+        let config = Config { regions: Some([transparent, transparent]), ..Default::default() };
+        let result = compare_roi_reuse(&source, &config, (2, 2), (1, 1));
+        assert!(result.full.is_ok());
+        assert_eq!(result.a.err().unwrap(), analysis::AnalysisError::Empty.to_string());
+        assert_eq!(result.b.err().unwrap(), analysis::AnalysisError::Empty.to_string());
+        assert!(result.compare.is_none());
+
+        // Valid premultiplied numbers exercise the actual canvas encoding
+        // path without requiring GPU capture. This copy is not an export receipt.
+        let mut premult = source.clone();
+        premult.encoding = Encoding::SrgbPremultipliedRgba8;
+        for p in premult.pixels.rgba.chunks_exact_mut(4) {
+            let alpha = p[3] as u16;
+            for code in &mut p[..3] {
+                *code = ((u16::from(*code) * alpha + 127) / 255) as u8;
+            }
+        }
+        for neutral in [None, Some(117)] {
+            let config = Config { neutral, regions: Some([whole, oversized]), ..Default::default() };
+            compare_roi_reuse(&premult, &config, (2, 286), (0, 0));
+        }
+        // A bad pixel outside the requested subsets must not poison their
+        // previously valid results merely because the full report failed.
+        premult.pixels.rgba[..4].copy_from_slice(&[250, 0, 0, 1]);
+        let config = Config { regions: Some([half, same_half]), ..Default::default() };
+        let result = compare_roi_reuse(&premult, &config, (2, 180), (1, 90));
+        assert_eq!(result.full.unwrap_err(), analysis::AnalysisError::InvalidPremultiplication.to_string());
+        assert!(result.a.is_ok() && result.b.is_ok() && result.compare.is_some());
+        let config = Config { regions: Some([half, other]), ..Default::default() };
+        let result = compare_roi_reuse(&premult, &config, (2, 96), (2, 96));
+        assert!(result.full.is_err() && result.a.is_ok());
+        assert_eq!(result.b.err().unwrap(), analysis::AnalysisError::InvalidPremultiplication.to_string());
+        assert!(result.compare.is_none());
+        let config = Config { regions: Some([whole, oversized]), ..Default::default() };
+        let result = compare_roi_reuse(&premult, &config, (2, 286), (1, 143));
+        assert_eq!(result.a.err().unwrap(), analysis::AnalysisError::InvalidPremultiplication.to_string());
+        assert_eq!(result.b.err().unwrap(), analysis::AnalysisError::InvalidPremultiplication.to_string());
+        assert!(result.compare.is_none());
+        assert_eq!(
+            (
+                session.edits(),
+                session.layers(),
+                session.color(),
+                session.reference_picture(),
+                session.reference_window(),
+                source.pixels.clone()
+            ),
+            before
+        );
+
+        let clear = roi_summary_snapshot(&session, 13, 11, |_| 0);
+        let result = compare_roi_reuse(&clear, &config, (2, 286), (1, 143));
+        assert_eq!(result.full.unwrap_err(), analysis::AnalysisError::Empty.to_string());
+        assert_eq!(result.a.err().unwrap(), analysis::AnalysisError::Empty.to_string());
+        assert_eq!(result.b.err().unwrap(), analysis::AnalysisError::Empty.to_string());
+        assert!(result.compare.is_none());
+        let config = Config { neutral: Some(117), ..config };
+        let result = compare_roi_reuse(&clear, &config, (2, 286), (0, 0));
+        assert_eq!(result.a.as_ref().unwrap().weight, 143 * 255);
+
+        // An invalid cut remains an admission error even for matching regions.
+        let config = Config { cuts: vec![0.7, 0.2], ..config };
+        let result = compare_roi_reuse(&clear, &config, (2, 286), (1, 143));
+        assert_eq!(result.a.err().unwrap(), analysis::AnalysisError::InvalidBands.to_string());
+        assert_eq!(result.b.err().unwrap(), analysis::AnalysisError::InvalidBands.to_string());
+        assert!(result.compare.is_none());
+
+        // One-column source defaults naturally describe the same full ROI.
+        let one = roi_summary_snapshot(&session, 1, 11, |i| if i == 0 { 0 } else { 127 });
+        let result = compare_roi_reuse(&one, &Config::default(), (2, 22), (0, 0));
+        assert_eq!(result.regions, [RegionBox { x: 0, y: 0, w: 1, h: 11 }; 2]);
+        assert_eq!(result.a.unwrap().n, 10);
+        eprintln!("NATIVE SCIENTIFIC ROI EXACT MATCH FULL/PARTIAL/ERROR ADMISSIONS AND ALL CONTRAST BITS");
+    }
+
+    #[test]
+    fn native_scientific_max_roi_reuse_skips_exact_two_full_summaries() {
+        let session = CanvasSession::new(16, 16);
+        let source = roi_summary_snapshot(&session, 512, 512, |i| [0, 1, 127, 128, 254, 255][(i % 6) as usize]);
+        let full = RegionBox { x: 0, y: 0, w: 512, h: 512 };
+        let config = Config { regions: Some([full, full]), ..Default::default() };
+        let result = compare_roi_reuse(&source, &config, (2, 524288), (0, 0));
+        assert!(result.full.is_ok() && result.a.is_ok() && result.b.is_ok());
+        eprintln!("NATIVE SCIENTIFIC MAX ROI EXACT TWO-TO-ZERO SUMMARY ADMISSIONS; FORMER 524288 REQUESTED CELLS");
+    }
+
     #[test]
     fn scientific_atelier_native_region_palette_labels_and_saves_match_alpha_basis() {
         use egui::{Event, Modifiers, PointerButton, RawInput, Shape};
