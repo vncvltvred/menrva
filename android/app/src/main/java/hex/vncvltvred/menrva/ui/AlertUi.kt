@@ -226,11 +226,21 @@ fun ExportProgress(shown: hex.vncvltvred.menrva.canvas.CanvasViewModel.ExportSho
  * file's size too while a plugin's brush engine reads it.
  */
 @Composable
-fun ImportProgress(shown: hex.vncvltvred.menrva.canvas.CanvasViewModel.ImportShown?, onCancel: () -> Unit) {
-    // the title kept as the card goes, as the rest of what it shows is
-    val title = remember { arrayOf(tr("Importing")) }
-    if (shown != null) title[0] = shown.title
-    ProgressCard(shown?.let { CardShown(it.progress, it.done, it.name) }, title[0], PcIcons.TabImport, onCancel)
+fun ImportProgress(
+    shown: hex.vncvltvred.menrva.canvas.CanvasViewModel.ImportShown?,
+    onCancel: (hex.vncvltvred.menrva.canvas.CanvasViewModel.ImportShown) -> Unit,
+) {
+    // Preserve the fade, but a new card must not inherit an aimed Cancel
+    // from an older import or an earlier file in the same batch.
+    val card = remember { arrayOfNulls<Any>(1) }
+    if (shown != null) card[0] = shown.card
+    androidx.compose.runtime.key(card[0]) {
+        val title = remember { arrayOf(tr("Importing")) }
+        if (shown != null) title[0] = shown.title
+        ProgressCard(shown?.let { CardShown(it.progress, it.done, it.name) }, title[0], PcIcons.TabImport) {
+            shown?.let(onCancel)
+        }
+    }
 }
 
 /**

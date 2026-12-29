@@ -3419,10 +3419,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** [newFromPicture], the artwork called [title] (an imported file's name). */
-    private suspend fun pictureArtwork(uri: android.net.Uri, title: String? = null, from: String = GALLERY_PICKER) {
+    private suspend fun pictureArtwork(uri: android.net.Uri, title: String? = null, from: String = GALLERY_PICKER, operation: FullImportOwner.Ticket? = null) {
         // in Display P3 if the picture is, else in sRGB
         val p3 = withContext(Dispatchers.IO) { pictureIsP3(uri) }
         val image = withContext(Dispatchers.IO) { decodePicture(uri, p3) }
+        if (operation?.cancelled == true) return
         if (image == null) {
             logRefused(from, uri, null, withContext(Dispatchers.IO) { fileName(uri) }, listOf("artworks of ours", "PSD", "PDF", "pictures"), "not a kind of file the gallery imports, or a picture that can't be decoded")
             message = tr("This picture can't be opened.")
@@ -3433,6 +3434,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 if (p3) it.setNewProfile(hex.vncvltvred.menrva.gallery.CanvasPreset.P3)
                 loadBrushes(it)
             }
+        }
+        if (operation?.cancelled == true) {
+            s.releaseCanvas()
+            s.close()
+            return
         }
         startRead(s)
     }
@@ -3925,6 +3931,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         picked: List<Pair<android.net.Uri, String>> = emptyList(),
         bytes: ByteArray? = null,
         title: String? = null,
+        operation: FullImportOwner.Ticket? = null,
     ) {
         val resolver = getApplication<Application>().contentResolver
         var failure: Throwable? = null
@@ -3941,6 +3948,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 AppLog.e("ProCraft", "opening a model", it)
                 failure = it
             }.getOrNull()
+        }
+        if (operation?.cancelled == true) {
+            s?.let { it.releaseCanvas(); it.close() }
+            return
         }
         if (s == null) {
             message = modelOpenFailureMessage(failure, tr("This model can't be opened."))
@@ -3963,18 +3974,20 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * in, as the gallery's Import does), or a picture as a new artwork.
      */
     fun importFile(uri: android.net.Uri, from: String = GALLERY_PICKER) {
-        viewModelScope.launch { importWithCard(uri, open = true, from = from) }
+        launchImport { operation ->
+            val name = withContext(Dispatchers.IO) { fileName(uri) }
+            if (!operation.cancelled) importWithCard(operation, uri, name, open = true, from = from)
+        }
     }
 
     /**
      * [uri] brought in with the import card showing its name; the one artwork it made opened if
      * [open]. Cancel throws away what it made.
      */
-    private suspend fun importWithCard(uri: android.net.Uri, open: Boolean, from: String = GALLERY_PICKER) {
-        if (importBusy || exportShown != null) return
-        val name = withContext(Dispatchers.IO) { fileName(uri) }
-        val made = withImportCard(name ?: tr("Untitled")) { importOne(uri, name, from) } ?: return
-        if (open && session == null && made.size == 1) openImported(made.first())
+    private suspend fun importWithCard(operation: FullImportOwner.Ticket, uri: android.net.Uri, name: String?, open: Boolean, from: String = GALLERY_PICKER) {
+        if (!importOwner.owns(operation) || operation.cancelled) return
+        val made = withImportCard(operation, name ?: tr("Untitled")) { importOne(operation, uri, name, from) } ?: return
+        if (!operation.cancelled && open && session == null && made.size == 1) openImported(made.first())
     }
 
     /**
@@ -3982,42 +3995,40 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * once [done]; [title] what it is doing ("Importing brushes" while a plugin's brush engine reads
      * the file, the name then with the file's size).
      */
-    data class ImportShown(val name: String, val progress: Float, val done: Boolean = false, val title: String = tr("Importing"))
+    data class ImportShown(
+        val owner: Any, val card: Any, val name: String, val progress: Float,
+        val done: Boolean = false, val title: String = tr("Importing"),
+    )
 
     /** The import card, while a file is brought in (null without one). */
     var importShown by mutableStateOf<ImportShown?>(null)
         private set
 
-    @Volatile
-    private var importCancelled = false
+    private val importOwner = FullImportOwner()
 
-    /** Explicit Cancel retires only the palette admission of this import, not a later one. */
-    private var importPaletteAdmission: GalleryPaletteAdmission? = null
+    /** Claim before the first provider query, not when the filename returns. */
+    private fun launchImport(work: suspend (FullImportOwner.Ticket) -> Unit) {
+        if (exportShown != null) return
+        val operation = importOwner.claim() ?: return
+        viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            try {
+                work(operation)
+            } finally {
+                finishImport(operation)
+            }
+        }
+    }
 
-    /** An import is under way (its card may have gone with Cancel while what it made is thrown away). */
-    private var importBusy = false
+    private fun finishImport(operation: FullImportOwner.Ticket) {
+        if (importOwner.finish(operation) && importShown?.owner === operation.identity) importShown = null
+    }
 
-    /** The gallery folders the import under way has made. */
-    private val importMade = java.util.Collections.synchronizedList(mutableListOf<File>())
+    /** A new Gallery folder belongs to the admitted import, not a later card. */
+    private fun importFolder(operation: FullImportOwner.Ticket): File = store.newFolder(galleryDir).also { operation.made += it }
 
-    /** A new gallery folder for an artwork being imported, kept as the import's. */
-    private fun importFolder(): File = store.newFolder(galleryDir).also { importMade += it }
-
-    /** How far the import has come as its work tells it (the copy in), 0..1. */
-    @Volatile
-    private var importStep = 0f
-
-    /**
-     * A brush file's reading while a plugin's brush engine makes its brushes: the card follows it
-     * (set and cleared on the main thread, as the card's following reads it).
-     */
-    private var importReading: hex.vncvltvred.menrva.core.BrushFileReading? = null
-
-    /** The import card's Cancel: the card goes at once, and what the import makes is thrown away. */
-    fun cancelImport() {
-        importCancelled = true
-        importPaletteAdmission?.cancel()
-        importShown = null
+    /** Cancel only the actual displayed card. Its worker keeps the slot until it ends. */
+    fun cancelImport(shown: ImportShown) {
+        if (importOwner.cancel(shown.owner, shown.card)) importShown = null
     }
 
     /**
@@ -4027,14 +4038,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * if Cancel was tapped (they are thrown away; a picture or model opened as a new canvas
      * meanwhile stays).
      */
-    private suspend fun withImportCard(name: String, work: suspend () -> Unit): List<File>? {
-        importCancelled = false
-        val paletteAdmission = GalleryPaletteAdmission()
-        importPaletteAdmission = paletteAdmission
-        importBusy = true
-        importMade.clear()
-        importStep = 0f
-        importShown = ImportShown(name, 0f)
+    private suspend fun withImportCard(operation: FullImportOwner.Ticket, name: String, work: suspend () -> Unit): List<File>? {
+        if (!importOwner.owns(operation) || operation.cancelled) return null
+        val card = operation.startCard()
+        fun shown(progress: Float, done: Boolean = false, title: String = tr("Importing"), detail: String = name) =
+            ImportShown(operation.identity, card, detail, progress, done, title)
+        importShown = shown(0f)
         // counted, not compared: the canvas shows a message and clears it at once, which can come
         // before the work's end is looked at here
         val told = messagesGiven
@@ -4042,15 +4051,16 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             var creep = 0f
             while (true) {
                 creep += (IMPORT_CREEP_TO - creep) * IMPORT_CREEP
-                if (importCancelled) importReading?.cancel()
-                val size = importReading?.engineSize() ?: 0uL
-                if (!importCancelled) {
+                if (!importOwner.ownsCard(operation, card)) return@launch
+                if (operation.cancelled) operation.reading?.cancel()
+                val size = operation.reading?.engineSize() ?: 0uL
+                if (!operation.cancelled) {
                     importShown = if (size == 0uL) {
-                        ImportShown(name, maxOf(importStep, creep))
+                        shown(maxOf(operation.progress, creep))
                     } else {
                         // a plugin's brush engine reading the file: how much of it it has read
-                        val progress = importReading?.engineProgress() ?: 0f
-                        ImportShown("$name · ${fileSize(size.toLong())}", progress, title = tr("Importing brushes"))
+                        val progress = operation.reading?.engineProgress() ?: 0f
+                        shown(progress, title = tr("Importing brushes"), detail = "$name · ${fileSize(size.toLong())}")
                     }
                 }
                 kotlinx.coroutines.delay(EXPORT_POLL_MS)
@@ -4059,23 +4069,21 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         try {
             work()
             following.cancel()
-            val made = withContext(Dispatchers.IO) { importMade.toList().filter { it.isDirectory } }
-            if (importCancelled) {
+            val made = withContext(Dispatchers.IO) { operation.made.toList().filter { it.isDirectory } }
+            if (operation.cancelled) {
                 withContext(Dispatchers.IO) { made.forEach { store.discard(it) } }
                 refreshGallery()
                 return null
             }
             // full, then the check drawn in it before the card goes
-            if (messagesGiven == told) {
-                importShown = ImportShown(name, 1f, done = true)
+            if (messagesGiven == told && importOwner.ownsCard(operation, card)) {
+                importShown = shown(1f, done = true)
                 kotlinx.coroutines.delay(EXPORT_DONE_MS)
             }
             return made
         } finally {
             following.cancel()
-            importShown = null
-            importBusy = false
-            if (importPaletteAdmission === paletteAdmission) importPaletteAdmission = null
+            if (importOwner.ownsCard(operation, card)) importShown = null
         }
     }
 
@@ -4092,39 +4100,60 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * the images it maps).
      */
     fun importFiles(uris: List<android.net.Uri>) {
-        viewModelScope.launch {
+        if (uris.isEmpty()) return
+        launchImport { operation ->
+            // Each opened canvas is saved before the next import. Release this
+            // operation before handing a remaining batch to a close question:
+            // choosing Stay must never strand the import slot.
+            fun afterClose(remaining: List<android.net.Uri>) {
+                finishImport(operation)
+                closeArtwork { importFiles(remaining) }
+            }
+            if (session != null) {
+                afterClose(uris)
+                return@launchImport
+            }
             val names = withContext(Dispatchers.IO) { uris.map(::fileName) }
+            if (operation.cancelled) return@launchImport
             val models = uris.indices.filter { i -> names[i]?.let(::isModelName) == true }
-            // each one opened is kept (closed, so saved) as the next comes in
-            // the artwork open is left (saved) first, and the files come in after; one that can't be
-            // saved stays, and they come in only if it is left without saving
-            if (session != null) return@launch closeArtwork { importFiles(uris) }
+            if (session != null) {
+                afterClose(uris)
+                return@launchImport
+            }
             if (models.isEmpty()) {
                 for ((i, uri) in uris.withIndex()) {
-                    if (session != null) return@launch closeArtwork { importFiles(uris.drop(i)) }
-                    importWithCard(uri, open = uris.size == 1)
+                    if (operation.cancelled) return@launchImport
+                    if (session != null) {
+                        afterClose(uris.drop(i))
+                        return@launchImport
+                    }
+                    importWithCard(operation, uri, names[i], open = uris.size == 1)
                 }
-                return@launch
+                return@launchImport
             }
             val picked = (uris.indices - models.toSet()).mapNotNull { i -> names[i]?.let { uris[i] to it } }
             for ((k, i) in models.withIndex()) {
-                if (session != null) return@launch closeArtwork { importFiles(modelsLeft(uris, models, k)) }
-                newFromModel(uris[i], names[i] ?: continue, picked)
+                if (operation.cancelled) return@launchImport
+                if (session != null) {
+                    afterClose(modelsLeft(uris, models, k))
+                    return@launchImport
+                }
+                newFromModel(uris[i], names[i] ?: continue, picked, operation = operation)
             }
         }
     }
 
     private fun isModelName(name: String) = MODEL_EXTENSIONS.any { name.endsWith(".$it", ignoreCase = true) }
 
-    private suspend fun importOne(uri: android.net.Uri, name: String?, from: String) {
+    private suspend fun importOne(operation: FullImportOwner.Ticket, uri: android.net.Uri, name: String?, from: String) {
         val app = getApplication<Application>()
         val resolver = app.contentResolver
-        val admission = importPaletteAdmission ?: return
+        val admission = operation.paletteAdmission
         var selected: GallerySelectedSource? = null
         var observedHead: ByteArray? = null
         var reportedSize: Long? = null
         var failure: Throwable? = null
-        copyNoRoom = false
+        operation.copyNoRoom = false
         try {
             withContext(Dispatchers.IO) {
                 val context = currentCoroutineContext()
@@ -4144,7 +4173,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                                     }
                                 }.getOrNull()
                                 if (reportedSize?.let { it > 0 && it > app.cacheDir.usableSpace - COPY_ROOM_SPARE } == true) {
-                                    copyNoRoom = true
+                                    operation.copyNoRoom = true
                                     throw java.io.IOException("no room for gallery source") // i18n: literal — internal source diagnosis.
                                 }
                             }
@@ -4152,11 +4181,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                         },
                         check = {
                             context.ensureActive()
-                            if (importCancelled) throw java.io.IOException("cancelled") // i18n: literal — internal source diagnosis.
+                            if (operation.cancelled) throw java.io.IOException("cancelled") // i18n: literal — internal source diagnosis.
                         },
                         progress = { copied ->
                             reportedSize?.takeIf { it > 0 }?.let { size ->
-                                importStep = (IMPORT_COPY_SHARE * copied / size).coerceAtMost(IMPORT_COPY_SHARE)
+                                operation.progress = (IMPORT_COPY_SHARE * copied / size).coerceAtMost(IMPORT_COPY_SHARE)
                             }
                         },
                     )
@@ -4164,30 +4193,30 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                     throw e
                 } catch (e: Exception) {
                     failure = e
-                    copyNoRoom = copyNoRoom || e is java.io.IOException && e.message.orEmpty().contains("ENOSPC")
+                    operation.copyNoRoom = operation.copyNoRoom || e is java.io.IOException && e.message.orEmpty().contains("ENOSPC")
                 }
             }
             val source = selected
             val head = source?.head
             val zipFile = source?.takeIf { galleryZipHead(it.head) }?.fileForRead()
             if (source == null || head == null || galleryZipHead(head) && zipFile == null) {
-                if (!importCancelled) {
+                if (!operation.cancelled) {
                     val tooLarge = failure is PaletteSourceTooLarge
                     logRefused(
                         from, null, null, name, listOf("capturing the selected file"), // i18n: literal (import diagnostic log)
-                        if (copyNoRoom) "no room to copy it" else if (tooLarge) "palette file too big" else "its source couldn't be read", // i18n: literal (import diagnostic log)
+                        if (operation.copyNoRoom) "no room to copy it" else if (tooLarge) "palette file too big" else "its source couldn't be read", // i18n: literal (import diagnostic log)
                         capturedHead = observedHead, capturedSize = reportedSize,
                     )
                     message = when {
-                        copyNoRoom -> NO_ROOM_TO_IMPORT
+                        operation.copyNoRoom -> NO_ROOM_TO_IMPORT
                         tooLarge -> tr("This file is too big for {0} on this device.", tr("Palettes"))
                         else -> tr("This file can't be opened.")
                     }
                 }
                 return
             }
-            if (importCancelled) return
-            importOne(uri, head, name, galleryForeignPalette(name, head), zipFile, source, admission, from)
+            if (operation.cancelled) return
+            importOne(operation, uri, head, name, galleryForeignPalette(name, head), zipFile, source, admission, from)
         } finally {
             selected?.close()
         }
@@ -4195,6 +4224,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /** [importOne] past the exact file prefix and any already-staged ZIP, read as what it holds. */
     private suspend fun importOne(
+        operation: FullImportOwner.Ticket,
         uri: android.net.Uri,
         head: ByteArray?,
         name: String?,
@@ -4208,7 +4238,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         // the zip whole, read only for what needs all of it (a model's files)
         suspend fun zipBytes() = zipFile?.let { f -> withContext(Dispatchers.IO) { runCatching { f.readBytes() }.getOrNull() } }
         if (kind == hex.vncvltvred.menrva.core.ZipKind.Brushes && zipFile != null) {
-            addBrushesFile(zipFile, name, from)
+            addBrushesFile(operation, zipFile, name, from)
         } else if (foreign || kind == hex.vncvltvred.menrva.core.ZipKind.Swatches) {
             if (!admission.active()) return
             val stage = selected.takeStage()
@@ -4230,11 +4260,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 message = if (tooLarge) tr("This file is too big for {0} on this device.", tr("Palettes")) else tr("This palette can't be read.")
             }
         } else if (name != null && isModelName(name)) {
-            newFromModel(uri, name)
+            newFromModel(uri, name, operation = operation)
         } else if (kind == hex.vncvltvred.menrva.core.ZipKind.ModelArtwork && zipFile != null) {
             // a model's artwork, whole
             val ok = withContext(Dispatchers.IO) {
-                val dir = importFolder()
+                val dir = importFolder(operation)
                 hex.vncvltvred.menrva.core.unpackModelArtwork(zipFile.path, dir.path).also { if (!it) store.discard(dir) }
             }
             if (!ok) logRefused(from, uri, zipFile, name, listOf("a model's artwork"), "the model's artwork couldn't be unpacked")
@@ -4242,30 +4272,30 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         } else if (kind is hex.vncvltvred.menrva.core.ZipKind.Model) {
             // a model zipped with its material file and images (as a folder of them)
             val title = kind.name.substringAfterLast('/').substringBeforeLast('.')
-            newFromModel(uri, if (name?.endsWith(".zip", ignoreCase = true) == true) name else "${name ?: "model"}.zip", bytes = zipBytes(), title = title)
+            newFromModel(uri, if (name?.endsWith(".zip", ignoreCase = true) == true) name else "${name ?: "model"}.zip", bytes = zipBytes(), title = title, operation = operation)
         } else if (name != null && isOtherBrushFile(name)) {
             // another app's brushes, read from a copy (a zip's is made already)
-            val copy = zipFile ?: withContext(Dispatchers.IO) { cacheCopy(uri) }
+            val copy = zipFile ?: withContext(Dispatchers.IO) { cacheCopy(operation, uri) }
             if (copy == null) {
-                if (!importCancelled) logRefused(from, uri, null, name, listOf("other apps' brush files"), if (copyNoRoom) "no room to copy it" else "its copy couldn't be read", brushes = true)
-                if (!importCancelled) message = if (copyNoRoom) NO_ROOM_TO_IMPORT else tr("This file has no brushes in it.")
+                if (!operation.cancelled) logRefused(from, uri, null, name, listOf("other apps' brush files"), if (operation.copyNoRoom) "no room to copy it" else "its copy couldn't be read", brushes = true)
+                if (!operation.cancelled) message = if (operation.copyNoRoom) NO_ROOM_TO_IMPORT else tr("This file has no brushes in it.")
             } else {
                 try {
-                    addBrushesFile(copy, name, from)
+                    addBrushesFile(operation, copy, name, from)
                 } finally {
                     if (copy !== zipFile) withContext(Dispatchers.IO) { copy.delete() }
                 }
             }
         } else if (head != null && String(head, Charsets.ISO_8859_1) == "8BPS") {
-            importPsd(uri, name)
+            importPsd(operation, uri, name)
         } else if (head != null && String(head, Charsets.ISO_8859_1) == "%PDF") {
-            importPdf(uri, name)
+            importPdf(operation, uri, name)
         } else if (zipFile != null) {
             // an artwork file of ours, or a layered package
             val fullBefore = hex.vncvltvred.menrva.core.storageFullWrites()
             var failure: Throwable? = null
             val ok = withContext(Dispatchers.IO) {
-                val dir = importFolder()
+                val dir = importFolder(operation)
                 val read = runCatching { zipFile.inputStream().use { hex.vncvltvred.menrva.gallery.ArtworkFile.read(it, dir) } }
                 failure = read.exceptionOrNull()
                 (read.getOrNull() == true || importPackage(zipFile, dir)).also { if (!it) store.discard(dir) }
@@ -4274,7 +4304,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             if (ok) refreshGallery() else message = if (noRoom(fullBefore, failure)) NO_ROOM_TO_IMPORT else tr("This file can't be opened.")
         } else {
             // named after its file, as a picture opened on the computer is
-            pictureArtwork(uri, name?.substringBeforeLast('.')?.trim()?.ifBlank { null }, from)
+            pictureArtwork(uri, name?.substringBeforeLast('.')?.trim()?.ifBlank { null }, from, operation)
         }
     }
 
@@ -4283,13 +4313,13 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * at the bottom), drawn on white at [PDF_DPI] (the long side kept within [PDF_MOST_SIDE]) and
      * fitted to the first page's size, with Page Assist on; a message says why if it can't be.
      */
-    private suspend fun importPdf(uri: android.net.Uri, name: String?) {
+    private suspend fun importPdf(operation: FullImportOwner.Ticket, uri: android.net.Uri, name: String?) {
         val app = getApplication<Application>()
         val fullBefore = hex.vncvltvred.menrva.core.storageFullWrites()
         var failure: Throwable? = null
         val outcome = withContext(Dispatchers.IO) {
             val pages = File(app.cacheDir, "pdf-${System.nanoTime()}").apply { mkdirs() }
-            val dir = importFolder()
+            val dir = importFolder(operation)
             anyFailure({ e ->
                 AppLog.e("ProCraft", "importing a PDF", e)
                 failure = e
@@ -4321,6 +4351,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                             File(pages, "page-${i + 1}.png").outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
                         }
                         bitmap.recycle()
+                        if (operation.cancelled) return@use hex.vncvltvred.menrva.core.PagesOutcome.Unreadable
                         hex.vncvltvred.menrva.core.importPages(
                             pages.path, pdf.pageCount.toUInt(), w.toUInt(), h.toUInt(), PDF_DPI, dir.path,
                             name?.substringBeforeLast('.')?.trim().orEmpty(),
@@ -4332,6 +4363,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 if (it != hex.vncvltvred.menrva.core.PagesOutcome.Imported) store.discard(dir)
             }
         }
+        if (operation.cancelled) return
         when (outcome) {
             hex.vncvltvred.menrva.core.PagesOutcome.Imported -> refreshGallery()
             is hex.vncvltvred.menrva.core.PagesOutcome.TooManyPages ->
@@ -4342,16 +4374,17 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** A layered PSD from [uri] made into a new artwork, named after its file; a message says why if it can't be. */
-    private suspend fun importPsd(uri: android.net.Uri, name: String?) {
+    private suspend fun importPsd(operation: FullImportOwner.Ticket, uri: android.net.Uri, name: String?) {
         val app = getApplication<Application>()
         val fullBefore = hex.vncvltvred.menrva.core.storageFullWrites()
         var failure: Throwable? = null
         val outcome = withContext(Dispatchers.IO) {
             val temp = File(app.cacheDir, "import-${System.nanoTime()}.psd")
-            val dir = importFolder()
+            val dir = importFolder(operation)
             try {
                 app.contentResolver.openInputStream(uri)?.use { input -> temp.outputStream().use { input.copyTo(it) } }
-                hex.vncvltvred.menrva.core.importPsd(temp.path, dir.path, name?.substringBeforeLast('.')?.trim().orEmpty())
+                if (operation.cancelled) hex.vncvltvred.menrva.core.PsdOutcome.Unreadable
+                else hex.vncvltvred.menrva.core.importPsd(temp.path, dir.path, name?.substringBeforeLast('.')?.trim().orEmpty())
             } catch (e: Exception) {
                 AppLog.e("ProCraft", "importing a PSD", e)
                 failure = e
@@ -4360,6 +4393,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 temp.delete()
             }.also { if (it != hex.vncvltvred.menrva.core.PsdOutcome.Imported) store.discard(dir) }
         }
+        if (operation.cancelled) return
         when (outcome) {
             hex.vncvltvred.menrva.core.PsdOutcome.Imported -> refreshGallery()
             is hex.vncvltvred.menrva.core.PsdOutcome.TooManyLayers ->
@@ -4371,10 +4405,6 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** The last [cacheCopy] failed for want of room on the device. */
-    @Volatile
-    private var copyNoRoom = false
-
     /**
      * Whether an import that failed did for want of room: a write of the core's found the storage
      * full since it counted [fullBefore], or what failed ([failure]) says so.
@@ -4385,17 +4415,17 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * The file at [uri] copied whole into the cache (streamed through, never held in memory), or
-     * none (with [copyNoRoom] set when there wasn't room for it); the import card's pie follows it,
+     * none (with the operation’s copyNoRoom set when there wasn't room for it); the import card's pie follows it,
      * and its Cancel stops it.
      */
-    private fun cacheCopy(uri: android.net.Uri): File? {
+    private fun cacheCopy(operation: FullImportOwner.Ticket, uri: android.net.Uri): File? {
         val temp = File(getApplication<Application>().cacheDir, "import-${System.nanoTime()}.zip")
         val resolver = getApplication<Application>().contentResolver
         val size = runCatching { resolver.openFileDescriptor(uri, "r")?.use { it.statSize } }.getOrNull() ?: -1L
-        copyNoRoom = false
+        operation.copyNoRoom = false
         // a file the device has no room for isn't begun
         if (size > 0 && temp.parentFile?.usableSpace?.let { it < size + COPY_ROOM_SPARE } == true) {
-            copyNoRoom = true
+            operation.copyNoRoom = true
             return null
         }
         return runCatching {
@@ -4404,20 +4434,20 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                     val buffer = ByteArray(1 shl 16)
                     var copied = 0L
                     while (true) {
-                        if (importCancelled) error("cancelled")
+                        if (operation.cancelled) error("cancelled")
                         val n = input.read(buffer)
                         if (n < 0) break
                         out.write(buffer, 0, n)
                         copied += n
-                        if (size > 0) importStep = IMPORT_COPY_SHARE * copied / size
+                        if (size > 0) operation.progress = IMPORT_COPY_SHARE * copied / size
                     }
                 }
             } ?: error("nothing to read")
             temp
         }.getOrElse {
             // (the device filling up meanwhile, whatever else wrote to it)
-            copyNoRoom = it is java.io.IOException && it.message.orEmpty().contains("ENOSPC")
-            if (!importCancelled) AppLog.e("ProCraft", "copying a file in", it)
+            operation.copyNoRoom = it is java.io.IOException && it.message.orEmpty().contains("ENOSPC")
+            if (!operation.cancelled) AppLog.e("ProCraft", "copying a file in", it)
             temp.delete()
             null
         }
@@ -8377,23 +8407,15 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun importBrushes(uri: android.net.Uri, from: String = "the brush library's Import (picker)") { // i18n: literal (where it came from, for the log)
-        viewModelScope.launch {
-            if (importBusy || exportShown != null) return@launch
+        launchImport { operation ->
             val name = withContext(Dispatchers.IO) { fileName(uri) }
-            importNotice = null
-            val made = withImportCard(name ?: tr("Untitled")) { importBrushesFrom(uri, name, from) }
+            if (operation.cancelled) return@launchImport
+            val made = withImportCard(operation, name ?: tr("Untitled")) { importBrushesFrom(operation, uri, name, from) }
             // once the card has gone: what came in, or what a plugin's brush engine couldn't do
-            if (made != null) importNotice?.let { tellImport(it) }
-            importNotice = null
+            if (made != null) operation.notice?.let { tellImport(it) }
+            operation.notice = null
         }
     }
-
-    /**
-     * What a plugin's brush engine having had the last brush file says, a title (when it went wrong)
-     * and its text: how many brushes came in, or that the file was too much for it and they came in
-     * with the built-in reader (told once the card has gone).
-     */
-    private var importNotice: Pair<String?, String>? = null
 
     /** What a plugin's brush engine couldn't do with a brush file, asked to be read (a title and its text). */
     var importTrouble by mutableStateOf<Pair<String, String>?>(null)
@@ -8425,15 +8447,15 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * through, so a set of a gigabyte and more is never held in memory), then read from there a
      * brush at a time (see [addBrushesFile]).
      */
-    private suspend fun importBrushesFrom(uri: android.net.Uri, name: String?, from: String) {
-        val copy = withContext(Dispatchers.IO) { cacheCopy(uri) }
+    private suspend fun importBrushesFrom(operation: FullImportOwner.Ticket, uri: android.net.Uri, name: String?, from: String) {
+        val copy = withContext(Dispatchers.IO) { cacheCopy(operation, uri) }
         if (copy == null) {
-            if (!importCancelled) logRefused(from, uri, null, name, listOf("copying it"), if (copyNoRoom) "no room to copy it" else "it can't be read", brushes = true)
-            if (!importCancelled) message = if (copyNoRoom) NO_ROOM_TO_IMPORT else tr("This file could not be read.")
+            if (!operation.cancelled) logRefused(from, uri, null, name, listOf("copying it"), if (operation.copyNoRoom) "no room to copy it" else "it can't be read", brushes = true)
+            if (!operation.cancelled) message = if (operation.copyNoRoom) NO_ROOM_TO_IMPORT else tr("This file could not be read.")
             return
         }
         try {
-            addBrushesFile(copy, name, from)
+            addBrushesFile(operation, copy, name, from)
         } finally {
             withContext(Dispatchers.IO) { copy.delete() }
         }
@@ -8446,7 +8468,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * and reads a brush, set or library file a brush at a time off the main thread, the import
      * card's pie following it; they join the library here, once nothing holds a place in it.
      */
-    private suspend fun addBrushesFile(file: File, name: String?, from: String) {
+    private suspend fun addBrushesFile(operation: FullImportOwner.Ticket, file: File, name: String?, from: String) {
         val s = session
         if (s == null) {
             // ours are told by the names in the zip; another app's file is read to see that it holds any
@@ -8456,12 +8478,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             var said: String? = null
             val any = ours || hex.vncvltvred.menrva.core.BrushFileReading().let { reading ->
                 try {
-                    (readBrushesFile(file, name, reading)?.also { it.destroy() } != null).also { said = reading.notice() }
+                    (readBrushesFile(operation, file, name, reading)?.also { it.destroy() } != null).also { said = reading.notice() }
                 } finally {
                     reading.destroy()
                 }
             }
-            if (importCancelled) return
+            if (operation.cancelled) return
             if (!any) {
                 logRefused(from, null, file, name, BRUSH_READERS, said ?: "no brushes in it", brushes = true)
                 message = said ?: tr("This file has no brushes in it.")
@@ -8473,8 +8495,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         }
         val reading = hex.vncvltvred.menrva.core.BrushFileReading()
         try {
-            val read = readBrushesFile(file, name, reading)
-            if (importCancelled) {
+            val read = readBrushesFile(operation, file, name, reading)
+            if (operation.cancelled) {
                 read?.destroy()
                 message = IMPORT_CANCELLED
                 return
@@ -8487,19 +8509,19 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             // plugins' brush engines make theirs of the file here too, off the main thread, with what an
             // import may take; the card follows how much of the file they have read
             tellMemoryAvailable()
-            importReading = reading
+            operation.reading = reading
             withContext(Dispatchers.Default) { runCatching { s.makeEngineBrushes(read, reading) } }
-            importReading = null
-            if (importCancelled) {
+            operation.reading = null
+            if (operation.cancelled) {
                 read.destroy()
                 message = IMPORT_CANCELLED
                 return
             }
-            importNotice = noticeOf(reading)
+            operation.notice = noticeOf(reading)
             brushesRead += read
             addBrushesRead()
         } finally {
-            importReading = null
+            operation.reading = null
             reading.destroy()
         }
     }
@@ -8510,17 +8532,20 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * holds none (or it was stopped).
      */
     private suspend fun readBrushesFile(
+        operation: FullImportOwner.Ticket,
         file: File,
         name: String?,
         reading: hex.vncvltvred.menrva.core.BrushFileReading? = null,
     ): hex.vncvltvred.menrva.core.BrushesRead? {
         val ours = reading == null
         val reading = reading ?: hex.vncvltvred.menrva.core.BrushFileReading()
-        val from = importStep
+        val from = operation.progress
+        val card = operation.card
         val following = viewModelScope.launch {
             while (true) {
-                if (importCancelled) reading.cancel()
-                importStep = from + (1f - from) * reading.progress()
+                if (!importOwner.ownsCard(operation, card)) return@launch
+                if (operation.cancelled) reading.cancel()
+                operation.progress = from + (1f - from) * reading.progress()
                 kotlinx.coroutines.delay(EXPORT_POLL_MS)
             }
         }
@@ -12153,8 +12178,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * pie full with its check at once (they are in already), gone after a moment as an import's is.
      */
     private fun showBroughtIn(name: String) {
-        if (importBusy || exportShown != null) return
-        viewModelScope.launch { withImportCard(name) {} }
+        launchImport { operation -> withImportCard(operation, name) {} }
     }
 
     /** The layers held let go of where they can't land (the finger taken away by the system). */
