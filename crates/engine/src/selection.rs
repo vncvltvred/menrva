@@ -285,15 +285,18 @@ pub const MAX_WAND_GAP: u32 = 8;
 /// same virtual closure can be reused as the threshold changes. Short gaps in color barriers
 /// close without writing to the original image; a large setting can also close narrow passages.
 fn close_gaps(apart: &mut [u16], w: usize, h: usize, gap: usize) -> Option<()> {
+    // Both buffers must consist of exactly h complete rows before any band runs.
+    if w == 0 || h == 0 || apart.len() != w.checked_mul(h)? {
+        return None;
+    }
     let mut scratch = Vec::new();
     scratch.try_reserve_exact(apart.len()).ok()?;
     scratch.resize(apart.len(), 0);
-    let window = gap + 1;
     // Forward max, backward min: the opposite anchors keep even-sized windows aligned.
-    local_extreme(apart, &mut scratch, w, h, window, false, true, true);
-    local_extreme(&scratch, apart, w, h, window, true, true, true);
-    local_extreme(apart, &mut scratch, w, h, window, true, false, false);
-    local_extreme(&scratch, apart, w, h, window, false, false, false);
+    local_extreme(apart, &mut scratch, w, gap, false, true, true);
+    local_extreme(&scratch, apart, w, gap, true, true, true);
+    local_extreme(apart, &mut scratch, w, gap, true, false, false);
+    local_extreme(&scratch, apart, w, gap, false, false, false);
     Some(())
 }
 
@@ -304,40 +307,38 @@ fn local_extreme(
     source: &[u16],
     target: &mut [u16],
     w: usize,
-    h: usize,
-    window: usize,
+    gap: usize,
     vertical: bool,
     forward: bool,
     maximum: bool,
 ) {
-    fn reduce(target: &mut [u16], source: &[u16], maximum: bool) {
+    fn reduce<'a, 'b>(pairs: impl Iterator<Item = (&'a mut u16, &'b u16)>, maximum: bool) {
         if maximum {
-            for (a, &b) in target.iter_mut().zip(source) {
+            for (a, &b) in pairs {
                 *a = (*a).max(b);
             }
         } else {
-            for (a, &b) in target.iter_mut().zip(source) {
+            for (a, &b) in pairs {
                 *a = (*a).min(b);
             }
         }
     }
     by_bands(target, w, |first, rows| {
-        for (offset, row) in rows.chunks_exact_mut(w).enumerate() {
-            let y = first + offset;
-            let input = &source[y * w..(y + 1) * w];
+        let inputs = source.chunks_exact(w).skip(first);
+        for (offset, (row, input)) in rows.chunks_exact_mut(w).zip(inputs).enumerate() {
             row.copy_from_slice(input);
             if vertical {
-                let limit = if forward { h - 1 - y } else { y };
-                for shift in 1..=limit.min(window - 1) {
-                    let yy = if forward { y + shift } else { y - shift };
-                    reduce(row, &source[yy * w..(yy + 1) * w], maximum);
+                let y = first + offset;
+                let (start, count) = if forward { (y + 1, gap) } else { (y.saturating_sub(gap), y.min(gap)) };
+                for other in source.chunks_exact(w).skip(start).take(count) {
+                    reduce(row.iter_mut().zip(other), maximum);
                 }
             } else {
-                for shift in 1..=(w - 1).min(window - 1) {
+                for shift in 1..=(w - 1).min(gap) {
                     if forward {
-                        reduce(&mut row[..w - shift], &input[shift..], maximum);
+                        reduce(row.iter_mut().zip(input.iter().skip(shift)), maximum);
                     } else {
-                        reduce(&mut row[shift..], &input[..w - shift], maximum);
+                        reduce(row.iter_mut().skip(shift).zip(input), maximum);
                     }
                 }
             }
@@ -354,6 +355,18 @@ mod wand_closure_tests {
         assert!(ColourFlood::with_gap(u32::MAX, u32::MAX, &[], (0, 0), 8).is_none());
         assert!(ColourFlood::with_gap(9, 9, &[0; 12], (0, 0), 1).is_none());
         assert!(ColourFlood::with_gap(0, 9, &[], (0, 0), 1).is_none());
+    }
+
+    #[test]
+    fn partial_gap_rows_are_refused_before_any_pass() {
+        for (w, h) in [(0, 3), (3, 0), (2, 2), (1, 2), (usize::MAX, 2)] {
+            let mut field = [7, 3, 9];
+            assert!(close_gaps(&mut field, w, h, 1).is_none());
+            assert_eq!(field, [7, 3, 9]);
+        }
+        let pixels = [0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255];
+        let flood = ColourFlood::with_gap(3, 1, &pixels, (2, 0), MAX_WAND_GAP).unwrap();
+        assert_eq!(flood.mask(0.0).data, [0, 0, 255]);
     }
 
     #[test]
@@ -429,23 +442,23 @@ impl ColourFlood {
         if sx >= w || sy >= h || pixels.len() < count.checked_mul(4)? {
             return None;
         }
-        let i = (sy * w + sx) * 4;
-        let target: [u8; 4] = pixels.get(i..i + 4)?.try_into().ok()?;
-        // each worked out once, in bands side by side
+        let seed_index = sy.checked_mul(w)?.checked_add(sx)?;
         let colours = pixels.as_chunks::<4>().0;
+        let target = colours.get(seed_index)?;
+        // each worked out once, in bands side by side
         let mut apart = Vec::new();
         apart.try_reserve_exact(count).ok()?;
         apart.resize(count, 0u16);
         by_bands(&mut apart, w, |first, rows| {
             for (n, p) in rows.iter_mut().zip(colours.iter().skip(first * w)) {
-                *n = channels_apart(p, &target);
+                *n = channels_apart(p, target);
             }
         });
         let gap = gap.min(MAX_WAND_GAP) as usize;
         if gap != 0 {
             close_gaps(&mut apart, w, h, gap)?;
             // Even a narrow region the artist explicitly tapped must remain reachable from its seed.
-            apart[sy * w + sx] = 0;
+            *apart.get_mut(seed_index)? = 0;
         }
         Some(ColourFlood { width, height, seed, apart: Arc::new(apart), reach: Arc::new(OnceLock::new()) })
     }
