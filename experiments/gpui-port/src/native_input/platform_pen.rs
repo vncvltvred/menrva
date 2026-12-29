@@ -243,7 +243,11 @@ impl WaylandTool {
                 let up = input.up(capture, device, None).map_err(FrameError::Input)?;
                 return Ok(Delivery::Tap { down, up });
             }
-            // No extra sample when an up contained no state change.
+            // A bare up needs no sample. A measured lift with an unmappable
+            // frame time must cancel its ticket instead of committing a stale point.
+            if changed && self.active.is_some() && point.is_none() {
+                return Err(FrameError::MissingPointOrTime);
+            }
             return self.release(input, point.filter(|_| changed));
         }
         if !changed && !self.landing {
@@ -415,5 +419,58 @@ mod tests {
         assert_eq!(raw(0.).degrees(), Ok(-60.));
         assert_eq!(raw(1000.).degrees(), Ok(60.));
         assert_eq!(raw(1001.).degrees(), Err(InvalidAxis));
+    }
+
+    #[test]
+    fn wayland_measured_lift_requires_its_frame_time() {
+        use super::{Change, Command, ContactKey, Delivery, FrameError, Hit, NativeInput, Route, WaylandTool};
+        use crate::input_bridge::{Focus, Kind, Pressure};
+        use crate::viewport::{Geometry, LogicalRect, TargetLimits};
+        use std::time::Duration;
+
+        for (eraser, kind) in [(false, Kind::Stylus), (true, Kind::StylusEraser)] {
+            for leave in [false, true] {
+                let mut input = NativeInput::new(Route::NativeOnly).unwrap();
+                let geometry = Geometry::new(
+                    LogicalRect { left: 0., top: 0., width: 64., height: 48. },
+                    1.,
+                    TargetLimits { max_edge: 256, max_bytes: 1 << 18 },
+                )
+                .unwrap();
+                input.set_geometry(Some(geometry)).unwrap();
+                input.set_focus(Focus::Canvas).unwrap();
+                let slot = ContactKey { device: 7, contact: 1 };
+                let mut tool = WaylandTool::new(input.epoch(), slot, eraser);
+                let mut feed = |event| tool.change(&mut input, Hit::Canvas, event);
+                let timed = |ms| Change::Frame(Some(Duration::from_millis(ms)));
+                let press = [Change::Motion(5., 6.), Change::Down, Change::Pressure(32768)];
+                for event in press {
+                    assert_eq!(feed(event), Ok(Delivery::Empty));
+                }
+                let Ok(Delivery::One(Command::Down { id, kind: actual, .. })) = feed(timed(1)) else { panic!() };
+                assert_eq!(actual, kind);
+
+                // A mapped zero-pressure lift remains an actual final sample.
+                assert_eq!(feed(Change::Pressure(0)), Ok(Delivery::Empty));
+                assert_eq!(feed(Change::Up), Ok(Delivery::Empty));
+                let Ok(Delivery::One(Command::Up { id: end, sample: Some(sample) })) = feed(timed(2)) else { panic!() };
+                assert_eq!((end, sample.pressure, sample.time_ms), (id, Pressure::Measured(0.), 2.));
+
+                for event in press {
+                    assert_eq!(feed(event), Ok(Delivery::Empty));
+                }
+                let Ok(Delivery::One(Command::Down { id: next, .. })) = feed(timed(3)) else { panic!() };
+                assert_ne!(next, id);
+                let change = if eraser { Change::Motion(9., 10.) } else { Change::Pressure(0) };
+                assert_eq!(feed(change), Ok(Delivery::Empty));
+                assert_eq!(feed(Change::Up), Ok(Delivery::Empty));
+                if leave {
+                    assert_eq!(feed(Change::ProximityOut), Ok(Delivery::Empty));
+                }
+                assert_eq!(feed(Change::Frame(None)), Ok(Delivery::One(Command::CancelOne { id: next })));
+                assert_eq!(feed(timed(4)), Err(FrameError::Retired));
+                assert_eq!(input.count(), 0);
+            }
+        }
     }
 }
