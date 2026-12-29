@@ -3,6 +3,8 @@ pub mod admission;
 #[cfg(feature = "core-adapter")]
 pub mod artwork;
 pub mod exit;
+#[cfg(feature = "core-adapter")]
+pub mod host_bridge;
 pub mod lifecycle;
 pub mod paths;
 pub mod png;
