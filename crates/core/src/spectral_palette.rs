@@ -1144,7 +1144,7 @@ mod tests {
         let b = [9192, 0, 0, 0, 500];
         assert_ne!(a, b);
         assert_eq!(hash_slot(checked_stock(a).unwrap()), hash_slot(checked_stock(b).unwrap()));
-        let source = |x: usize, _| Some(if x % 2 == 0 { a } else { b });
+        let source = |x: usize, _| Some(if x.is_multiple_of(2) { a } else { b });
         let display = |_, _, p: Projected| Ok(DisplayPixel { rgba: p.rgba, clipped: false });
         let mut old = Projector::new(p.clone());
         let mut actual = Projector::new(p.clone());

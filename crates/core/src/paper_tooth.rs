@@ -269,12 +269,12 @@ fn synthetic_value(p: Preset, f: Field, x: usize, y: usize) -> u8 {
         }
         (Preset::Granular, Field::Fiber) => noise(x, y, 16, 0x996b_252d) as u8,
         (Preset::Woven, Field::Height) => {
-            let ridge = if ((x / 16) + (y / 16)) % 2 == 0 { tri(x) } else { tri(y) };
+            let ridge = if ((x / 16) + (y / 16)).is_multiple_of(2) { tri(x) } else { tri(y) };
             byte(40 + ridge as i32 * 26 + (noise(x, y, 4, 0xa6f2_1e34) as i32 - 128) / 7)
         }
         (Preset::Woven, Field::Absorption) => byte(50 + (noise(x, y, 32, 0x76c2_33de) * 170 / 255) as i32),
         (Preset::Woven, Field::Fiber) => {
-            if ((x / 16) + (y / 16)) % 2 == 0 {
+            if ((x / 16) + (y / 16)).is_multiple_of(2) {
                 128
             } else {
                 0

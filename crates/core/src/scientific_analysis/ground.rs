@@ -133,7 +133,11 @@ pub fn prove(width: u32, height: u32, rgba: &[u8], encoding: Encoding, options: 
     for row in 0..h {
         for col in 0..w {
             let i = ((options.roi.y as usize + row) * sw + options.roi.x as usize + col) * 4;
-            let p: [u8; 4] = rgba[i..i + 4].try_into().map_err(|_| AnalysisError::InvalidLength)?;
+            let p: [u8; 4] = rgba
+                .get(i..i + 4)
+                .ok_or(AnalysisError::InvalidLength)?
+                .try_into()
+                .map_err(|_| AnalysisError::InvalidLength)?;
             let a = p[3];
             out.alpha.push(a);
             out.alpha_sum += u64::from(a);
@@ -146,11 +150,13 @@ pub fn prove(width: u32, height: u32, rgba: &[u8], encoding: Encoding, options: 
             let color = node(p, encoding, AlphaPolicy::ExcludeTransparent, 0.)?.rgb();
             let t = f64::from(a) / 255.;
             let mut yy = [0.; 2];
-            for j in 0..2 {
-                let composed = color.map(|v| v * t + grounds[j] * (1. - t));
-                yy[j] = y(composed);
-                out.mean_y[j] += yy[j];
-                out.previews[j].push(composed.map(encoded));
+            for (((ground, luminance), mean), preview) in
+                grounds.into_iter().zip(&mut yy).zip(&mut out.mean_y).zip(&mut out.previews)
+            {
+                let composed = color.map(|v| v * t + ground * (1. - t));
+                *luminance = y(composed);
+                *mean += *luminance;
+                preview.push(composed.map(encoded));
             }
             let d = yy[1] - yy[0];
             out.mean_delta_y += d;
@@ -165,17 +171,17 @@ pub fn prove(width: u32, height: u32, rgba: &[u8], encoding: Encoding, options: 
     for row in 0..h {
         for col in 0..w {
             let i = row * w + col;
-            let a = luminance[i];
+            let a = *luminance.get(i).ok_or(AnalysisError::InvalidDimensions)?;
             if col + 1 < w {
-                let b = luminance[i + 1];
+                let b = *luminance.get(i + 1).ok_or(AnalysisError::InvalidDimensions)?;
                 let c = classify(b[0] - a[0], b[1] - a[1], options.threshold);
-                out.right[i] = c;
+                *out.right.get_mut(i).ok_or(AnalysisError::InvalidDimensions)? = c;
                 out.x.add(c);
             }
             if row + 1 < h {
-                let b = luminance[i + w];
+                let b = *luminance.get(i + w).ok_or(AnalysisError::InvalidDimensions)?;
                 let c = classify(b[0] - a[0], b[1] - a[1], options.threshold);
-                out.down[i] = c;
+                *out.down.get_mut(i).ok_or(AnalysisError::InvalidDimensions)? = c;
                 out.y.add(c);
             }
         }

@@ -384,7 +384,7 @@ fn actual_model_flat_uv_refuses_oil_stores_but_keeps_ordinary_paint() {
     s.stroke_end(vec![sample(208., 150., 116.)]);
     let painted = actual();
     assert_ne!(painted.0, before.0);
-    assert!(painted.0.chunks_exact(4).any(|p| p[3] > 0));
+    assert!(painted.0.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
     assert!(painted.1 > before.1);
     assert_eq!(gpu.errors(), 0);
     eprintln!("MODEL OIL ADMISSION NATIVE EXECUTED: real shown and flat model refusal, ordinary UV paint intact");
@@ -521,7 +521,7 @@ fn actual_model_albedo_scientific_texture_owner_and_view_independence() {
     assert_eq!(a.encoding, Encoding::SrgbPremultipliedRgba8);
     assert_eq!(a.source_dimensions, [64, 64]);
     assert_eq!(a.pixels.rgba, shown.textures().first().unwrap().clone());
-    assert!(a.pixels.rgba.chunks_exact(4).all(|p| p == [180, 31, 57, 255]));
+    assert!(a.pixels.rgba.as_chunks::<4>().0.iter().all(|p| *p == [180, 31, 57, 255]));
     assert_eq!(s.edits(), before);
     assert_eq!(s.profile(), profile);
     assert_eq!(s.color(), colour);
@@ -547,7 +547,7 @@ fn actual_model_albedo_scientific_texture_owner_and_view_independence() {
     let b = capture();
     assert_eq!(b.stamp.model_texture_set(), Some(1));
     assert_ne!(a.stamp, b.stamp);
-    assert!(b.pixels.rgba.chunks_exact(4).all(|p| p == [17, 93, 201, 255]));
+    assert!(b.pixels.rgba.as_chunks::<4>().0.iter().all(|p| *p == [17, 93, 201, 255]));
     assert_eq!(b.pixels.rgba, shown.textures().first().unwrap().clone());
     // Actual ordinary projected pen reaches the selected set, not invented UVs.
     // Find a real point belonging to its visible mesh through the native hit owner.
