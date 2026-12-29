@@ -35,3 +35,5 @@ pub mod shortcut_binding;
 pub mod frame_publisher;
 
 pub mod model_layers_panel;
+
+pub mod studio_status;
