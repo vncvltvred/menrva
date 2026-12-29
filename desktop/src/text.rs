@@ -225,10 +225,8 @@ pub struct TextEditor {
     told: (usize, usize),
     /// Editing just began: the field takes the keys with all its text chosen.
     choose_all: bool,
-    /// The style sheet is open in the bar's place; the text as it was when it opened (its
-    /// Cancel); and which of its pages shows when they don't all fit.
+    /// The style sheet is open in the bar's place; and which of its pages shows when they don't all fit.
     style_open: bool,
-    before_style: Option<TextInfo>,
     page: usize,
     drawer: Drawer,
     geometry: Option<Geometry>,
@@ -384,7 +382,6 @@ impl TextEditor {
         self.told = self.chosen;
         self.choose_all = true;
         self.style_open = false;
-        self.before_style = None;
         self.dragging = None;
         self.background = None;
         self.clicked = None;
@@ -558,10 +555,13 @@ impl TextEditor {
             .fixed_pos(pos2(screen.left(), screen.bottom() - tall))
             .order(Order::Foreground)
             .fade_in(false)
-            .show(
-                ctx,
-                |ui| if self.style_open { self.style_sheet(ui, look, session, screen) } else { self.bar(ui, screen) },
-            )
+            .show(ctx, |ui| {
+                if self.style_open {
+                    self.style_sheet(ui, look, session, screen)
+                } else {
+                    self.bar(ui, session, screen)
+                }
+            })
             .inner;
         said.or(asked)
     }
@@ -859,7 +859,7 @@ impl TextEditor {
     }
 
     /// Along the bottom: Edit style on the right.
-    fn bar(&mut self, ui: &mut egui::Ui, screen: Rect) -> Option<Said> {
+    fn bar(&mut self, ui: &mut egui::Ui, session: &CanvasSession, screen: Rect) -> Option<Said> {
         let bar = Rect::from_min_max(pos2(screen.left(), screen.bottom() - TEXT_BAR), screen.max);
         ui.allocate_rect(bar, Sense::click());
         ui.painter().rect_filled(bar, 0, argb(KEYBOARD_BAR));
@@ -873,8 +873,9 @@ impl TextEditor {
             argb(SHEET_INK),
         );
         if ui.interact(words.expand(8.0), ui.scope_id().with("edit style"), Sense::click()).clicked() {
-            self.before_style = self.info.clone();
-            self.style_open = true;
+            if session.text_style_begin() {
+                self.style_open = true;
+            }
         }
         None
     }
@@ -911,6 +912,7 @@ impl TextEditor {
         painter.circle_filled(keyboard.center(), 22.0, argb(KEYBOARD_DISC));
         look.icon(ui, &icons::KEYBOARD, keyboard.center(), 40.0, ink);
         if tapped(ui, keyboard, "keyboard") {
+            let _ = session.text_style_end(true);
             self.style_open = false;
         }
         // cut, copy and paste
@@ -959,10 +961,9 @@ impl TextEditor {
             said = self.import_font(session);
         }
         if tapped(ui, cancel, "cancel") {
-            // the text, where it is and its width stay
-            if let (Some(before), Some(now)) = (self.before_style.clone(), self.info.as_ref()) {
-                let (typed, x, y, width) = (now.text.clone(), now.x, now.y, now.width);
-                self.change(session, |i| *i = TextInfo { text: typed, x, y, width, ..before });
+            if let Some(restored) = session.text_style_end(false) {
+                self.info = Some(restored);
+                self.draw(session);
             }
             self.style_open = false;
         }

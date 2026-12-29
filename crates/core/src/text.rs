@@ -226,9 +226,35 @@ pub(crate) struct TextEdit {
     side: Option<SideDrag>,
     handle: Option<HandleDrag>,
     typing: Typing,
+    style_preview: Option<StylePreview>,
+}
+
+/// The unstyled branch of the current inspector transaction. Text edits and selection
+/// changes continue on both branches; only the temporary formatting diverges.
+struct StylePreview {
+    text: LayerText,
+    typing: Typing,
 }
 
 impl TextEdit {
+    fn choose(&mut self, start: usize, end: usize) {
+        self.typing.choose(start, end);
+        if let Some(preview) = &mut self.style_preview {
+            preview.typing.choose(start, end);
+        }
+    }
+
+    fn follow_preview_words(&mut self, words: &str) {
+        if let Some(preview) = &mut self.style_preview
+            && preview.text.text != words
+        {
+            let runs = text_runs::edited(&preview.text, words, &preview.typing);
+            preview.text.text = words.to_owned();
+            preview.text.set_runs(runs);
+            preview.typing.picked = None;
+        }
+    }
+
     /// Exactly the document metadata the existing Keep path retains.
     /// A new empty text row or an unchanged existing edit is restored
     /// from its before document, rather than kept as a new step.
@@ -445,8 +471,16 @@ impl CanvasSession {
         // all of it chosen as it begins; what is typed takes the colour chosen now
         let count = st.doc.layer(layer).and_then(|l| l.text.as_ref()).map_or(0, |t| t.text.chars().count());
         let typing = Typing { chosen: (0, count), picked: None, colour: Some(st.color) };
-        st.text_edit =
-            Some(TextEdit { layer, before, steps: Vec::new(), undone: Vec::new(), side: None, handle: None, typing });
+        st.text_edit = Some(TextEdit {
+            layer,
+            before,
+            steps: Vec::new(),
+            undone: Vec::new(),
+            side: None,
+            handle: None,
+            typing,
+            style_preview: None,
+        });
         // a new layer is clear: its first drawing needn't wipe the rest of it
         st.text_drawn = id.is_none().then_some(IRect::EMPTY);
         st.revision += 1;
@@ -469,6 +503,7 @@ impl CanvasSession {
         // where a transform has it stays
         now.transform = before.transform;
         if now.text != before.text {
+            edit.follow_preview_words(&now.text);
             // text of one look given another with its words: what it had takes that look too
             if before.runs.is_empty() && now.runs.is_empty() {
                 before.set_look(&now.run(0));
@@ -491,7 +526,7 @@ impl CanvasSession {
     /// change of the text, not before: a change is found against where they were.
     pub fn text_select(&self, start: u32, end: u32) {
         if let Some(edit) = self.shared.lock().text_edit.as_mut() {
-            edit.typing.choose(start as usize, end as usize);
+            edit.choose(start as usize, end as usize);
         }
     }
 
@@ -513,7 +548,7 @@ impl CanvasSession {
             2 => crate::text_draw::word_at(&info.text, at),
             _ => (0, info.text.chars().count()),
         };
-        edit.typing.choose(start, end);
+        edit.choose(start, end);
         Some(vec![start as u32, end as u32])
     }
 
@@ -542,11 +577,54 @@ impl CanvasSession {
             if count == 0 {
                 text.set_look(&look);
             }
-            edit.typing.chosen = (start, start);
+            edit.choose(start, start);
             edit.typing.picked = Some(look);
         }
         if st.doc.set_text(layer, text) {
             st.revision += 1;
+        }
+        edited(st).map(|(_, now)| now)
+    }
+
+    /// Start a style inspector transaction: retain the current document formatting and
+    /// caret typing style, without closing or replacing the live text edit.
+    pub fn text_style_begin(&self) -> bool {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        let Some(edit) = st.text_edit.as_mut() else { return false };
+        if edit.style_preview.is_some() {
+            return true;
+        }
+        let Some(text) = st.doc.layer(edit.layer).and_then(|l| l.text.clone()) else { return false };
+        edit.style_preview = Some(StylePreview { text, typing: edit.typing.clone() });
+        true
+    }
+
+    /// Keep the inspector changes, or restore the original character styles and typing
+    /// style while preserving the current words, selection, placement and box width.
+    /// The edit remains open and can still be undone as a single text edit.
+    pub fn text_style_end(&self, keep: bool) -> Option<TextInfo> {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        let edit = st.text_edit.as_mut()?;
+        let layer = edit.layer;
+        if let Some(mut preview) = edit.style_preview.take()
+            && !keep
+        {
+            let current = st.doc.layer(layer)?.text.as_ref()?;
+            // All ordinary word changes are mirrored while the preview is active;
+            // do not apply stale runs if another path replaced the text.
+            if preview.text.text != current.text {
+                return edited(st).map(|(_, now)| now);
+            }
+            preview.text.origin = current.origin;
+            preview.text.width = current.width;
+            preview.text.transform = current.transform;
+            preview.typing.choose(edit.typing.chosen.0, edit.typing.chosen.1);
+            edit.typing = preview.typing;
+            if st.doc.set_text(layer, preview.text) {
+                st.revision += 1;
+            }
         }
         edited(st).map(|(_, now)| now)
     }
@@ -727,7 +805,7 @@ impl CanvasSession {
             TextHandle::Start => (at.min(crate::text_draw::letter_before(&info.text, fixed)), fixed),
             TextHandle::End => (fixed, at.max(crate::text_draw::letter_after(&info.text, fixed))),
         };
-        st.text_edit.as_mut()?.typing.choose(start, end);
+        st.text_edit.as_mut()?.choose(start, end);
         Some(vec![start as u32, end as u32])
     }
 
@@ -1636,6 +1714,49 @@ pub(crate) mod tests {
         assert!(s.redo().is_some());
         assert_eq!(s.layer_text(a).unwrap(), after);
         assert_eq!(s.layer_text(b).unwrap(), b_before);
+    }
+
+    #[test]
+    fn cancelling_style_inspector_restores_preexisting_caret_style() {
+        let s = CanvasSession::new(400, 400);
+        let id = s.text_begin(None, text("ab")).unwrap();
+        s.text_select(1, 1);
+        let before = s.text_restyle(1, 1, TextStyleChange::Size { size: 24.0 }).unwrap();
+        assert!(s.text_style_begin());
+        s.text_restyle(1, 1, TextStyleChange::Size { size: 40.0 });
+        assert_eq!(s.text_look(1, 1).unwrap().size, 40.0);
+        assert!(s.text_style_begin()); // reopening the same inspector does not replace its original checkpoint
+        assert_eq!(s.text_style_end(false).unwrap(), before);
+        assert_eq!(s.editing_text(), Some(id));
+        assert_eq!(s.text_look(1, 1).unwrap().size, 24.0);
+        let typed = s.set_text(TextInfo { text: "axb".to_owned(), ..before }).unwrap();
+        assert_eq!(typed.each_run().iter().map(|r| r.size).collect::<Vec<_>>(), [20.0, 24.0, 20.0]);
+    }
+
+    #[test]
+    fn cancelling_style_inspector_keeps_word_edits_with_the_original_run_mapping_and_box() {
+        let s = CanvasSession::new(400, 400);
+        let id = s.text_begin(None, text("abcd")).unwrap();
+        s.text_select(2, 3);
+        s.text_restyle(2, 3, TextStyleChange::Size { size: 30.0 }).unwrap();
+        s.text_select(0, 4);
+        assert!(s.text_style_begin());
+        let changed = s.text_restyle(0, 4, TextStyleChange::Size { size: 40.0 }).unwrap();
+        s.text_select(1, 2);
+        s.set_text(TextInfo { text: "acd".to_owned(), x: 110.0, width: 180.0, ..changed }).unwrap();
+        s.text_select(1, 1);
+        let restored = s.text_style_end(false).unwrap();
+        assert_eq!((restored.text.as_str(), restored.x, restored.width), ("acd", 110.0, 180.0));
+        assert_eq!(
+            restored.each_run().iter().map(|r| (r.len, r.size)).collect::<Vec<_>>(),
+            [(1, 20.0), (1, 30.0), (1, 20.0)]
+        );
+        assert_eq!(s.editing_text(), Some(id));
+        assert!(s.text_style_begin());
+        s.text_restyle(0, 3, TextStyleChange::Size { size: 28.0 }).unwrap();
+        let kept = s.text_style_end(true).unwrap();
+        assert_eq!(s.text_style_end(false).unwrap(), kept);
+        assert_eq!(kept.each_run()[0].size, 28.0);
     }
 
     #[test]

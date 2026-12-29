@@ -7810,21 +7810,28 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         refreshTextLook()
     }
 
-    /** The text as it was when the style sheet opened, for its Cancel. */
-    private var textBeforeStyle: TextInfo? = null
-
     /** The canvas's dots per inch. */
     fun canvasDpi(): Float = session?.info()?.dpi?.takeIf { it.isFinite() }?.coerceAtLeast(1f) ?: 132f
 
     fun openTextStyle() {
-        textBeforeStyle = textInfo
-        textStyleOpen = true
+        if (session?.textStyleBegin() == true) textStyleOpen = true
     }
 
-    /** The style sheet's Cancel: its changes go back (the text, where it is and its width stay), and the keyboard returns. */
-    fun cancelTextStyle() {
-        textBeforeStyle?.let { before -> changeText { before.copy(text = it.text, x = it.x, y = it.y, width = it.width) } }
+    fun closeTextStyle() {
+        session?.textStyleEnd(true)
         textStyleOpen = false
+        textKeyboard = true
+    }
+
+    /** Cancel only the temporary character/paragraph styling; the words and box stay. */
+    fun cancelTextStyle() {
+        session?.textStyleEnd(false)?.let {
+            textInfo = it
+            renderText()
+            refreshTextLook()
+        }
+        textStyleOpen = false
+        textKeyboard = true
     }
 
     private val systemClipboard get() = getApplication<Application>().getSystemService(android.content.ClipboardManager::class.java)

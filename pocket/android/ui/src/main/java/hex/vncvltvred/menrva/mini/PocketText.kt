@@ -76,7 +76,6 @@ class PocketTextEdit(private val scope: CoroutineScope, private val app: Applica
     /** The message bar. */
     var said: (String, String) -> Unit = { _, _ -> }
 
-    private var beforeStyle: TextInfo? = null
     private var job: Job? = null
     private var generation = 0
 
@@ -287,7 +286,7 @@ class PocketTextEdit(private val scope: CoroutineScope, private val app: Applica
 
     /** Edit style: the sheet in the keyboard's place, Typeface first, its changes kept to cancel. */
     fun openStyle() {
-        beforeStyle = info
+        if (session?.textStyleBegin() != true) return
         menu = false
         styleTab = 0
         styleTall = false
@@ -296,14 +295,21 @@ class PocketTextEdit(private val scope: CoroutineScope, private val app: Applica
 
     /** The sheet's keyboard button: the keyboard back, the sheet's changes kept. */
     fun showKeyboard() {
+        if (styleOpen) session?.textStyleEnd(true)
         styleOpen = false
         keyboard = true
     }
 
-    /** The sheet's Cancel: its changes go back (the words, place and width stay) and the edit ends. */
+    /** Cancel only the inspector's styling; keep editing the same text. */
     fun cancelStyle() {
-        beforeStyle?.let { b -> change { b.copy(text = it.text, x = it.x, y = it.y, width = it.width) } }
-        end(true)
+        session?.textStyleEnd(false)?.let {
+            info = it
+            render()
+            refreshLook()
+        }
+        styleOpen = false
+        keyboard = true
+        menu = false
     }
 
     private val clipboard get() = app.getSystemService(android.content.ClipboardManager::class.java)

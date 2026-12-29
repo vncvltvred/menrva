@@ -126,8 +126,6 @@ final class TextTool {
     /// text never turned.
     @ObservationIgnored private var matrix: [CGFloat] = [1, 0, 0, 1, 0, 0]
 
-    /// The text as it was when the style sheet opened, for its Cancel.
-    @ObservationIgnored private var beforeStyle: TextInfo?
     @ObservationIgnored private let queue = DispatchQueue(label: "text", qos: .userInitiated)
     @ObservationIgnored private let waiting = NSLock()
     @ObservationIgnored private var drawAsked = false
@@ -317,25 +315,23 @@ final class TextTool {
     }
 
     func openStyle() {
-        beforeStyle = info
-        styleOpen = true
+        if model.session.textStyleBegin() { styleOpen = true }
     }
 
     func closeStyle() {
+        model.session.textStyleEnd(keep: true)
         styleOpen = false
     }
 
-    /// The style sheet's Cancel: its changes go back (the text, where it is and its width stay), and
-    /// the keyboard returns.
+    /// Cancel only the inspector's styling; continue editing the same text.
     func cancelStyle() {
-        if let before = beforeStyle {
-            change { now in
-                let kept = (now.text, now.x, now.y, now.width)
-                now = before
-                (now.text, now.x, now.y, now.width) = kept
-            }
+        if let restored = model.session.textStyleEnd(keep: false) {
+            info = restored
+            render()
+            refreshLook()
         }
         styleOpen = false
+        keyboard = true
     }
 
     /// Copies the selected text (all of it if none is), and with `cut` takes it out.

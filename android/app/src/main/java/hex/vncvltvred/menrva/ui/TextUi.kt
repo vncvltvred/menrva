@@ -403,7 +403,7 @@ private fun TextStyleSheet(vm: CanvasViewModel, info: TextInfo, width: Dp, room:
             .pointerInput(Unit) { awaitEachGesture { awaitFirstDown().consume() } },
     ) {
         Row(Modifier.fillMaxWidth().height(52.dp).background(SheetBar).padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            SheetIcon(PcIcons.Keyboard, tr("Keyboard"), Modifier.size(44.dp).clip(CircleShape).background(KeyboardDisc), 40.dp) { vm.textStyleOpen = false }
+            SheetIcon(PcIcons.Keyboard, tr("Keyboard"), Modifier.size(44.dp).clip(CircleShape).background(KeyboardDisc), 40.dp) { vm.closeTextStyle() }
             Row(
                 Modifier.weight(1f).kineticHorizontalScroll(rememberScrollState()).padding(horizontal = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
