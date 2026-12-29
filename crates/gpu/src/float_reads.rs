@@ -28,9 +28,24 @@ use crate::{Gpu, GpuError};
 #[derive(Default)]
 pub(crate) struct FloatReads {
     found: Mutex<Vec<(wgpu::TextureFormat, bool)>>,
+    liquify_truncates: std::sync::OnceLock<bool>,
 }
 
 impl Gpu {
+    /// Only needed when float blending works but the field itself needs integers.
+    /// Check once at pipeline setup, never during a stroke. An unrecognized rule,
+    /// failed probe or unreadable half texture leaves the nearest-even rule intact.
+    pub(crate) fn liquify_blend_truncates(&self) -> bool {
+        *self.float_reads.liquify_truncates.get_or_init(|| {
+            let probe = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                read_back(self, wgpu::TextureFormat::Rgba16Float, true)
+            }));
+            let matches = matches!(probe, Ok(Ok((n, 0))) if n == (SIDE * SIDE) as usize);
+            log::info!("Liquify additive half blend truncates after a full-precision add: {matches}");
+            matches
+        })
+    }
+
     /// Whether this device reads back what a pass draws into a texture of float `format`, as the
     /// next pass reads it (see the module's note): checked the first time it is asked on OpenGL
     /// (ES), once a run for each format; taken as so elsewhere (unless a test settled it).
@@ -107,11 +122,40 @@ fn fs_read_one(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 }
 ";
 
+/// Probe the actual additive attachment used for Liquify. At +/-1.5 one
+/// binary16 ulp is 4/4096. Increments of 1, 3, 5 and 7 units distinguish rounding
+/// toward zero from nearest, in both directions. Blue cancels the base to
+/// verify the incoming value was not rounded to half before the addition.
+pub(crate) const LIQUIFY_BLEND: &str = r"
+@group(0) @binding(0) var drawn: texture_2d<f32>;
+
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let p = array(vec2(-1.0, -3.0), vec2(-1.0, 1.0), vec2(3.0, 1.0));
+    return vec4(p[i], 0.0, 1.0);
+}
+
+@fragment
+fn fs_draw(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let delta = (2.0 * floor(pos.x) + 1.0) / 4096.0;
+    return vec4<f32>(delta, -delta, delta - 1.5, 0.0);
+}
+
+@fragment
+fn fs_read(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let q = vec2<i32>(pos.xy);
+    let sum = select(1.5, 1.5009765625, q.x >= 2);
+    let residual = (2.0 * f32(q.x) + 1.0) / 4096.0;
+    let right = all(textureLoad(drawn, q, 0).xyz == vec3<f32>(sum, -sum, residual));
+    return select(vec4<f32>(0.0, 1.0, 0.0, 1.0), vec4<f32>(1.0, 0.0, 0.0, 1.0), right);
+}
+";
+
 /// Whether this GPU reads back what is drawn into float `format`, said in the log with what it
 /// took; a check that can't be made is taken as not.
 fn checked(gpu: &Gpu, format: wgpu::TextureFormat) -> bool {
     let started = Instant::now();
-    let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read_back(gpu, format)));
+    let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read_back(gpu, format, false)));
     let ms = started.elapsed().as_secs_f64() * 1e3;
     let all = (SIDE * SIDE) as usize;
     match read {
@@ -143,7 +187,7 @@ fn checked(gpu: &Gpu, format: wgpu::TextureFormat) -> bool {
 /// A texture of `format`, made as the canvas makes Liquify's field (and 3D painting its distances),
 /// drawn into by one pass and read by the next: how many of its texels read as drawn, and how many
 /// as nothing (all its channels, or the one a format of one channel has).
-fn read_back(gpu: &Gpu, format: wgpu::TextureFormat) -> Result<(usize, usize), GpuError> {
+fn read_back(gpu: &Gpu, format: wgpu::TextureFormat, blend: bool) -> Result<(usize, usize), GpuError> {
     let device = &gpu.device;
     let needed = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT;
     if !gpu.adapter.get_texture_format_features(format).allowed_usages.contains(needed) {
@@ -179,7 +223,7 @@ fn read_back(gpu: &Gpu, format: wgpu::TextureFormat) -> Result<(usize, usize), G
     );
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("float reads check"),
-        source: wgpu::ShaderSource::Wgsl(CHECK.into()),
+        source: wgpu::ShaderSource::Wgsl((if blend { LIQUIFY_BLEND } else { CHECK }).into()),
     });
     let binds = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("float reads check"),
@@ -217,7 +261,7 @@ fn read_back(gpu: &Gpu, format: wgpu::TextureFormat) -> Result<(usize, usize), G
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
-                        blend: None,
+                        blend: (blend && fs == "fs_draw").then_some(crate::canvas::ADD),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                 }),
@@ -243,16 +287,18 @@ fn read_back(gpu: &Gpu, format: wgpu::TextureFormat) -> Result<(usize, usize), G
     let mut encoder =
         device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("float reads check") });
     for (into, pipeline, bound) in [(&view, &draw, None), (&target, &read, Some(&bind))] {
+        let clear = if blend && bound.is_none() {
+            wgpu::Color { r: 1.5, g: -1.5, b: 1.5, a: 0.0 }
+        } else {
+            wgpu::Color::TRANSPARENT
+        };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("float reads check"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: into,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store },
             })],
             depth_stencil_attachment: None,
             timestamp_writes: None,

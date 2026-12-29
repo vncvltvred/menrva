@@ -44,6 +44,7 @@ pub(crate) const SHADERS: &[(&str, &str)] = &[
     ("crop", include_str!("shaders/crop.wgsl")),
     ("filter", include_str!("shaders/filter.wgsl")),
     ("liquify", include_str!("shaders/liquify.wgsl")),
+    ("liquify additive half blend check", crate::float_reads::LIQUIFY_BLEND),
     (
         "smudge",
         concat!(

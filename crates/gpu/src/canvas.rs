@@ -4918,6 +4918,8 @@ pub(crate) struct Abilities {
     /// The format liquify's field takes here, where liquify can run in floats (it adds its stamps
     /// up in half floats, and the field's offsets are floats); else it runs in integers.
     pub(crate) liquify_format: Option<wgpu::TextureFormat>,
+    /// The packed fallback can reproduce this device's signed, additive half blend.
+    pub(crate) liquify_truncates: bool,
     /// Whether the compute passes run (see [`Gpu::computes`]; not where the device's smudge windows
     /// come out wrong: see `window_check.rs`): without them smudges, wet paint and strokes laid by
     /// their rule go through the fragment passes (see `fragments.rs`).
@@ -4939,9 +4941,11 @@ pub(crate) struct Abilities {
 impl Abilities {
     pub(crate) fn of(gpu: &Gpu) -> Abilities {
         let floats = gpu.draws_half_floats();
+        let field = if floats { liquify_format(gpu) } else { None };
         Abilities {
             stroke_format: if floats { STROKE_FORMAT } else { LAYER_FORMAT },
-            liquify_format: if floats { liquify_format(gpu) } else { None },
+            liquify_format: field,
+            liquify_truncates: floats && field.is_none() && gpu.liquify_blend_truncates(),
             computes: gpu.computes() && gpu.windows_found() != Some(Windows::Unsound),
             miscompiled_carry: gpu.carry_fault() == CarryFault::Miscompiled,
             blank_in_place: gpu.carry_fault() == CarryFault::InPlaceBlank,
@@ -21179,7 +21183,14 @@ impl Pipelines {
         // them, reads them back wrong (see `float_reads.rs`), or couldn't make those passes
         let liquify_bits = if liquify.is_none() {
             liquify_passes(device, "in integers", || {
-                fragments::LiquifyBits::new(device, kept, &uniform_layout, &transform_layout, &filter_module)
+                fragments::LiquifyBits::new(
+                    device,
+                    kept,
+                    &uniform_layout,
+                    &transform_layout,
+                    &filter_module,
+                    abilities.liquify_truncates,
+                )
             })
         } else {
             None
@@ -21500,7 +21511,7 @@ pub(crate) fn liquify_format(gpu: &Gpu) -> Option<wgpu::TextureFormat> {
 }
 
 /// Added to what is there (liquify stamps into the field).
-const ADD: wgpu::BlendState = wgpu::BlendState {
+pub(super) const ADD: wgpu::BlendState = wgpu::BlendState {
     color: wgpu::BlendComponent {
         src_factor: wgpu::BlendFactor::One,
         dst_factor: wgpu::BlendFactor::One,

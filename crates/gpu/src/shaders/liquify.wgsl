@@ -163,6 +163,7 @@ fn fs_step(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 struct LiquifyLot {
     // (stamps in the lot, 1 when the sums so far are read on from), the canvas and the step's part
     // of the field (as `lu` has them)
+    // head.z selects the observed full-input, truncate-after-add rule.
     head: vec4<f32>,
     canvas: vec4<f32>,
     area: vec4<f32>,
@@ -190,6 +191,16 @@ fn to_halves(v: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(to_half(v.x), to_half(v.y), to_half(v.z));
 }
 
+// Signed binary16 conversion toward zero. The sum, not the incoming
+// contribution, is converted on devices matching the additive probe.
+fn half_toward_zero(x: f32) -> f32 {
+    if (abs(x) < 6.1035156e-5) {
+        return trunc(x * 16777216.0) / 16777216.0;
+    }
+    let bounded = clamp(x, -65504.0, 65504.0);
+    return bitcast<f32>(bitcast<u32>(bounded) & 0xffffe000u);
+}
+
 @fragment
 fn fs_sums_bits(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<u32> {
     var sum = vec3<f32>(0.0);
@@ -204,7 +215,13 @@ fn fs_sums_bits(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<u32> {
         if (length(away) >= s.z) {
             continue;
         }
-        sum = to_halves(sum + to_halves(stamp_does(away, s.z, s.w, lot.stamps[2u * k + 1u], lot.canvas.zw)));
+        let value = stamp_does(away, s.z, s.w, lot.stamps[2u * k + 1u], lot.canvas.zw);
+        if (lot.head.z > 0.5) {
+            let total = sum + value;
+            sum = vec3<f32>(half_toward_zero(total.x), half_toward_zero(total.y), half_toward_zero(total.z));
+        } else {
+            sum = to_halves(sum + to_halves(value));
+        }
     }
     return bitcast<vec4<u32>>(vec4<f32>(sum, 0.0));
 }
