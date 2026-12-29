@@ -351,6 +351,7 @@ impl Live {
             returned_actions: self.owner.pending_actions(),
             input_unsettled: !s.touch_input_quiescent() || s.touch_deadline().is_some(),
             editor_open: s.transform_open()
+                || s.studio_brush_id().is_some()
                 || s.is_adjusting()
                 || s.editing_text().is_some()
                 || s.quickshape_info().is_some()

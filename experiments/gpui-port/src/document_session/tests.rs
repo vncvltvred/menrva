@@ -232,6 +232,48 @@ fn guide_history_is_owned_by_the_current_core_editor() -> Result<(), Error> {
 }
 
 #[test]
+fn brush_studio_owns_the_session_until_explicit_end() -> Result<(), Error> {
+    let scratch = Scratch::create()?;
+    let mut d = scratch.fixture()?;
+    let token = d.token().ok_or(Reject::Detached)?;
+    let session = &d.get(token)?.session;
+    let stock = session.current_brush();
+    assert_ne!(stock.id, 0);
+    assert_eq!(session.studio_brush_id(), None);
+    assert!(!d.snapshot(token)?.busy.editor_open);
+    session.studio_begin();
+    assert_eq!(session.studio_brush_id(), Some(stock.id));
+    let state = d.snapshot(token)?;
+    assert!(state.busy.editor_open);
+
+    let path = scratch.0.join("held.procraft");
+    let copy = PackageCopy {
+        target: PackageTarget::Create(path.clone()),
+        seed: 1,
+        time_lapse: None,
+        material_copy_confirmed: false,
+    };
+    assert!(matches!(d.save_package(state.stamp, Some(copy), HostWork::Settled), Err(Error::Busy)));
+    assert!(!path.exists());
+    assert!(matches!(publish(&mut d, state.stamp), Err(Error::Busy)));
+    assert_eq!(d.snapshot(token)?.stamp, state.stamp);
+    assert_eq!(d.save(state.stamp, Save::Cancel, HostWork::Settled)?, SaveResult::Cancelled);
+    let review = retire(&mut d, token)?;
+    assert!(matches!(
+        d.commit(review, Leave::DiscardReviewedChanges, Next::Close, HostWork::Settled),
+        Err(Error::Busy)
+    ));
+    let session = &d.get(token)?.session;
+    assert_eq!(session.studio_brush_id(), Some(stock.id));
+    session.studio_end(false);
+    assert_eq!(session.studio_brush_id(), None);
+    let ready = d.snapshot(token)?;
+    assert!(!ready.busy.editor_open);
+    assert_eq!(d.commit(ready.stamp, Leave::DiscardReviewedChanges, Next::Close, HostWork::Settled)?, None);
+    Ok(())
+}
+
+#[test]
 fn handoff_refuses_each_independent_busy_reason() -> Result<(), Error> {
     let ready = Busy {
         queued: (0, 0),
