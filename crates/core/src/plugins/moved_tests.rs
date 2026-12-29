@@ -162,12 +162,29 @@ fn krita_brushes_on_version_2_makes_and_draws_brushes_as_its_version_1_file_did(
     assert_eq!(card(&new, &id).api, 1, "the app comes with it on version 2");
     let preset = crate::plugin_brushes::tests::square_preset();
     let mut answers = Vec::new();
-    for plugins in [&old, &new] {
+    let legacy = (id.clone(), 0, format!("{id}.krita"));
+    let pipe = (id.clone(), 1, format!("{id}.gimp_pipe"));
+    for (plugins, version_two) in [(&old, false), (&new, true)] {
         assert!(plugins.set_on(id.clone(), true));
         let hooks = plugins.hooks();
         until("its engine", || !hooks.engines_reading(Some("kpp")).is_empty());
-        let engines: Vec<(String, usize, String)> =
-            hooks.engines_reading(None).into_iter().map(|(p, _, at, key)| (p, at, key)).collect();
+        let engines_for = |ending| -> Vec<(String, usize, String)> {
+            hooks.engines_reading(ending).into_iter().map(|(p, _, at, key)| (p, at, key)).collect()
+        };
+        // Menrva's additional GIH engine must not replace or change the legacy Krita routes.
+        let registered = if version_two { vec![legacy.clone(), pipe.clone()] } else { vec![legacy.clone()] };
+        assert_eq!(engines_for(None), registered);
+        for ending in ["kpp", "bundle", "myb"] {
+            assert_eq!(engines_for(Some(ending)), [legacy.clone()]);
+        }
+        if version_two {
+            assert_eq!(engines_for(Some("gih")), [pipe.clone()]);
+            assert_eq!(hooks.engine_studio(&pipe.2), Some(format!("{id}.studio")));
+        } else {
+            assert!(engines_for(Some("gih")).is_empty());
+        }
+        assert!(engines_for(Some("unknown")).is_empty());
+        let engines = engines_for(Some("kpp"));
         let studio = engines.first().and_then(|(_, _, key)| hooks.engine_studio(key));
         let made = crate::plugin_brushes::make_brushes(&hooks, "Square.kpp", &preset);
         let looks: Vec<String> = made
