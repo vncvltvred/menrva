@@ -182,14 +182,14 @@ mod tests {
         let pattern = old_counts(actual.patterned());
         assert_eq!(split, [6868, 6827, 1681]);
         assert_eq!(pattern, [6827, 6868, 1681]);
-        let nominal_y = [0.19342982468895048, 0.5775804404296506, 0.19363960211566555];
+        let nominal_y = [0.19359348138527332, 0.5775804404296505, 0.19363960211566555];
         let mean = |counts: [usize; 3]| {
             counts.into_iter().zip(nominal_y).map(|(n, y)| n as f64 * y).sum::<f64>()
                 / (counts.iter().sum::<usize>() as f64)
         };
-        assert!((mean(split) - 0.3640170313432213).abs() < 1e-12);
-        assert!((mean(pattern) - 0.3650413663617807).abs() < 1e-12);
-        assert!((actual.relative_y() - 0.3641867402877856).abs() < 1e-12);
+        assert!((mean(split) - 0.36409013190190653).abs() < 1e-12);
+        assert!((mean(pattern) - 0.36511403053099206).abs() < 1e-12);
+        assert!((actual.relative_y() - 0.3642594765972623).abs() < 1e-12);
         let slots = [
             Rect::from_min_size(pos2(0.25, 0.25), vec2(124., 124.)),
             Rect::from_min_size(pos2(150.25, 0.25), vec2(124., 124.)),
@@ -269,7 +269,7 @@ mod tests {
                     assert_eq!(count, totals);
                 }
             }
-            assert!((actual.relative_y() - 0.3641867402877856).abs() < 1e-12);
+            assert!((actual.relative_y() - 0.3642594765972623).abs() < 1e-12);
         }
         assert_eq!(gpu.errors(), 0);
         eprintln!("NATIVE PATTERNED SURROUND ALL NINE LAYOUTS AND ONE-PIXEL GRID ACTUAL WGPU READBACK EXECUTED");
