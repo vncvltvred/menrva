@@ -37,22 +37,22 @@ impl Coordinate {
             Self::B => "b*",
         }
     }
-    fn index(self) -> usize {
+    fn select(self, [x, y, z]: [f64; 3]) -> f64 {
         match self {
-            Self::X | Self::Lightness => 0,
-            Self::Y | Self::A => 1,
-            Self::Z | Self::B => 2,
+            Self::X | Self::Lightness => x,
+            Self::Y | Self::A => y,
+            Self::Z | Self::B => z,
         }
     }
     fn value(self, sample: &Measurement) -> f64 {
         match sample.input() {
-            Input::Xyz(v) | Input::Lab(v) => v[self.index()],
+            Input::Xyz(v) | Input::Lab(v) => self.select(v),
         }
     }
     pub fn admits_reading(self, value: f64, sample: &Measurement) -> bool {
         value.is_finite()
             && match self {
-                Self::X | Self::Y | Self::Z => (0.0..=sample.condition().white()[self.index()]).contains(&value),
+                Self::X | Self::Y | Self::Z => (0.0..=self.select(sample.condition().white())).contains(&value),
                 Self::Lightness => (0.0..=100.0).contains(&value),
                 Self::A | Self::B => (-500.0..=500.0).contains(&value),
             }
@@ -148,31 +148,31 @@ fn difference(a: f64, b: f64) -> [f64; 2] {
 // Fixed-size partial expansion, ordered from small to large magnitude.
 // No cancellation to zero merely because larger contributions arrived
 // first. All callers offer at most 2*MAX_PAIRS finite bounded terms.
-fn compensated_sum(values: impl IntoIterator<Item = f64>) -> f64 {
+fn compensated_sum(values: impl IntoIterator<Item = f64>) -> Result<f64, Error> {
     let mut partials = [0.; MAX_PAIRS * 2];
     let mut len = 0;
     for mut x in values {
         let mut next = 0;
         for i in 0..len {
-            let mut y: f64 = partials[i];
+            let mut y: f64 = *partials.get(i).ok_or(Error::Unrepresentable)?;
             if x.abs() < y.abs() {
                 std::mem::swap(&mut x, &mut y);
             }
             let hi = x + y;
             let lo = y - (hi - x);
             if lo != 0. {
-                partials[next] = lo;
+                *partials.get_mut(next).ok_or(Error::Unrepresentable)? = lo;
                 next += 1;
             }
             x = hi;
         }
         if x != 0. {
-            partials[next] = x;
+            *partials.get_mut(next).ok_or(Error::Unrepresentable)? = x;
             next += 1;
         }
         len = next;
     }
-    partials[..len].iter().sum()
+    Ok(partials.get(..len).ok_or(Error::Unrepresentable)?.iter().sum())
 }
 
 /// Estimate the sample SD and Type A standard uncertainty of the mean
@@ -204,10 +204,11 @@ pub fn estimate(
     }
     let mut d = [[0.; 2]; MAX_PAIRS];
     let count = pairs.len();
-    for (i, pair) in pairs.iter().enumerate() {
-        d[i] = difference(pair[0], pair[1]);
+    let d = d.get_mut(..count).ok_or(Error::Unrepresentable)?;
+    for (slot, &[a, b]) in d.iter_mut().zip(pairs) {
+        *slot = difference(a, b);
     }
-    let sum = compensated_sum(d[..count].iter().flat_map(|x| x.iter().copied()));
+    let sum = compensated_sum(d.iter().flat_map(|x| x.iter().copied()))?;
     let n = count as f64;
     let mean_difference = sum / n;
     // Pairwise variance identity:
@@ -216,9 +217,9 @@ pub fn estimate(
     // prematurely rounded large mean, fixed at most 496 pair comparisons).
     let mut scale = 0.;
     let mut ssq = 1.;
-    for i in 0..count {
-        for j in i + 1..count {
-            let v = compensated_sum([d[i][0], d[i][1], -d[j][0], -d[j][1]]).abs();
+    for (i, &[hi, lo]) in d.iter().enumerate() {
+        for &[other_hi, other_lo] in d.iter().skip(i + 1) {
+            let v = compensated_sum([hi, lo, -other_hi, -other_lo])?.abs();
             if v != 0. {
                 if scale < v {
                     ssq = 1. + ssq * (scale / v).powi(2);

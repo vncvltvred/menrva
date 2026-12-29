@@ -118,7 +118,11 @@ pub fn study(lightness: u8, fruit: [i8; 2], geometric: [i8; 2]) -> Option<Study>
 }
 impl Study {
     pub fn sample(&self, plate: Plate) -> Sample {
-        self.samples[plate.index()]
+        let [fruit, geometric] = self.samples;
+        match plate {
+            Plate::Fruit => fruit,
+            Plate::Geometric => geometric,
+        }
     }
     pub fn difference(&self) -> [i16; 2] {
         let [_, fa, fb] = self.samples[0].target;
@@ -126,7 +130,10 @@ impl Study {
         [fa - ga, fb - gb]
     }
     pub fn receipt(&self, left: Plate) -> String {
-        let right = Plate::ALL[1 - left.index()];
+        let right = match left {
+            Plate::Fruit => Plate::Geometric,
+            Plate::Geometric => Plate::Fruit,
+        };
         let mut result = format!(
             "Familiar shape neutral adjustment · nominal CIELAB D65 / sRGB8\nLeft: {}; right: {}\nEach plate: {FOREGROUND} foreground cells; {} ground cells; ground #{GROUND:06X}\n", // i18n: literal — canonical study receipt.
             left.label(),

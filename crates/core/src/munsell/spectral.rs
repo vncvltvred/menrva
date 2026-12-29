@@ -323,7 +323,7 @@ fn parse(name: &str, bytes: &[u8], role: Role) -> Result<Table, Error> {
         let mut cells = line.split(',');
         let nm = cells.next().and_then(|v| v.trim().parse::<u16>().ok()).ok_or(Error::Grid)?;
         let mut v = [0.0; 3];
-        for j in 0..columns {
+        for (j, output) in v.iter_mut().take(columns).enumerate() {
             let cell = cells.next().ok_or(Error::Header)?.trim();
             // Metadata explicitly gives 1964 z_bar last 559 nm (NaN beyond
             // it e.g. 579). Only exact official bytes are eligible for this
@@ -346,7 +346,7 @@ fn parse(name: &str, bytes: &[u8], role: Role) -> Result<Table, Error> {
             if value == 0.0 && cell.bytes().take_while(|&b| b != b'e' && b != b'E').any(|b| matches!(b, b'1'..=b'9')) {
                 return Err(Error::Numeric);
             }
-            v[j] = value;
+            *output = value;
         }
         if cells.next().is_some() {
             return Err(Error::Header);
@@ -370,7 +370,7 @@ fn parse(name: &str, bytes: &[u8], role: Role) -> Result<Table, Error> {
         return Err(Error::Grid);
     }
     let mut values = [[0.0; 3]; N];
-    for (i, nm) in wavelengths().into_iter().enumerate() {
+    for (output, nm) in values.iter_mut().zip(wavelengths()) {
         let offset = nm.checked_sub(first).ok_or(Error::Grid)?;
         if offset % step != 0 {
             return Err(Error::Grid);
@@ -379,12 +379,12 @@ fn parse(name: &str, bytes: &[u8], role: Role) -> Result<Table, Error> {
         if actual != nm {
             return Err(Error::Grid);
         }
-        values[i] = v;
+        *output = v;
     }
     if role != Role::Reflectance {
         // Each admitted function/illuminant needs some positive sample
         // on the actual computation grid. No inferred missing weights.
-        if (0..columns).any(|j| !values.iter().any(|v| v[j] > 0.0)) {
+        if (0..columns).any(|j| !values.iter().any(|v| v.get(j).is_some_and(|&x| x > 0.0))) {
             return Err(Error::Numeric);
         }
     }

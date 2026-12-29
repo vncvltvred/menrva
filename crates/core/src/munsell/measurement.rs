@@ -453,7 +453,9 @@ pub(super) fn xyz_lab(values: Triple, white: Triple) -> Triple {
     let knee = D.powi(3);
     // Compute each normalized axis and f once, just like the original
     // normal path, rather than repeating the cube roots for a* and b*.
-    let [x, y, z] = std::array::from_fn(|i| LabAxis::new(values[i], white[i], knee));
+    let [vx, vy, vz] = values;
+    let [wx, wy, wz] = white;
+    let [x, y, z] = [LabAxis::new(vx, wx, knee), LabAxis::new(vy, wy, knee), LabAxis::new(vz, wz, knee)];
     // In the toe evaluate L*=kappa*Y/Yn directly. Scale first so an
     // admitted tiny nonzero Y is not erased by an intermediate division.
     let l = if y.ratio <= knee { y.value * (KAPPA / y.white) } else { 116.0 * y.f - 16.0 };
@@ -463,12 +465,12 @@ fn bounded_xyz(mut v: Triple, w: Triple, arithmetic: bool) -> Result<Triple, Err
     // Only a Lab inversion may incur roundoff at the mathematical bounds.
     // Direct entered XYZ outside the pilot bounds is refused, never clipped.
     let eps = if arithmetic { 1e-9 } else { 0.0 };
-    for i in 0..3 {
-        if !v[i].is_finite() || v[i] < -eps || v[i] > w[i] + eps {
+    for (value, white) in v.iter_mut().zip(w) {
+        if !value.is_finite() || *value < -eps || *value > white + eps {
             return Err(Error::Input);
         }
         if arithmetic {
-            v[i] = v[i].clamp(0.0, w[i]);
+            *value = value.clamp(0.0, white);
         }
     }
     // In this ordinary object-color model Y=0 is black, not a zero-light
@@ -588,7 +590,9 @@ impl Difference {
     }
 }
 fn difference(a: Triple, b: Triple) -> Difference {
-    let [dl, da, db] = std::array::from_fn(|i| b[i] - a[i]);
+    let [al, aa, ab] = a;
+    let [bl, ba, bb] = b;
+    let [dl, da, db] = [bl - al, ba - aa, bb - ab];
     let ca = a[1].hypot(a[2]);
     let cb = b[1].hypot(b[2]);
     let hue = if ca <= 1e-9 || cb <= 1e-9 {
@@ -653,7 +657,9 @@ impl Hyab {
 /// tiny differences before their magnitude is recovered.
 pub fn compare_hyab(a: &Measurement, b: &Measurement) -> Result<Hyab, Error> {
     comparable_pair(a, b)?;
-    let [dl, da, db] = std::array::from_fn(|i| b.lab[i] - a.lab[i]);
+    let [al, aa, ab] = a.lab;
+    let [bl, ba, bb] = b.lab;
+    let [dl, da, db] = [bl - al, ba - aa, bb - ab];
     Ok(Hyab { lightness: dl.abs(), chromatic: da.hypot(db) })
 }
 
@@ -870,7 +876,7 @@ mod tests {
         // actual atlas C/2 white. The former offset form returned all zero.
         let xyz = [1e-30, 2e-30, 3e-30];
         let dark = sample(Input::Xyz(xyz));
-        near(dark.lab(), [1.8065925925925926e-29, -3.8169189475872057e-29, -8.371616894865862e-30], 1e-42);
+        near(dark.lab(), [1.8065925925925926e-29, -3.816_918_947_587_206e-29, -8.371616894865862e-30], 1e-42);
         assert_eq!(dark.xyz(), xyz);
         let xy = dark.chromaticity().unwrap();
         assert!((xy[0] - 1. / 6.).abs() < 1e-15 && (xy[1] - 1. / 3.).abs() < 1e-15);

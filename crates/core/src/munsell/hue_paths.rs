@@ -14,12 +14,6 @@ pub enum Path {
 }
 impl Path {
     pub const ALL: [Self; 2] = [Self::LinearLight, Self::FixedLabHue];
-    fn index(self) -> usize {
-        match self {
-            Self::LinearLight => 0,
-            Self::FixedLabHue => 1,
-        }
-    }
     fn label(self) -> &'static str {
         match self {
             Self::LinearLight => "Linear-light dilution", // i18n: literal — canonical receipt path.
@@ -167,13 +161,16 @@ impl Study {
         self.source_y
     }
     pub fn sample(&self, path: Path) -> Sample {
-        self.samples[path.index()]
+        match path {
+            Path::LinearLight => self.samples[0],
+            Path::FixedLabHue => self.samples[1],
+        }
     }
 
     /// Copy the shared exact source and both numerical paths at the
     /// five presets plus the artist's selected step (only once).
     pub fn receipt(&self) -> String {
-        let chip = &chips()[self.source];
+        let Some(chip) = chips().get(self.source) else { return String::new() };
         let mut result = format!(
             "Equal-Y chroma paths · staged {} · atlas index {} · exact display code #{:06X}\nNominal D65 sRGB code basis, not renotation XYZ or a physical pigment.\nShared target L*: {}; relative Y (Yw=1): {}; selected neutral fraction: {}%\n", // i18n: literal — canonical scientific receipt.
             notation(chip),

@@ -76,8 +76,13 @@ fn cells(pattern: Option<Pattern>, pitch: Pitch) -> [Cell; CELLS] {
 }
 fn counts(cells: &[Cell; CELLS]) -> [usize; 3] {
     let mut counts = [0; 3];
+    let [ground_a, ground_b, center] = &mut counts;
     for &cell in cells {
-        counts[cell.index()] += 1;
+        match cell {
+            Cell::GroundA => *ground_a += 1,
+            Cell::GroundB => *ground_b += 1,
+            Cell::Center => *center += 1,
+        }
     }
     counts
 }
@@ -160,20 +165,18 @@ impl Study {
             self.pattern.label(),
             self.pitch.cells()
         );
-        for (i, role) in [
+        for (((role, id), rgb), count) in [
             "Ground A",         // i18n: literal — canonical receipt role.
             "Ground B",         // i18n: literal — canonical receipt role.
             "Identical center", // i18n: literal — canonical receipt role.
         ]
         .into_iter()
-        .enumerate()
+        .zip(self.ids)
+        .zip(self.rgb)
+        .zip(self.counts)
         {
-            text.push_str(&format!(
-                "{role}: {} · #{:06X} · {} cells\n",
-                notation(&chips()[self.ids[i]]),
-                self.rgb[i],
-                self.counts[i]
-            ));
+            let Some(chip) = chips().get(id) else { return String::new() };
+            text.push_str(&format!("{role}: {} · #{:06X} · {} cells\n", notation(chip), rgb, count));
         }
         let [r, g, b] = self.linear_mean;
         text.push_str(&format!(

@@ -1,6 +1,6 @@
 //! Discrete artist-designed trajectories through the published renotation atlas.
 //! Coordinate ranking is an explicit chart ruler, not a perceptual metric.
-use super::{chips, notation};
+use super::{MunsellChip, chips, notation};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Kind {
@@ -55,8 +55,7 @@ fn delta_h(a: f64, b: f64) -> f64 {
 fn hue_units(page: u8) -> f64 {
     ((f64::from(page) + 1.) * 2.5).rem_euclid(100.)
 }
-fn difference(req: Request, i: usize) -> (Option<f64>, f64, f64) {
-    let c = &chips()[i];
+fn difference(req: Request, c: &MunsellChip) -> (Option<f64>, f64, f64) {
     (
         req.hue.zip(c.hue).map(|(h, a)| delta_h(hue_units(a), h)),
         f64::from(c.value_tenths) / 10. - req.value,
@@ -69,7 +68,7 @@ fn rank(req: Request, displayable: bool) -> Option<usize> {
         if c.hue.is_none() != req.hue.is_none() || (displayable && !c.in_gamut) {
             continue;
         }
-        let (h, v, ch) = difference(req, i);
+        let (h, v, ch) = difference(req, c);
         // One published lattice step on each axis contributes equally:
         // 2.5 H, 1 V, 2 C. Never interpreted as equal perceptual distance.
         let d = (h.unwrap_or(0.) / 2.5).powi(2) + v.powi(2) + (ch / 2.).powi(2);
@@ -129,7 +128,7 @@ pub fn compose(s: Spec) -> Option<Vec<Step>> {
         };
         let nearest = rank(req, false)?;
         let selected = if s.displayable { rank(req, true)? } else { nearest };
-        let (hd, vd, cd) = difference(req, selected);
+        let (hd, vd, cd) = difference(req, chips().get(selected)?);
         let exact = hd.unwrap_or(0.).abs() < 1e-9 && vd.abs() < 1e-9 && cd.abs() < 1e-9;
         let repeated = out.iter().any(|p| p.selected == selected);
         out.push(Step {
@@ -150,7 +149,7 @@ pub fn compose(s: Spec) -> Option<Vec<Step>> {
 /// admits chromatic value_tenths only in whole steps (10, 20, ..., 90).
 /// This does not alter the editable Spec, validation, or composed requests.
 pub(crate) fn receipt_controls(s: Spec) -> (i8, i8) {
-    let anchor = &chips()[s.anchor];
+    let Some(anchor) = chips().get(s.anchor) else { return (s.value, s.chroma) };
     match s.kind {
         Kind::Flat => ((anchor.value_tenths / 10) as i8, s.chroma),
         Kind::Cylindrical => (s.value, anchor.chroma as i8),
@@ -159,6 +158,7 @@ pub(crate) fn receipt_controls(s: Spec) -> (i8, i8) {
 }
 
 pub fn study_receipt(s: Spec, steps: &[Step]) -> String {
+    let Some(anchor) = chips().get(s.anchor) else { return String::new() };
     let (value, chroma) = receipt_controls(s);
     let fixed_axis = match s.kind {
         Kind::Flat => " (V fixed by anchor)", // i18n: literal — canonical source receipt.
@@ -168,7 +168,7 @@ pub fn study_receipt(s: Spec, steps: &[Step]) -> String {
     let mut out = format!(
         "Munsell {}\nanchor: {} | hue travel: {} | V/C controls: {}/{}{} | in-gamut only: {}\n", // i18n: literal — canonical source receipt.
         s.kind.label(),
-        notation(&chips()[s.anchor]),
+        notation(anchor),
         s.hue_travel,
         value,
         chroma,
@@ -176,7 +176,7 @@ pub fn study_receipt(s: Spec, steps: &[Step]) -> String {
         s.displayable
     );
     for p in steps {
-        let c = &chips()[p.selected];
+        let Some(c) = chips().get(p.selected) else { return String::new() };
         out.push_str(&format!(
             "{}{}{}\n",
             notation(c),
