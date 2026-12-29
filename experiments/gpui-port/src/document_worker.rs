@@ -1,0 +1,946 @@
+//! Bounded, single-consumer bridge for a Studio entity. Construct the non-Send
+//! document owner, action sink and any render adapter on the final thread.
+//! See DOCUMENT-WORKER.md for the close protocol and receipt obligations.
+
+use std::{
+    convert::Infallible,
+    io,
+    path::PathBuf,
+    sync::{Arc, Weak},
+};
+
+use menrva_core::{ArtworkStore, CanvasSession};
+
+use crate::{
+    app_actions::{AppActionHost, AppActionSink, Blocked, DirectCoreOnly, Drain},
+    dispatch::{Progress, Refused, Reject, Request, SessionToken},
+    document_session::{
+        DocumentSession, Error, History, HistoryRequest, HostWork, Leave, Next, PackageCopy, PackageReceipt, Save,
+        SaveResult, Snapshot, Stamp, Start,
+    },
+};
+
+use queue::{Link, Mode};
+pub use queue::{Outcome, Refusal};
+
+pub type Ticket = queue::Ticket<Option<SessionToken>>;
+pub type Reply<J, D> = queue::Reply<Option<SessionToken>, Command<J>, Result<Event<J, D>, Error>>;
+
+pub struct Config {
+    pub store: Arc<ArtworkStore>,
+    pub locks: PathBuf,
+    /// In-flight commands including unpolled replies, 1..=256. One additional
+    /// place is reserved for the retirement barrier.
+    pub capacity: usize,
+    pub request_limit: usize,
+    pub weight_limit: usize,
+}
+
+/// The factory can construct a non-Send host. One instance per artwork, kept
+/// across cancelled closes and discarded only after a successful commit.
+/// Never capture a GPUI entity. Use the supplied session only for rendering.
+pub trait WorkerHost: AppActionHost {
+    type Job: Send + 'static;
+    type Delivery: Send + 'static;
+
+    /// Return the real terminal result, including a producer failure. A job
+    /// returned unstarted by the queue or by FrameRefused must be cancelled
+    /// by its submitter instead.
+    fn frame(&mut self, token: SessionToken, session: &Arc<CanvasSession>, job: Self::Job) -> Self::Delivery;
+
+    /// Independent of the UI's own handoff declaration. Block while any
+    /// worker-owned effect or render operation can still use this artwork.
+    fn work(&self) -> HostWork;
+}
+
+/// A headless owner cannot accept render jobs. This synchronous host has no
+/// deferred work of its own. It refuses all non-direct touch actions.
+impl WorkerHost for DirectCoreOnly {
+    type Job = Infallible;
+    type Delivery = Infallible;
+
+    fn frame(&mut self, _: SessionToken, _: &Arc<CanvasSession>, job: Infallible) -> Infallible {
+        match job {}
+    }
+
+    fn work(&self) -> HostWork {
+        HostWork::Settled
+    }
+}
+
+pub enum Command<J> {
+    Open(Start),
+    Snapshot,
+    Input(Request),
+    Advance,
+    Deadline,
+    Drain { budget: usize },
+    Frame(J),
+    History(Stamp, History),
+    Save(Stamp, Save, HostWork),
+    SavePackage(Stamp, Option<Box<PackageCopy>>, HostWork),
+    BeginRetirement,
+    PollCancel { now_ms: f64 },
+    FinishRetirement,
+    Resume(Stamp),
+    Commit(Stamp, Leave, Next, HostWork),
+    Stop,
+}
+
+pub enum Event<J, D> {
+    Opened(SessionToken),
+    Snapshot(Box<Snapshot>),
+    /// Ok means accepted by the inner dispatcher, not executed.
+    Input(Result<(), Refused>),
+    Progress(Progress),
+    Deadline(Option<f64>),
+    Drained {
+        drain: Drain,
+        blocked: Option<Blocked>,
+    },
+    Frame(D),
+    FrameRefused {
+        reason: Reject,
+        job: J,
+    },
+    History(HistoryRequest),
+    Saved(SaveResult),
+    Package(Option<PackageReceipt>),
+    Draining,
+    Reviewing(Stamp),
+    Resumed {
+        next: SessionToken,
+        source: Weak<CanvasSession>,
+    },
+    Committed {
+        stamp: Stamp,
+        next: Option<SessionToken>,
+    },
+    Stopped,
+}
+
+struct Owner<H> {
+    doc: Option<DocumentSession>,
+    sink: Option<AppActionSink<H>>,
+    retiring: Option<Weak<CanvasSession>>,
+}
+
+impl<H: WorkerHost> Owner<H> {
+    fn current(&self) -> Option<SessionToken> {
+        self.doc.as_ref().and_then(DocumentSession::token)
+    }
+
+    fn execute(
+        &mut self,
+        config: &Config,
+        host: &mut impl FnMut() -> H,
+        command: Command<H::Job>,
+    ) -> Result<Event<H::Job, H::Delivery>, Error> {
+        let token = self.current();
+        let mut handoff = |declaration| {
+            if self.sink.as_mut().is_some_and(|s| s.host_mut().work() == HostWork::Outstanding) {
+                HostWork::Outstanding
+            } else {
+                declaration
+            }
+        };
+        let attached = || token.ok_or(Reject::Detached);
+        let doc = self.doc.as_mut();
+        match command {
+            Command::Open(start) => {
+                if token.is_some() {
+                    return Err(Error::Busy);
+                }
+                let doc = DocumentSession::new(
+                    Arc::clone(&config.store),
+                    config.locks.clone(),
+                    config.request_limit,
+                    config.weight_limit,
+                    start,
+                )?;
+                let token = doc.token().ok_or(Reject::Detached)?;
+                self.doc = Some(doc);
+                Ok(Event::Opened(token))
+            }
+            Command::Stop if token.is_none() => Ok(Event::Stopped),
+            Command::Stop => Err(Error::Busy),
+            Command::Input(request) => {
+                let result = match (doc, token) {
+                    (Some(doc), Some(t)) => doc.submit(t, request),
+                    _ => Err(Refused { reason: Reject::Detached, request }),
+                };
+                Ok(Event::Input(result))
+            }
+            Command::Frame(job) => {
+                let sink_slot = &mut self.sink;
+                let render = move || {
+                    let t = attached()?;
+                    let doc = doc.ok_or(Reject::Detached)?;
+                    let session = doc.frame_source(t)?.upgrade().ok_or(Reject::Detached)?;
+                    let sink = bind(sink_slot, doc, t, host)?;
+                    Ok((t, session, sink))
+                };
+                match render() {
+                    Ok((t, session, sink)) => Ok(Event::Frame(sink.host_mut().frame(t, &session, job))),
+                    Err(reason) => Ok(Event::FrameRefused { reason, job }),
+                }
+            }
+            Command::Snapshot => Ok(Event::Snapshot(Box::new(doc.ok_or(Reject::Detached)?.snapshot(attached()?)?))),
+            Command::Advance => Ok(Event::Progress(doc.ok_or(Reject::Detached)?.advance(attached()?)?)),
+            Command::Deadline => Ok(Event::Deadline(doc.ok_or(Reject::Detached)?.deadline(attached()?)?)),
+            Command::Drain { budget } => {
+                let token = attached()?;
+                let doc = doc.ok_or(Reject::Detached)?;
+                let sink = bind(&mut self.sink, doc, token, host)?;
+                let drain = doc.drain(token, sink, budget)?;
+                Ok(Event::Drained { drain, blocked: sink.blocked() })
+            }
+            Command::History(stamp, action) => Ok(Event::History(doc.ok_or(Reject::Detached)?.history(stamp, action)?)),
+            Command::Save(stamp, target, work) => {
+                Ok(Event::Saved(doc.ok_or(Reject::Detached)?.save(stamp, target, handoff(work))?))
+            }
+            Command::SavePackage(stamp, choice, work) => Ok(Event::Package(
+                doc.ok_or(Reject::Detached)?.save_package(stamp, choice.map(|v| *v), handoff(work))?,
+            )),
+            Command::BeginRetirement => {
+                let token = attached()?;
+                let doc = doc.ok_or(Reject::Detached)?;
+                let identity = doc.frame_source(token)?;
+                doc.begin_retirement(token)?;
+                self.retiring = Some(identity);
+                Ok(Event::Draining)
+            }
+            Command::PollCancel { now_ms } => {
+                Ok(Event::Progress(doc.ok_or(Reject::Detached)?.poll_cancel(attached()?, now_ms)?))
+            }
+            Command::FinishRetirement => {
+                Ok(Event::Reviewing(doc.ok_or(Reject::Detached)?.finish_retirement(attached()?)?))
+            }
+            Command::Resume(stamp) => {
+                let doc = doc.ok_or(Reject::Detached)?;
+                let source = self.retiring.as_ref().ok_or(Reject::Transition)?.clone();
+                if doc.snapshot(attached()?)?.stamp != stamp {
+                    return Err(Error::StaleReview);
+                }
+                let next = doc.resume(attached()?)?;
+                self.retiring = None;
+                Ok(Event::Resumed { next, source })
+            }
+            Command::Commit(stamp, leave, next, work) => {
+                let next = doc.ok_or(Reject::Detached)?.commit(stamp, leave, next, handoff(work))?;
+                self.retiring = None;
+                self.sink = None;
+                if next.is_none() {
+                    self.doc = None;
+                }
+                Ok(Event::Committed { stamp, next })
+            }
+        }
+    }
+}
+
+fn bind<'a, H: WorkerHost>(
+    slot: &'a mut Option<AppActionSink<H>>,
+    doc: &DocumentSession,
+    token: SessionToken,
+    build: &mut impl FnMut() -> H,
+) -> Result<&'a mut AppActionSink<H>, Reject> {
+    if slot.is_none() {
+        *slot = Some(doc.bind_actions(token, build())?);
+    }
+    slot.as_mut().ok_or(Reject::Detached)
+}
+
+type Channel<J, D> = Link<Option<SessionToken>, Command<J>, Result<Event<J, D>, Error>>;
+
+/// Keep a single handle in the GPUI host. No blocking send, receive or
+/// document call is required on the UI thread. Drop is abnormal abandonment.
+#[must_use]
+pub struct DocumentWorker<J, D>(Channel<J, D>);
+
+impl<J: Send + 'static, D: Send + 'static> DocumentWorker<J, D> {
+    pub fn spawn<H: WorkerHost<Job = J, Delivery = D> + 'static>(
+        config: Config,
+        mut host: impl FnMut() -> H + Send + 'static,
+    ) -> io::Result<Self> {
+        if config.request_limit == 0 || config.weight_limit == 0 {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        let link = Link::launch(None, config.capacity, move || {
+            let mut owner = Owner { doc: None, sink: None, retiring: None };
+            move |_, command| {
+                let result = owner.execute(&config, &mut host, command);
+                (owner.current(), result)
+            }
+        })?;
+        Ok(Self(link))
+    }
+
+    /// Capture at ingress. Check generation() against the originating
+    /// session. Do not stamp a delayed event with a replacement's ticket.
+    pub fn ticket(&self) -> Ticket {
+        self.0.ticket()
+    }
+
+    pub fn pending(&self) -> usize {
+        self.0.pending()
+    }
+
+    pub fn submit(&mut self, ticket: Ticket, mut command: Command<J>) -> Result<(), (Refusal, Command<J>)> {
+        if ticket != self.ticket() {
+            return Err((Refusal::Stale, command));
+        }
+        let attached = ticket.generation().is_some();
+        let needs_document = !matches!(command, Command::Open(_) | Command::Stop);
+        if attached != needs_document {
+            return Err((Refusal::Busy, command));
+        }
+        let mode = match &mut command {
+            Command::Input(input) => {
+                // Mirror the dispatcher's contact cap before crossing threads.
+                // A small batch may have been cut from a very large input log.
+                match input {
+                    Request::Reconcile(v) if v.len() <= 32 => v.shrink_to_fit(),
+                    Request::Simultaneous(v) if v.len() <= 32 => v.shrink_to_fit(),
+                    Request::Reconcile(_) | Request::Simultaneous(_) => return Err((Refusal::Invalid, command)),
+                    _ => {}
+                }
+                Mode::Input
+            }
+            Command::Frame(_) => Mode::Frame,
+            Command::BeginRetirement => Mode::Barrier,
+            Command::Stop => Mode::Stop,
+            Command::Open(_)
+            | Command::History(..)
+            | Command::Save(..)
+            | Command::SavePackage(..)
+            | Command::Resume(_)
+            | Command::FinishRetirement
+            | Command::Commit(..) => Mode::Exclusive,
+            Command::Snapshot
+            | Command::Advance
+            | Command::Deadline
+            | Command::Drain { .. }
+            | Command::PollCancel { .. } => Mode::Ordinary,
+        };
+        self.0.submit(ticket, mode, command)
+    }
+
+    /// True wins the claim. Still poll for the returned command. A false
+    /// result gives no permission to retry or discard a receipt.
+    pub fn cancel(&self, ticket: Ticket) -> bool {
+        self.0.cancel(ticket)
+    }
+
+    pub fn poll(&mut self) -> Result<Option<Reply<J, D>>, Refusal> {
+        self.0.poll()
+    }
+
+    pub fn try_join(&mut self) -> Result<bool, Refusal> {
+        self.0.try_join()
+    }
+}
+
+// The transport has no access to canvas or toolkit APIs. The same implementation
+// is exercised under controlled schedules without starting a GPU or a window.
+mod queue {
+    use std::{
+        collections::VecDeque,
+        io,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
+        },
+        thread::{self, JoinHandle, ThreadId},
+    };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Refusal {
+        Stale,
+        Full,
+        Busy,
+        Invalid,
+        Cancelled,
+        Stopped,
+        Exhausted,
+        /// No receipt. An in-progress effect may already have happened.
+        Disconnected,
+        Protocol,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Ticket<G> {
+        thread: ThreadId,
+        serial: u64,
+        generation: G,
+    }
+
+    impl<G: Copy> Ticket<G> {
+        pub fn generation(self) -> G {
+            self.generation
+        }
+    }
+
+    /// Only Returned guarantees that the handler did not start. In particular
+    /// an error inside Ran must never trigger automatic retry of a write.
+    #[must_use]
+    pub enum Outcome<C, R> {
+        Returned(Refusal, C),
+        Ran(R),
+    }
+
+    #[must_use]
+    pub struct Reply<G, C, R> {
+        pub ticket: Ticket<G>,
+        pub current: G,
+        pub outcome: Outcome<C, R>,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Mode {
+        Ordinary,
+        Frame,
+        Input,
+        Barrier,
+        Exclusive,
+        Stop,
+    }
+
+    impl Mode {
+        fn seals(self) -> bool {
+            matches!(self, Self::Barrier | Self::Exclusive | Self::Stop)
+        }
+    }
+
+    struct Pending<G> {
+        ticket: Ticket<G>,
+        mode: Mode,
+        unclaimed: Arc<AtomicBool>,
+    }
+
+    impl<G> Pending<G> {
+        fn cancel(&self) -> bool {
+            self.unclaimed.swap(false, Ordering::AcqRel)
+        }
+    }
+
+    struct Message<G, C> {
+        ticket: Ticket<G>,
+        mode: Mode,
+        unclaimed: Arc<AtomicBool>,
+        command: C,
+    }
+
+    pub(super) struct Link<G, C, R> {
+        tx: SyncSender<Message<G, C>>,
+        rx: Receiver<Reply<G, C, R>>,
+        thread: Option<JoinHandle<()>>,
+        pending: VecDeque<Pending<G>>,
+        limit: usize,
+        next: Ticket<G>,
+        terminal: Option<Refusal>,
+    }
+
+    impl<G: Copy + Eq + Send + 'static, C: Send + 'static, R: Send + 'static> Link<G, C, R> {
+        pub fn launch<F: FnMut(G, C) -> (G, R) + 'static>(
+            initial: G,
+            limit: usize,
+            factory: impl FnOnce() -> F + Send + 'static,
+        ) -> io::Result<Self> {
+            // One extra place in BOTH channels for retirement behind a full queue.
+            if !(1..=256).contains(&limit) {
+                return Err(io::Error::from(io::ErrorKind::InvalidInput));
+            }
+            let (tx, work) = mpsc::sync_channel::<Message<G, C>>(limit + 1);
+            let (replies, rx) = mpsc::sync_channel(limit + 1);
+            let thread = thread::Builder::new().name("menrva-document".into()).spawn(move || {
+                let mut execute = factory();
+                let mut current = initial;
+                for Message { ticket, mode, unclaimed, command } in work {
+                    // Just one winner, before any side effect. A successful cancellation
+                    // still occupies its credit until the UI receives the command back.
+                    let outcome = if !unclaimed.swap(false, Ordering::AcqRel) {
+                        Outcome::Returned(Refusal::Cancelled, command)
+                    } else if current != ticket.generation {
+                        Outcome::Returned(Refusal::Stale, command)
+                    } else {
+                        let (after, result) = execute(current, command);
+                        current = after;
+                        Outcome::Ran(result)
+                    };
+                    let stop = mode == Mode::Stop && matches!(outcome, Outcome::Ran(_));
+                    if replies.send(Reply { ticket, current, outcome }).is_err() || stop {
+                        break;
+                    }
+                }
+            })?;
+            let next = Ticket { thread: thread.thread().id(), serial: 0, generation: initial };
+            Ok(Self { tx, rx, thread: Some(thread), pending: VecDeque::new(), limit, next, terminal: None })
+        }
+
+        pub fn ticket(&self) -> Ticket<G> {
+            self.next
+        }
+
+        pub fn pending(&self) -> usize {
+            self.pending.len()
+        }
+
+        pub fn cancel(&self, ticket: Ticket<G>) -> bool {
+            self.pending.iter().find(|p| p.ticket == ticket).is_some_and(Pending::cancel)
+        }
+
+        pub fn submit(&mut self, ticket: Ticket<G>, mode: Mode, command: C) -> Result<(), (Refusal, C)> {
+            let check = || {
+                if let Some(reason) = self.terminal {
+                    return Err(reason);
+                }
+                if ticket != self.next {
+                    return Err(Refusal::Stale);
+                }
+                if self.pending.back().is_some_and(|p| p.mode.seals())
+                    || (matches!(mode, Mode::Exclusive | Mode::Stop) && !self.pending.is_empty())
+                    || (matches!(mode, Mode::Frame | Mode::Input) && self.pending.iter().any(|p| p.mode == mode))
+                {
+                    return Err(Refusal::Busy);
+                }
+                if self.pending.len() >= self.limit && mode != Mode::Barrier {
+                    return Err(Refusal::Full);
+                }
+                ticket.serial.checked_add(1).ok_or(Refusal::Exhausted)
+            };
+            let serial = match check() {
+                Ok(serial) => serial,
+                Err(reason) => return Err((reason, command)),
+            };
+            let unclaimed = Arc::new(AtomicBool::new(true));
+            let msg = Message { ticket, mode, unclaimed: Arc::clone(&unclaimed), command };
+            match self.tx.try_send(msg) {
+                Ok(()) => {
+                    self.next.serial = serial;
+                    self.pending.push_back(Pending { ticket, mode, unclaimed });
+                    Ok(())
+                }
+                Err(TrySendError::Full(m)) => Err((Refusal::Full, m.command)),
+                Err(TrySendError::Disconnected(m)) => {
+                    // Earlier completed receipts may still be readable. Drain them
+                    // before poll reports disconnect for the missing suffix.
+                    Err((Refusal::Disconnected, m.command))
+                }
+            }
+        }
+
+        fn accept(&mut self, reply: &Reply<G, C, R>) -> Result<(), Refusal> {
+            let Some(head) = self.pending.front().filter(|p| p.ticket == reply.ticket) else {
+                return Err(Refusal::Protocol);
+            };
+            if self.next.generation != reply.ticket.generation
+                || (reply.current != self.next.generation
+                    && (head.mode != Mode::Exclusive || !matches!(reply.outcome, Outcome::Ran(_))))
+            {
+                return Err(Refusal::Protocol);
+            }
+            if head.mode == Mode::Stop && matches!(reply.outcome, Outcome::Ran(_)) {
+                self.terminal = Some(Refusal::Stopped);
+            }
+            self.next.generation = reply.current;
+            self.pending.pop_front();
+            Ok(())
+        }
+
+        pub fn poll(&mut self) -> Result<Option<Reply<G, C, R>>, Refusal> {
+            if let Some(reason) = self.terminal {
+                return Err(reason);
+            }
+            match self.rx.try_recv() {
+                Ok(reply) => {
+                    self.accept(&reply).inspect_err(|reason| self.terminal = Some(*reason))?;
+                    Ok(Some(reply))
+                }
+                Err(TryRecvError::Empty) => Ok(None),
+                Err(TryRecvError::Disconnected) => {
+                    self.terminal = Some(Refusal::Disconnected);
+                    Err(Refusal::Disconnected)
+                }
+            }
+        }
+
+        pub fn try_join(&mut self) -> Result<bool, Refusal> {
+            if self.terminal != Some(Refusal::Stopped) {
+                return Err(self.terminal.unwrap_or(Refusal::Busy));
+            }
+            if self.thread.as_ref().is_some_and(|h| !h.is_finished()) {
+                return Ok(false);
+            }
+            if let Some(handle) = self.thread.take()
+                && handle.join().is_err()
+            {
+                self.terminal = Some(Refusal::Disconnected);
+                return Err(Refusal::Disconnected);
+            }
+            Ok(true)
+        }
+    }
+
+    impl<G, C, R> Drop for Link<G, C, R> {
+        fn drop(&mut self) {
+            // Abnormal channel loss is not an approved close. Never block a
+            // destructor on core, and don't start orphaned requests.
+            for entry in &self.pending {
+                entry.cancel();
+            }
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::{cell::Cell, rc::Rc, time::Duration};
+
+        type Queue = Link<u32, u32, u32>;
+        type Result = std::result::Result<(), String>;
+
+        fn take(q: &mut Queue) -> std::result::Result<Reply<u32, u32, u32>, String> {
+            let end = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(reply) = q.poll().map_err(|e| format!("{e:?}"))? {
+                    return Ok(reply);
+                }
+                if std::time::Instant::now() >= end {
+                    return Err("missing queue receipt".into());
+                }
+                thread::park_timeout(Duration::from_millis(1));
+            }
+        }
+
+        fn launch(n: usize) -> std::result::Result<Queue, String> {
+            Queue::launch(0, n, || {
+                let calls = Rc::new(Cell::new(0));
+                move |g, _| {
+                    calls.set(calls.get() + 1);
+                    (g, calls.get())
+                }
+            })
+            .map_err(|e| e.to_string())
+        }
+
+        #[test]
+        fn stalled_consumer_keeps_credit_and_barrier_is_reserved() -> Result {
+            let (done, wait) = mpsc::sync_channel(2);
+            let mut q = Queue::launch(0, 1, move || {
+                move |g, c| {
+                    let _ = done.send(c);
+                    (g, c)
+                }
+            })
+            .map_err(|e| e.to_string())?;
+            let first = q.ticket();
+            assert_eq!(q.submit(first, Mode::Ordinary, 1), Ok(()));
+            assert_eq!(q.submit(first, Mode::Ordinary, 2), Err((Refusal::Stale, 2)));
+            assert_eq!(wait.recv_timeout(Duration::from_secs(5)), Ok(1));
+            assert_eq!(q.submit(q.ticket(), Mode::Ordinary, 2), Err((Refusal::Full, 2)));
+            assert_eq!(q.submit(q.ticket(), Mode::Barrier, 3), Ok(()));
+            assert_eq!(wait.recv_timeout(Duration::from_secs(5)), Ok(3));
+            assert_eq!(q.pending(), 2);
+            assert_eq!(q.submit(q.ticket(), Mode::Ordinary, 4), Err((Refusal::Busy, 4)));
+            assert!(matches!(take(&mut q)?.outcome, Outcome::Ran(1)));
+            assert!(matches!(take(&mut q)?.outcome, Outcome::Ran(3)));
+            assert_eq!(q.pending(), 0);
+            Ok(())
+        }
+
+        #[test]
+        fn cancellation_claims_only_unstarted_work_and_returns_exact_payload() -> Result {
+            let (started, ready) = mpsc::sync_channel(1);
+            let (release, gate) = mpsc::sync_channel(1);
+            let mut q = Queue::launch(0, 2, move || {
+                move |g, c| {
+                    if c == 1 {
+                        let _ = started.send(thread::current().id());
+                        let _ = gate.recv();
+                    }
+                    (g, c)
+                }
+            })
+            .map_err(|e| e.to_string())?;
+            let first = q.ticket();
+            assert_eq!(q.submit(first, Mode::Ordinary, 1), Ok(()));
+            assert_eq!(ready.recv_timeout(Duration::from_secs(5)), Ok(first.thread));
+            assert_ne!(first.thread, thread::current().id());
+            assert!(!q.cancel(first));
+            let second = q.ticket();
+            assert_eq!(q.submit(second, Mode::Frame, 22), Ok(()));
+            assert!(q.cancel(second));
+            assert!(!q.cancel(second));
+            assert_eq!(q.submit(q.ticket(), Mode::Frame, 23), Err((Refusal::Busy, 23)));
+            assert_eq!(q.submit(q.ticket(), Mode::Ordinary, 24), Err((Refusal::Full, 24)));
+            assert_eq!(q.submit(q.ticket(), Mode::Stop, 25), Err((Refusal::Busy, 25)));
+            assert!(matches!(q.poll(), Ok(None)));
+            release.send(()).map_err(|e| e.to_string())?;
+            assert!(matches!(take(&mut q)?.outcome, Outcome::Ran(1)));
+            assert!(matches!(take(&mut q)?.outcome, Outcome::Returned(Refusal::Cancelled, 22)));
+            assert_eq!(q.pending(), 0);
+            Ok(())
+        }
+
+        #[test]
+        fn review_rotates_generation_and_rejects_forged_or_duplicate_reply() -> Result {
+            let mut q = Queue::launch(0, 2, || |_, v| (v, v)).map_err(|e| e.to_string())?;
+            let old = q.ticket();
+            assert_eq!(q.submit(old, Mode::Exclusive, 1), Ok(()));
+            let before_poll = q.ticket();
+            assert_eq!(q.submit(before_poll, Mode::Ordinary, 2), Err((Refusal::Busy, 2)));
+            let first = take(&mut q)?;
+            assert_eq!(first.current, 1);
+            assert_eq!(q.ticket().generation(), 1);
+            assert_eq!(q.submit(before_poll, Mode::Ordinary, 3), Err((Refusal::Stale, 3)));
+            assert_eq!(q.submit(q.ticket(), Mode::Exclusive, 0), Ok(()));
+            assert_eq!(q.accept(&first), Err(Refusal::Protocol));
+            assert_eq!(q.pending(), 1);
+            assert_eq!(take(&mut q)?.current, 0);
+            assert_eq!(q.submit(old, Mode::Exclusive, 4), Err((Refusal::Stale, 4)));
+            Ok(())
+        }
+
+        #[test]
+        fn stop_seals_until_acknowledged_and_epoch_is_not_recycled() -> Result {
+            let mut q = launch(1)?;
+            let previous = q.ticket();
+            assert_eq!(q.try_join(), Err(Refusal::Busy));
+            assert_eq!(q.submit(previous, Mode::Stop, 1), Ok(()));
+            assert_eq!(q.submit(q.ticket(), Mode::Ordinary, 2), Err((Refusal::Busy, 2)));
+            assert!(matches!(take(&mut q)?.outcome, Outcome::Ran(1)));
+            assert_eq!(q.submit(q.ticket(), Mode::Ordinary, 3), Err((Refusal::Stopped, 3)));
+            let handle = q.thread.as_ref().ok_or("missing thread")?;
+            let until = std::time::Instant::now() + Duration::from_secs(5);
+            while !handle.is_finished() && std::time::Instant::now() < until {
+                thread::park_timeout(Duration::from_millis(1));
+            }
+            assert_eq!(q.try_join(), Ok(true));
+            let mut other = launch(1)?;
+            assert_eq!(other.submit(previous, Mode::Ordinary, 4), Err((Refusal::Stale, 4)));
+            Ok(())
+        }
+
+        #[test]
+        fn input_cannot_overtake_an_unread_receipt_and_frames_stay_single_flight() -> Result {
+            let mut q = launch(3)?;
+            let input = q.ticket();
+            assert_eq!(q.submit(input, Mode::Input, 1), Ok(()));
+            assert_eq!(q.submit(q.ticket(), Mode::Input, 2), Err((Refusal::Busy, 2)));
+            assert_eq!(q.submit(q.ticket(), Mode::Frame, 3), Ok(()));
+            assert_eq!(q.submit(q.ticket(), Mode::Frame, 4), Err((Refusal::Busy, 4)));
+            assert_eq!(q.submit(q.ticket(), Mode::Exclusive, 5), Err((Refusal::Busy, 5)));
+            assert_eq!(take(&mut q)?.ticket, input);
+            assert_eq!(q.submit(q.ticket(), Mode::Input, 6), Ok(()));
+            assert!(matches!(take(&mut q)?.outcome, Outcome::Ran(2)));
+            assert!(matches!(take(&mut q)?.outcome, Outcome::Ran(3)));
+            Ok(())
+        }
+
+        #[test]
+        fn cancelled_stop_does_not_terminate_the_owner() -> Result {
+            // Delay construction so cancellation wins deterministically.
+            let (go, gate) = mpsc::sync_channel(1);
+            let mut q = Queue::launch(0, 1, move || {
+                let _ = gate.recv();
+                |g, c| (g, c)
+            })
+            .map_err(|e| e.to_string())?;
+            let stop = q.ticket();
+            assert_eq!(q.submit(stop, Mode::Stop, 1), Ok(()));
+            assert!(q.cancel(stop));
+            go.send(()).map_err(|e| e.to_string())?;
+            assert!(matches!(take(&mut q)?.outcome, Outcome::Returned(Refusal::Cancelled, 1)));
+            assert_eq!(q.submit(q.ticket(), Mode::Ordinary, 2), Ok(()));
+            assert!(matches!(take(&mut q)?.outcome, Outcome::Ran(2)));
+            assert_eq!(q.submit(q.ticket(), Mode::Stop, 3), Ok(()));
+            assert!(matches!(take(&mut q)?.outcome, Outcome::Ran(3)));
+            Ok(())
+        }
+
+        #[test]
+        fn drop_cancels_unclaimed_requests_without_joining_the_waiting_worker() -> Result {
+            let (go, gate) = mpsc::sync_channel(1);
+            let (observed, signals) = mpsc::sync_channel(1);
+            let mut q = Queue::launch(0, 1, move || {
+                let _ = gate.recv();
+                move |g, c| {
+                    let _ = observed.send(c);
+                    (g, c)
+                }
+            })
+            .map_err(|e| e.to_string())?;
+            assert_eq!(q.submit(q.ticket(), Mode::Ordinary, 8), Ok(()));
+            drop(q);
+            go.send(()).map_err(|e| e.to_string())?;
+            assert_eq!(signals.recv_timeout(Duration::from_secs(5)), Err(mpsc::RecvTimeoutError::Disconnected));
+            Ok(())
+        }
+
+        #[test]
+        fn limits_are_checked_before_allocation_and_sequence_cannot_wrap() -> Result {
+            assert!(launch(0).is_err());
+            assert!(launch(257).is_err());
+            assert!(launch(usize::MAX).is_err());
+            let mut q = launch(1)?;
+            q.next.serial = u64::MAX;
+            assert_eq!(q.submit(q.ticket(), Mode::Ordinary, 8), Err((Refusal::Exhausted, 8)));
+            assert_eq!(q.pending(), 0);
+            Ok(())
+        }
+    }
+}
+// Integrated document tests exercise the public, asynchronous API. They require
+// the linked core but no GPU, shell, OS picker or native input device.
+#[cfg(test)]
+mod document_tests {
+    use super::*;
+    use std::{
+        fs,
+        sync::atomic::{AtomicU64, Ordering},
+        time::{Duration, Instant},
+    };
+
+    type Worker = DocumentWorker<Infallible, Infallible>;
+    type Response = Result<Event<Infallible, Infallible>, Error>;
+
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fixture() -> Result<(Scratch, Worker), String> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "menrva-document-worker-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).map_err(|e| e.to_string())?;
+        let scratch = Scratch(path);
+        let locks = scratch.0.join("open");
+        fs::create_dir(&locks).map_err(|e| e.to_string())?;
+        let gallery = scratch.0.join("gallery").into_os_string().into_string().map_err(|_| "non-UTF8 scratch")?;
+        let config =
+            Config { store: ArtworkStore::open(gallery), locks, capacity: 2, request_limit: 1, weight_limit: 2 };
+        let worker = DocumentWorker::spawn(config, || DirectCoreOnly).map_err(|e| e.to_string())?;
+        Ok((scratch, worker))
+    }
+
+    fn call(worker: &mut Worker, command: Command<Infallible>) -> Result<Response, String> {
+        let ticket = worker.ticket();
+        worker.submit(ticket, command).map_err(|(e, _)| format!("{e:?}"))?;
+        let end = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(reply) = worker.poll().map_err(|e| format!("{e:?}"))? {
+                assert_eq!(reply.ticket, ticket);
+                assert_eq!(reply.current, worker.ticket().generation());
+                return match reply.outcome {
+                    Outcome::Ran(result) => Ok(result),
+                    Outcome::Returned(e, _) => Err(format!("{e:?}")),
+                };
+            }
+            if Instant::now() >= end {
+                return Err("timed out waiting for owner".into());
+            }
+            std::thread::park_timeout(Duration::from_millis(1));
+        }
+    }
+
+    fn open(worker: &mut Worker) -> Result<SessionToken, String> {
+        match call(worker, Command::Open(Start::New { width: 24, height: 18 }))? {
+            Ok(Event::Opened(token)) => Ok(token),
+            _ => Err("expected opened document".into()),
+        }
+    }
+
+    fn review(worker: &mut Worker) -> Result<Stamp, String> {
+        assert!(matches!(call(worker, Command::BeginRetirement)?, Ok(Event::Draining)));
+        assert!(matches!(call(worker, Command::Advance)?, Ok(Event::Progress(Progress::Executed))));
+        match call(worker, Command::FinishRetirement)? {
+            Ok(Event::Reviewing(stamp)) => Ok(stamp),
+            _ => Err("expected review".into()),
+        }
+    }
+
+    fn close(worker: &mut Worker, stamp: Stamp) -> Result<(), String> {
+        let command = Command::Commit(stamp, Leave::DiscardReviewedChanges, Next::Close, HostWork::Settled);
+        assert!(matches!(call(worker, command)?, Ok(Event::Committed { stamp: got, next: None }) if got == stamp));
+        assert!(matches!(call(worker, Command::Stop)?, Ok(Event::Stopped)));
+        let end = Instant::now() + Duration::from_secs(5);
+        while !worker.try_join().map_err(|e| format!("{e:?}"))? {
+            if Instant::now() >= end {
+                return Err("timed out waiting for stop".into());
+            }
+            std::thread::park_timeout(Duration::from_millis(1));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stop_cannot_discard_and_cancelled_review_keeps_the_exact_session() -> Result<(), String> {
+        let (_scratch, mut worker) = fixture()?;
+        let token = open(&mut worker)?;
+        let old = worker.ticket();
+        assert!(matches!(worker.submit(old, Command::Stop), Err((Refusal::Busy, Command::Stop))));
+        let stamp = review(&mut worker)?;
+        let clean_only = Command::Commit(stamp, Leave::OnlyIfClean, Next::Close, HostWork::Settled);
+        assert!(matches!(call(&mut worker, clean_only)?, Err(Error::Dirty)));
+        let cancel = Command::Save(stamp, Save::Cancel, HostWork::Outstanding);
+        assert!(matches!(call(&mut worker, cancel)?, Ok(Event::Saved(SaveResult::Cancelled))));
+        let Ok(Event::Resumed { next, source }) = call(&mut worker, Command::Resume(stamp))? else {
+            return Err("expected resume".into());
+        };
+        assert_ne!(next, token);
+        assert_eq!(worker.ticket().generation(), Some(next));
+        assert!(matches!(worker.submit(old, Command::Advance), Err((Refusal::Stale, Command::Advance))));
+        assert!(matches!(call(&mut worker, Command::Snapshot)?, Ok(Event::Snapshot(s)) if s.dirty));
+        let stamp = review(&mut worker)?;
+        assert!(
+            matches!(call(&mut worker, Command::Resume(stamp))?, Ok(Event::Resumed { source: again, .. }) if again.ptr_eq(&source))
+        );
+        let stamp = review(&mut worker)?;
+        close(&mut worker, stamp)?;
+        assert!(source.upgrade().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn refusal_preserves_input_and_bad_replacement_preserves_review() -> Result<(), String> {
+        let (_scratch, mut worker) = fixture()?;
+        let token = open(&mut worker)?;
+        let big = Command::Input(Request::Reconcile(vec![1; 33]));
+        assert!(
+            matches!(worker.submit(worker.ticket(), big), Err((Refusal::Invalid, Command::Input(Request::Reconcile(v)))) if v.len() == 33)
+        );
+        assert!(matches!(call(&mut worker, Command::Input(Request::Tick(1.)))?, Ok(Event::Input(Ok(())))));
+        let second = Request::Tick(2.);
+        assert!(matches!(call(&mut worker, Command::Input(second.clone()))?,
+            Ok(Event::Input(Err(Refused { reason: Reject::Busy, request }))) if request == second));
+        assert!(matches!(call(&mut worker, Command::Advance)?, Ok(Event::Progress(Progress::Executed))));
+        assert!(matches!(
+            call(&mut worker, Command::Drain { budget: 1 })?,
+            Ok(Event::Drained { drain: Drain { applied: 0, stop: crate::app_actions::Stop::Empty }, blocked: None })
+        ));
+        let stamp = review(&mut worker)?;
+        let replace = |width| {
+            Command::Commit(
+                stamp,
+                Leave::DiscardReviewedChanges,
+                Next::Replace(Start::New { width, height: 24 }),
+                HostWork::Settled,
+            )
+        };
+        assert!(matches!(call(&mut worker, replace(0))?, Err(Error::Dimensions)));
+        assert_eq!(worker.ticket().generation(), Some(token));
+        assert!(
+            matches!(call(&mut worker, replace(16))?, Ok(Event::Committed { next: Some(new), .. }) if new != token)
+        );
+        let stamp = review(&mut worker)?;
+        close(&mut worker, stamp)
+    }
+}
