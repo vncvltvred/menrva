@@ -136,7 +136,9 @@ impl TransmissiveBacking {
     // subtracting it from 1 is exact by Sterbenz's lemma; the second
     // subtraction cannot hide the sign of a represented excess, even
     // at the least subnormal. Otherwise both shares are <1/2 and the
-    // sign is necessarily passive.
+    // sign is necessarily passive. This is the exact admission sign
+    // test, not a promise of correctly rounded positive magnitude when
+    // both shares are below 1/2.
     fn remaining(reflectance: f64, transmission: f64) -> f64 {
         (1. - reflectance.max(transmission)) - reflectance.min(transmission)
     }
@@ -160,7 +162,52 @@ impl TransmissiveBacking {
         self.transmission
     }
     pub fn absorption(self) -> f64 {
-        Self::remaining(self.reflectance, self.transmission)
+        let hi = self.reflectance.max(self.transmission);
+        let lo = self.reflectance.min(self.transmission);
+        if hi >= 0.5 {
+            // First subtraction is exact by Sterbenz, second rounds
+            // the true remaining fraction once. Keep this former path.
+            return (1. - hi) - lo;
+        }
+        // FastTwoSum with magnitude ordering returns an error-free
+        // high/low sum for these finite, bounded binary64 numbers.
+        // Admission stays independently governed by the signed test.
+        let split = |a: f64, b: f64| {
+            let (a, b) = if a.abs() >= b.abs() { (a, b) } else { (b, a) };
+            let s = a + b;
+            (s, (a - s) + b)
+        };
+        let (s, tail) = split(hi, lo);
+        if s >= 0.5 {
+            // Sterbenz again: 1-s is exact; retain the exact low
+            // component of hi+lo before rounding the remainder.
+            return (1. - s) - tail;
+        }
+        let (head, err) = split(1., -s);
+        let (change, small) = split(err, -tail);
+        let (rounded, rest) = split(head, change);
+        if small == 0. {
+            return rounded;
+        }
+        // Exact remainder is rounded + rest + small. Here rounded
+        // lies near [0.5,1]; small is below a second-order ULP and
+        // can only tip an adjacent midpoint. Compare its sign on
+        // each actual half-spacing, including the unequal spacings
+        // at powers of two. Near equality the first subtraction is
+        // exact by Sterbenz; away from equality the tiny second-order
+        // component cannot change its sign.
+        let up = rounded.next_up();
+        let down = rounded.next_down();
+        let above = (rest - (up - rounded) * 0.5) + small;
+        let below = (rest + (rounded - down) * 0.5) + small;
+        let odd = rounded.to_bits() & 1 != 0;
+        if above > 0. || (above == 0. && odd) {
+            up
+        } else if below < 0. || (below == 0. && odd) {
+            down
+        } else {
+            rounded
+        }
     }
 }
 
@@ -700,6 +747,60 @@ mod tests {
         assert_eq!(TransmissiveBacking::maximum_transmission(f64::NAN), Err(Error::Backing));
         assert_eq!(TransmissiveBacking::maximum_transmission(-0.1), Err(Error::Backing));
         eprintln!("WET STRATA TERMINAL STRICT SYMMETRIC REPRESENTABLE PASSIVITY AND MAXIMUM EXECUTED");
+    }
+
+    #[test]
+    fn wet_strata_terminal_exact_rounded_absorption_preserves_both_small_shares_and_midpoints() {
+        let h = 2_f64.powi(-54);
+        let least = f64::from_bits(1);
+        let prev = 1_f64.next_down();
+        let almost_half = 0.5_f64.next_down();
+        // The sign gate already admitted both exact passive shares, but
+        // sequential subtraction rounded the same half ULP away twice.
+        assert_eq!(TransmissiveBacking::remaining(h, h), 1.);
+        assert_eq!(TransmissiveBacking::new(h, h).unwrap().absorption(), prev);
+        // Summing the shares first also loses the min-subnormal sticky
+        // part just beyond a halfway value; both naive expressions fail.
+        assert_eq!(1. - (h + least), 1.);
+        assert_eq!(TransmissiveBacking::remaining(h, least), 1.);
+        assert_eq!(TransmissiveBacking::new(h, least).unwrap().absorption(), prev);
+        let clear = Port::new(0., 0., 1.).unwrap();
+        for (r, t, expected) in [
+            (h, h, prev),
+            (h, least, prev),
+            (h, 0., 1.),
+            (3. * h, 0., prev.next_down()),
+            (3. * h, least, prev.next_down()),
+            (h, h.next_down(), prev),
+            (least, 0., 1.),
+            (0.1, 0.2, 0.7),
+            (almost_half, almost_half, 2_f64.powi(-53)),
+            (0.25, 0.25_f64.next_down(), 0.5),
+            (prev, h, h),
+            (1., 0., 0.),
+            (1. - 2_f64.powi(-53), 2_f64.powi(-53).next_down(), 2_f64.powi(-106)),
+        ] {
+            // Both operand orders, exact source bits, actual transparent
+            // slab partition, retained declared R/T, unchanged sign gate.
+            for (r, t) in [(r, t), (t, r)] {
+                let b = TransmissiveBacking::new(r, t).unwrap();
+                assert_eq!(b.reflectance().to_bits(), r.to_bits());
+                assert_eq!(b.transmission().to_bits(), t.to_bits());
+                assert_eq!(b.absorption().to_bits(), expected.to_bits());
+                let f = trace_transmission(&[clear], b).unwrap();
+                assert_eq!((f.reflected, f.backing_loss, f.rear_exit), (r, expected, t));
+                assert_eq!(f.loss, [0.; 2]);
+                assert!(f.residual <= EPS);
+            }
+        }
+        assert_eq!(TransmissiveBacking::new(1., least), Err(Error::Passive));
+        assert_eq!(TransmissiveBacking::new(least, 1.), Err(Error::Passive));
+        let max = TransmissiveBacking::maximum_transmission(h).unwrap();
+        assert_eq!((max.transmission(), max.absorption()), (prev, h));
+        assert_eq!(TransmissiveBacking::new(h, 1.), Err(Error::Passive));
+        eprintln!(
+            "WET STRATA TERMINAL ROUNDED ABSORPTION EXECUTED both small shares, true midpoint and exact passive seam"
+        );
     }
 
     #[test]

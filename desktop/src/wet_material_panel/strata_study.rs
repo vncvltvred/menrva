@@ -206,7 +206,7 @@ impl Panel {
                     ui.small(format!(
                         "{} {}",
                         tr("Declared backing absorption"),
-                        sampled_metric_text(t.absorption(), 3)
+                        terminal_share_text(t.absorption(), 3)
                     ));
                 } else {
                     ui.colored_label(ui.visuals().warn_fg_color,tr("Backing reflectance plus transmission must not exceed one. Reduce one of the declared fractions."));
@@ -294,11 +294,11 @@ impl Panel {
             ui.small(format!(
                 "{} {} · {} {} · {} {}",
                 tr("Neutral backing reflectance"),
-                sampled_metric_text(r.backing.reflectance(), 4),
+                terminal_share_text(r.backing.reflectance(), 4),
                 tr("Neutral backing transmission"),
-                sampled_metric_text(r.backing.transmission(), 4),
+                terminal_share_text(r.backing.transmission(), 4),
                 tr("Declared backing absorption"),
-                sampled_metric_text(r.backing.absorption(), 4)
+                terminal_share_text(r.backing.absorption(), 4)
             ));
             transmission_stack_ui(ui, tr("Captured film only"), &r.only);
             transmission_stack_ui(ui, tr("Hypothetical stratum above capture"), &r.above);
@@ -359,6 +359,13 @@ impl Panel {
         }
     }
 }
+// Keep the ordinary and tiny-positive scientific readout, but do
+// not label a distinct represented near-unit declaration as exact one.
+fn terminal_share_text(value: f64, places: u8) -> String {
+    let rounded = sampled_metric_text(value, places);
+    if value < 1. && rounded == sampled_metric_text(1., places) { value.to_string() } else { rounded }
+}
+
 fn transmission_swatch(ui: &mut Ui, label: &str, reference: &mix::DisplayReference) {
     let rgb = reference.rgb;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(58., 30.), egui::Sense::hover());
@@ -455,6 +462,15 @@ mod tests {
         for _ in 0..3 {
             frame(ctx, p, s, vec![]);
         }
+    }
+
+    #[test]
+    fn strata_terminal_share_display_preserves_exact_unit_and_rounded_near_unit() {
+        assert_eq!(terminal_share_text(1_f64.next_down(), 3), "0.9999999999999999");
+        assert_eq!(terminal_share_text(1., 3), sampled_metric_text(1., 3));
+        assert_eq!(terminal_share_text(0.7, 3), sampled_metric_text(0.7, 3));
+        assert_eq!(terminal_share_text(2_f64.powi(-54), 3), sampled_metric_text(2_f64.powi(-54), 3));
+        assert_eq!(terminal_share_text(0., 3), sampled_metric_text(0., 3));
     }
 
     #[test]
@@ -576,6 +592,38 @@ mod tests {
             p.transmission_result.as_deref(),
             Some(&p.capture.as_ref().unwrap().study_transmission(p.stock, terminal).unwrap())
         );
+        // Both independently declared tiny shares are passive, but
+        // their total loss is one quantum below unity, not exact one.
+        p.backing = tiny;
+        p.backing_transmission = tiny;
+        frame(&ctx, &mut p, &s, vec![]);
+        let at = p.compare_rect.unwrap();
+        click(&ctx, &mut p, &s, at);
+        let terminal = p.transmission_result.as_ref().unwrap().backing;
+        assert_eq!((terminal.reflectance(), terminal.transmission()), (tiny, tiny));
+        assert_eq!(terminal.absorption(), 1_f64.next_down());
+        assert_eq!(
+            p.transmission_result.as_deref(),
+            Some(&p.capture.as_ref().unwrap().study_transmission(p.stock, terminal).unwrap())
+        );
+        fn visible(shape: &egui::Shape, wanted: &str) -> bool {
+            match shape {
+                egui::Shape::Text(text) => text.galley.text().contains(wanted),
+                egui::Shape::Vec(shapes) => shapes.iter().any(|s| visible(s, wanted)),
+                _ => false,
+            }
+        }
+        let shown = format!("{} 0.9999999999999999", tr("Declared backing absorption"));
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 1500.))),
+                ..Default::default()
+            },
+            |ui| p.show(ui, &s),
+        );
+        assert!(output.shapes.iter().any(|shape| visible(&shape.shape, &shown)));
+        output.textures_delta.clear();
+
         let mode = p.transmission_rect.unwrap();
         click(&ctx, &mut p, &s, mode);
         assert!(!p.transmissive);
