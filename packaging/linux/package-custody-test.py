@@ -161,7 +161,7 @@ def deb_invocation_fixtures(base):
         checkout = case / ("source " + component if valid else "source")
         linux = checkout / "packaging/linux"
         linux.mkdir(parents=True)
-        for file in ("package.sh", "deb-package.py", "nfpm-config.py", "nfpm.yaml", "procraft-launch",
+        for file in ("package.sh", "cargo-artifacts.py", "deb-package.py", "nfpm-config.py", "nfpm.yaml", "procraft-launch",
                      "procraft.desktop", "procraft.xml", "appstream.py",
                      "menrva.metainfo.xml", "postinst.sh"):
             shutil.copyfile(P / file, linux / file)

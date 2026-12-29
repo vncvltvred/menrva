@@ -125,32 +125,46 @@ def select(report, root, target_dir, arch):
         check(len(relative.parts) in (2, 3) and relative.parent.name == "release"
               and relative.parts[0] != "linux-package" and path.name == filename,
               f"not a final Cargo release output: {filename}")
-        file_stat = path.stat()
-        check(stat.S_ISREG(file_stat.st_mode), f"not a regular Cargo artifact: {filename}")
-        executable = kinds == ("bin",)
-        if executable:
-            check(os.access(path, os.X_OK), "Cargo desktop output is not executable")
-        with path.open("rb") as file:
-            header = file.read(64)
-        check(len(header) == 64 and header[:7] == b"\x7fELF\x02\x01\x01"
-              and int.from_bytes(header[18:20], "little") == MACHINES[arch]
-              and int.from_bytes(header[16:18], "little")
-              in ((2, 3) if executable else (3,))
-              and int.from_bytes(header[20:24], "little") == 1,
-              f"wrong native ELF architecture or type: {filename}")
+        validate_elf(path, arch, kinds == ("bin",))
         admitted.append(path)
     check(admitted[0].parent == admitted[1].parent,
           "Cargo desktop and web-view artifacts have different release directories")
     return admitted
 
 
+def validate_elf(path, arch, executable):
+    # Reuse the exact native Cargo header criteria for private optional
+    # strip candidates; this is structural validation, not executable proof.
+    check(not path.is_symlink() and stat.S_ISREG(path.stat().st_mode),
+          f"not a regular Cargo artifact: {path.name}")
+    if executable:
+        check(os.access(path, os.X_OK), "Cargo desktop output is not executable")
+    with path.open("rb") as file:
+        header = file.read(64)
+    check(len(header) == 64 and header[:7] == b"\x7fELF\x02\x01\x01"
+          and int.from_bytes(header[18:20], "little") == MACHINES[arch]
+          and int.from_bytes(header[16:18], "little")
+          in ((2, 3) if executable else (3,))
+          and int.from_bytes(header[20:24], "little") == 1,
+          f"wrong native ELF architecture or type: {path.name}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", required=True, type=Path)
-    parser.add_argument("--target-dir", required=True, type=Path)
+    parser.add_argument("--root", type=Path)
+    parser.add_argument("--target-dir", type=Path)
     parser.add_argument("--arch", required=True, choices=MACHINES)
+    parser.add_argument("--validate-elf", type=Path)
+    parser.add_argument("--role", choices=("app", "webview"))
     args = parser.parse_args()
     try:
+        if args.validate_elf is not None:
+            check(args.role is not None and args.root is None and args.target_dir is None,
+                  "invalid native ELF validation arguments")
+            validate_elf(args.validate_elf, args.arch, args.role == "app")
+            return 0
+        check(args.root is not None and args.target_dir is not None and args.role is None,
+              "Cargo artifact selection requires root and target directory")
         paths = select(sys.stdin, args.root, args.target_dir, args.arch)
         # The shell reads exactly two complete lines; do not emit a
         # partial answer or accept a newline introduced via a symlink.

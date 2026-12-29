@@ -95,12 +95,13 @@ rm -rf "$WORK"
 # if the tool partially writes and then reports failure. Use a private
 # candidate on the same filesystem, retaining the original on refusal.
 strip_candidate() {
-  local original="$1" candidate
-  shift
+  local original="$1" role="$2" candidate
+  shift 2
   candidate="$(mktemp "$WORK/.strip.XXXXXXXX")"
   if cp -p -- "$original" "$candidate" &&
      strip "$@" "$candidate" && test -f "$candidate" && test ! -L "$candidate" &&
-     test -s "$candidate" && chmod --reference="$original" "$candidate"; then
+     test -s "$candidate" && chmod --reference="$original" "$candidate" &&
+     python3 -B "$HERE/cargo-artifacts.py" --validate-elf "$candidate" --arch "$ARCH" --role "$role"; then
     mv -f -- "$candidate" "$original"
   else
     printf 'Optional strip failed; retaining original staged bytes: %s\n' "$original" >&2
@@ -108,12 +109,12 @@ strip_candidate() {
   fi
 }
 install -Dm755 "$DESKTOP_OUTPUT" "$STAGE/usr/bin/menrva"
-strip_candidate "$STAGE/usr/bin/menrva"
+strip_candidate "$STAGE/usr/bin/menrva" app
 # A tiny owned compatibility launcher, not a second application binary.
 install -Dm755 "$HERE/procraft-launch" "$STAGE/usr/bin/procraft"
 # a plugin's web panel, loaded from ../lib/procraft/ beside the app where WebKitGTK is installed
 install -Dm644 "$WEBVIEW_OUTPUT" "$STAGE/usr/lib/procraft/libprocraft_web_view.so"
-strip_candidate "$STAGE/usr/lib/procraft/libprocraft_web_view.so" --strip-unneeded
+strip_candidate "$STAGE/usr/lib/procraft/libprocraft_web_view.so" webview --strip-unneeded
 install -Dm644 "$HERE/procraft.desktop" "$STAGE/usr/share/applications/procraft.desktop"
 install -Dm644 "$HERE/procraft.xml" "$STAGE/usr/share/mime/packages/procraft.xml"
 python3 "$HERE/appstream.py" "$STAGE"
