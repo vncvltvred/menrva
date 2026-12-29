@@ -75,10 +75,10 @@ impl From<crate::frame_loop::Ended> for Ended {
                 Ended::Failed(menrva_gpu::GpuError::Failed(crate::frame_loop::UNSHOWN.to_owned()))
             }
             crate::frame_loop::Ended::UnsupportedConfiguration => {
-                Ended::Preserve("the compatibility profile requires a supported 8-bit sRGB FIFO surface")
+                Ended::Preserve(crate::tr("the compatibility profile requires a supported 8-bit sRGB FIFO surface"))
             }
             crate::frame_loop::Ended::PresentationUnconfirmed => {
-                Ended::Preserve("the compatibility profile could not confirm the first surface submission")
+                Ended::Preserve(crate::tr("the compatibility profile could not confirm the first surface submission"))
             }
         }
     }
