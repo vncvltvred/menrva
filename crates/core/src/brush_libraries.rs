@@ -755,43 +755,7 @@ impl CanvasSession {
     /// Deletes a library (the one in use: the next, else the one before it, comes into use first);
     /// false if it is the only one, it is gone, or it couldn't be.
     pub fn delete_brush_library_by_id(&self, library: u64) -> bool {
-        let _writing = library_writes();
-        let (dir, held, list) = {
-            let st = self.shared.lock();
-            let l = &st.libraries;
-            (l.dir.clone(), l.held.clone(), l.list.clone())
-        };
-        let Some(dir) = dir else { return false };
-        let Some(index) = list.iter().position(|e| app_number(&e.id) == library) else { return false };
-        let Some(gone) = list.get(index).map(|e| e.id.clone()).filter(|_| list.len() >= 2) else { return false };
-        if gone == held {
-            let next = if index + 1 < list.len() { index + 1 } else { index.saturating_sub(1) };
-            let Some(next) = list.get(next).map(|e| e.id.clone()) else { return false };
-            if !self.bring_into_use(&dir, &next) {
-                return false;
-            }
-        }
-        let held = self.shared.lock().libraries.held.clone();
-        let removed = self.update_index(&dir, |list, current| {
-            list.retain(|e| e.id != gone);
-            if *current == gone {
-                current.clone_from(&held);
-            }
-        });
-        if !removed {
-            return false;
-        }
-        // its id may be a new library's later
-        self.shared.lock().libraries.read.retain(|r| r.id != gone);
-        // the index no longer has it: its files go (the first's stay, for an earlier version), and
-        // its pictures and grains once nothing names them
-        if gone != FIRST {
-            let (sets, choices) = files(&dir, &gone);
-            DELETED.lock().unwrap_or_else(PoisonError::into_inner).push(sets.clone());
-            let _ = std::fs::remove_file(sets);
-            let _ = std::fs::remove_file(choices);
-        }
-        true
+        self.delete_brush_library_with(library, |_| {})
     }
 
     /// The library as it ships, added after the others (numbered after its name; shipped brushes
@@ -829,6 +793,49 @@ impl CanvasSession {
 }
 
 impl CanvasSession {
+    // The active library can already have changed when the final removal of
+    // the old index entry fails. The result reports deletion, not active ID.
+    fn delete_brush_library_with(&self, library: u64, before_removal: impl FnOnce(&Path)) -> bool {
+        let _writing = library_writes();
+        let (dir, held, list) = {
+            let st = self.shared.lock();
+            let l = &st.libraries;
+            (l.dir.clone(), l.held.clone(), l.list.clone())
+        };
+        let Some(dir) = dir else { return false };
+        let Some(index) = list.iter().position(|e| app_number(&e.id) == library) else { return false };
+        let Some(gone) = list.get(index).map(|e| e.id.clone()).filter(|_| list.len() >= 2) else { return false };
+        if gone == held {
+            let next = if index + 1 < list.len() { index + 1 } else { index.saturating_sub(1) };
+            let Some(next) = list.get(next).map(|e| e.id.clone()) else { return false };
+            if !self.bring_into_use(&dir, &next) {
+                return false;
+            }
+        }
+        let held = self.shared.lock().libraries.held.clone();
+        before_removal(&dir);
+        let removed = self.update_index(&dir, |list, current| {
+            list.retain(|e| e.id != gone);
+            if *current == gone {
+                current.clone_from(&held);
+            }
+        });
+        if !removed {
+            return false;
+        }
+        // its id may be a new library's later
+        self.shared.lock().libraries.read.retain(|r| r.id != gone);
+        // the index no longer has it: its files go (the first's stay, for an earlier version), and
+        // its pictures and grains once nothing names them
+        if gone != FIRST {
+            let (sets, choices) = files(&dir, &gone);
+            DELETED.lock().unwrap_or_else(PoisonError::into_inner).push(sets.clone());
+            let _ = std::fs::remove_file(sets);
+            let _ = std::fs::remove_file(choices);
+        }
+        true
+    }
+
     /// The place of library `id` in the libraries as held.
     fn place_of(&self, id: &str) -> Option<u32> {
         self.shared.lock().libraries.place(id).map(|p| p as u32)
@@ -1277,6 +1284,83 @@ mod reviewed_bulk_delete_tests {
         assert!(preserved_copy.iter().any(|name| name == "Remove A"));
         assert!(preserved_copy.iter().any(|name| name == "Remove B"));
         assert!(preserved_copy.iter().any(|name| name == "Retain C"));
+    }
+}
+
+#[cfg(test)]
+mod failed_active_library_deletion_tests {
+    use super::*;
+    use crate::storage::simulated::{self, FullDisk};
+
+    #[test]
+    fn failed_active_deletion_keeps_both_files_and_reports_the_actual_new_brush_and_sliders() {
+        let _one = simulated::ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        simulated::fresh();
+        let dir = std::env::temp_dir().join(format!("menrva-library-removal-index-{}", crate::gallery::fresh_name()));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.to_string_lossy().into_owned();
+        let s = CanvasSession::new(32, 32);
+        s.open_brushes(path.clone());
+        let original = s.brush_libraries()[0].id;
+        let a_at = s.duplicate_brush_library_by_id(original).unwrap();
+        let a = s.brush_libraries()[a_at as usize].id;
+        let b_at = s.duplicate_brush_library_by_id(a).unwrap();
+        let b = s.brush_libraries()[b_at as usize].id;
+        assert!(s.open_brush_library_by_id(b));
+        let brush = s.new_brush_by_id(s.brush_library()[0].id).unwrap();
+        assert!(s.rename_brush_by_id(brush, "Retained B".into()));
+        assert!(s.select_brush_by_id(brush));
+        s.set_brush_size(0.375);
+        s.set_brush_opacity(0.625);
+        let expected_sliders = (s.info().size, s.info().opacity);
+        assert_eq!(s.current_brush().name, "Retained B");
+        assert!(s.open_brush_library_by_id(a));
+        assert_ne!(s.current_brush().name, "Retained B");
+        let (a_id, b_id) = {
+            let shared = s.shared.lock();
+            (shared.libraries.numbered(a).unwrap(), shared.libraries.numbered(b).unwrap())
+        };
+        let (a_sets, a_choices) = files(&dir, &a_id);
+        let (b_sets, b_choices) = files(&dir, &b_id);
+        let names = [a_sets.clone(), a_choices.clone(), b_sets.clone(), b_choices.clone(), dir.join(INDEX_FILE)];
+        let mut before = None;
+        let mut disk = None;
+        assert!(!s.delete_brush_library_with(a, |root| {
+            // Switching and its own index update succeed. Refuse only the
+            // subsequent removal write on the real storage path.
+            assert_eq!(s.brush_libraries().iter().find(|l| l.current).unwrap().id, b);
+            before = Some(names.iter().map(|name| std::fs::read(name).unwrap()).collect::<Vec<_>>());
+            disk = Some(FullDisk::at(root, 0));
+        }));
+        let disk = disk.unwrap();
+        assert!(disk.refused() > 0);
+        let refusals = disk.refused();
+        let bytes_written = disk.taken();
+        let actual = s.brush_libraries();
+        assert!(actual.iter().any(|l| l.id == a));
+        assert_eq!(actual.iter().find(|l| l.current).unwrap().id, b);
+        assert_eq!(s.current_brush().name, "Retained B");
+        assert_eq!((s.info().size, s.info().opacity), expected_sliders);
+        assert_eq!(actual.iter().find(|l| l.current).unwrap().sets, s.brush_library());
+        assert_eq!(names.iter().map(|name| std::fs::read(name).unwrap()).collect::<Vec<_>>(), before.unwrap());
+        assert_eq!(disk.refused(), refusals);
+        assert_eq!(disk.taken(), bytes_written);
+        // An explicit later retry after space is available may delete A;
+        // it is not an implicit side effect of reading the actual active library.
+        drop(disk);
+        assert!(s.delete_brush_library_by_id(a));
+        assert!(!a_sets.exists());
+        assert!(!a_choices.exists());
+        assert!(b_sets.exists());
+        assert!(b_choices.exists());
+        assert_eq!(s.brush_libraries().iter().find(|l| l.current).unwrap().id, b);
+        simulated::fresh();
     }
 }
 

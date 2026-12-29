@@ -737,7 +737,7 @@ final class CanvasModel {
     /// After a change to the library: read it again, keep it, and draw previews again (they go by
     /// place); or, with the core's `moved` places of a drop, keep each sample stroke with its brush
     /// (a copy its original's), drawing none again.
-    func libraryChanged(moved: [BrushPlaceChange]? = nil) {
+    func libraryChanged(moved: [BrushPlaceChange]? = nil, actualLibraries: [BrushLibraryInfo]? = nil, keep: Bool = true) {
         // the strokes going with their brushes, in the order they were kept (each copy after its
         // original), taken before they are let go
         let key = { (p: BrushPlace) in "\(p.set)-\(p.index)" }
@@ -747,8 +747,8 @@ final class CanvasModel {
             .sorted { ($0.0, $0.1) < ($1.0, $1.1) }
             .compactMap { _, _, c in previews[key(c.was)].map { (key(c.now), $0, shadedNames[key(c.was)] ?? false) } }
         pickedBrushes = []
-        brushSets = session.brushLibrary()
-        readLibraries()
+        brushSets = actualLibraries?.first(where: { $0.current })?.sets ?? session.brushLibrary()
+        readLibraries(actualLibraries ?? session.brushLibraries())
         currentBrush = session.currentBrush()
         readSetChoices()
         if shownSet != Self.recentSet {
@@ -764,7 +764,9 @@ final class CanvasModel {
         for (now, image, shaded) in kept {
             keepPreview(now, image, shaded: shaded)
         }
-        keepBrushLibrary()
+        if keep {
+            keepBrushLibrary()
+        }
     }
 
     func duplicateBrush(_ b: BrushInfo) {
@@ -943,8 +945,8 @@ final class CanvasModel {
         brushLibraries.first { $0.current }?.id ?? 0
     }
 
-    private func readLibraries() {
-        brushLibraries = session.brushLibraries()
+    private func readLibraries(_ actual: [BrushLibraryInfo]? = nil) {
+        brushLibraries = actual ?? session.brushLibraries()
         // the cards' strokes go by place, which may have changed
         cardPreviews = [:]
         cardPreviewsAsked = []
@@ -984,20 +986,37 @@ final class CanvasModel {
                 if changed {
                     self.librariesChanging -= 1
                 }
-                if !ok {
-                    self.showNotice(failure, warning: true)
-                }
-                if ok, changed {
-                    self.libraryChanged()
-                    let set = self.currentBrush.map { Int($0.set) } ?? 0
-                    self.shownSet = min(max(set, 0), max(self.brushSets.count - 1, 0))
-                    // a question asked of a brush or a set meanwhile was of the library before
-                    if self.panel == .brushes, self.question != nil {
-                        self.question = nil
-                    }
-                }
-                self.readLibraries()
+                self.finishLibraryWork(ok: ok, changed: changed, failure: failure)
             }
+        }
+    }
+
+    /// The native active library can have changed before a removal write
+    /// fails. Reconcile the current brush state even then, without retrying
+    /// a failed library write.
+    func finishLibraryWork(ok: Bool, changed: Bool, failure: String) {
+        let actual = session.brushLibraries()
+        let switched = actual.first(where: { $0.current }).map { $0.id != libraryInUse } ?? false
+        if switched || (ok && changed) {
+            if switched {
+                renamingSet = nil
+                renamingBrush = nil
+                swipedBrush = nil
+                lastBrush = nil
+            }
+            libraryChanged(actualLibraries: actual, keep: ok && changed)
+            let set = currentBrush.map { Int($0.set) } ?? 0
+            shownSet = min(max(set, 0), max(brushSets.count - 1, 0))
+            // A question asked of the old brush or set cannot apply to
+            // the newly active library.
+            if panel == .brushes, question != nil {
+                question = nil
+            }
+        } else {
+            readLibraries(actual)
+        }
+        if !ok {
+            showNotice(failure, warning: true)
         }
     }
 

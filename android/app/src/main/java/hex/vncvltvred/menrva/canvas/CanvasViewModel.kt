@@ -8207,7 +8207,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * After a change to the library: read it again, keep it, and draw previews again (they go by place); or, with the
      * core's [moved] places of a drop, keep each sample stroke with its brush (a copy its original's), drawing none again.
      */
-    private fun libraryChanged(moved: List<hex.vncvltvred.menrva.core.BrushPlaceChange>? = null) {
+    private fun libraryChanged(
+        moved: List<hex.vncvltvred.menrva.core.BrushPlaceChange>? = null,
+        actualLibraries: List<hex.vncvltvred.menrva.core.BrushLibraryInfo>? = null,
+        keep: Boolean = true,
+    ) {
         val s = session ?: return
         // the strokes going with their brushes, taken before they are let go
         val key = { p: hex.vncvltvred.menrva.core.BrushPlace -> "${p.set}-${p.index}" }
@@ -8219,18 +8223,18 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         // (sample strokes being drawn go by place, which may hold another brush now)
         clearPickedBrushes()
         previewRound++
-        brushSets = s.brushLibrary()
+        brushSets = actualLibraries?.firstOrNull { it.current }?.sets ?: s.brushLibrary()
         // a brush or set gone meanwhile takes the name being typed for it with it
         renamingSet = renamingSet?.takeIf { id -> brushSets.any { it.id == id } }
         renamingBrush = renamingBrush?.takeIf { id -> brushSets.any { set -> set.brushes.any { it.id == id } } }
-        readLibraries()
+        readLibraries(actualLibraries ?: s.brushLibraries())
         currentBrush = s.currentBrush()
         if (shownSet != RECENT_SET) shownSet = shownSet.coerceIn(0, (brushSets.size - 1).coerceAtLeast(0))
         recentBrushes = s.recentBrushes()
         readSliders()
         letGoOfPreviews()
         kept?.forEach { (made, look) -> keepPreview(made.first, made.second, made.third, look) }
-        keepBrushLibrary(s)
+        if (keep) keepBrushLibrary(s)
     }
 
     fun duplicateBrush(b: BrushInfo) = whenCanvasFree {
@@ -8388,9 +8392,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     val libraryName: String get() = brushLibraries.firstOrNull { it.current }?.name ?: tr("Brush library")
     val libraryInUse: ULong get() = brushLibraries.firstOrNull { it.current }?.id ?: 0uL
 
-    private fun readLibraries() {
-        brushLibraries = session?.brushLibraries().orEmpty()
-        // the cards' strokes go by place, which may have changed
+    private fun readLibraries(actual: List<hex.vncvltvred.menrva.core.BrushLibraryInfo> = session?.brushLibraries().orEmpty()) {
+        brushLibraries = actual
+        // The cards' strokes go by place, which may now hold another library.
+        cardPreviewRound++
         cardPreviews.clear()
         cardPreviewsLoading.clear()
     }
@@ -8398,12 +8403,14 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** Library cards' brush strokes, drawn small, by "library-set-index". */
     val cardPreviews = mutableStateMapOf<String, ImageBitmap>()
     private val cardPreviewsLoading = HashSet<String>()
+    private var cardPreviewRound = 0L
 
     /** Renders brush [index] of set [set] of library [library] small for its card, once, off the main thread. */
     fun loadCardPreview(library: Int, set: Int, index: Int) {
         val key = "$library-$set-$index"
-        if (cardPreviews.containsKey(key) || !cardPreviewsLoading.add(key)) return
         val s = session ?: return
+        if (cardPreviews.containsKey(key) || !cardPreviewsLoading.add(key)) return
+        val round = cardPreviewRound
         viewModelScope.launch {
             val image = withContext(Dispatchers.Default) {
                 val t = s.brushLibraryPreview(library.toUInt(), set.toUInt(), index.toUInt(), 212u, 65u) ?: return@withContext null
@@ -8411,7 +8418,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(t.rgba))
                 bitmap.asImageBitmap()
             }
-            if (image != null && cardPreviewsLoading.contains(key)) cardPreviews[key] = image
+            if (image != null && session === s && cardPreviewRound == round && cardPreviewsLoading.contains(key)) cardPreviews[key] = image
         }
     }
 
@@ -8424,12 +8431,27 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val s = session ?: return
         viewModelScope.launch {
             val ok = withContext(Dispatchers.IO) { brushLibraryWrites.withLock { runCatching { work(s) }.getOrDefault(false) } }
-            if (!ok) message = failure
-            if (ok && changed && session === s) {
-                libraryChanged()
+            if (session !== s) return@launch
+            val actual = s.brushLibraries()
+            val switched = actual.firstOrNull { it.current }?.id?.let { it != libraryInUse } == true
+            // The native removal can fail after another library is already
+            // in use. Keep the failure, but reconcile the actual brushes,
+            // sliders and previews without retrying persistence.
+            val refresh = libraryWorkRefresh(ok, changed, switched)
+            if (refresh.active) {
+                if (switched) {
+                    renamingSet = null
+                    renamingBrush = null
+                    swipedBrush = null
+                    lastBrush = null
+                    currentBrushVisit = Any()
+                }
+                libraryChanged(actualLibraries = actual, keep = refresh.keep)
                 shownSet = currentBrush?.set?.toInt()?.coerceIn(0, (brushSets.size - 1).coerceAtLeast(0)) ?: 0
+            } else {
+                readLibraries(actual)
             }
-            readLibraries()
+            if (!ok) message = failure
         }
     }
 
