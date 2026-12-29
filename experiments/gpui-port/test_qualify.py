@@ -111,6 +111,44 @@ class ReportTests(TestCase):
                 with self.subTest(mode=mode, unix=unix, leaked=name), self.assertRaises(ValueError):
                     self.check(plan, suite(target, *rows, name + " ... ok"))
 
+    def test_viewport_and_gallery_receipts_follow_their_own_gates(self):
+        target = "src/lib.rs"
+        runtime = (
+            "viewport_runtime::tests::only_the_latest_deadline_or_a_single_progress_retry_can_fire",
+            "viewport_runtime::tests::retirement_waits_for_the_exact_reply_and_does_not_republish_without_credit",
+            "viewport_runtime::tests::coalesced_wake_retains_front_and_rejects_late_or_failed_replacements",
+        )
+        worker = "viewport_runtime::worker_tests::owner_to_native_viewport"
+        preview = "gallery_view::tests::completed_preview_cannot_follow_a_reordered_or_restored_browse_row"
+        focus = ("native_focus::connected_focus_contract::"
+                 "gallery_header_chooser_cancel_and_back_restore_before_a_fresh_editor_owner")
+        for mode, core, native in [
+            ("default", False, False), ("gpui-input,x11-tablet,wayland-tablet", False, False),
+            ("core-adapter", True, False), ("native-viewport", True, True),
+            ("native-viewport,gpui-input,wayland-tablet,x11-tablet", True, True),
+        ]:
+            for unix, linux in [(False, False), (True, False), (True, True)]:
+                rule = qualify.suite_plan(mode, unix, linux)[target]
+                plan = {target: rule}
+                expected = dict.fromkeys(runtime, "ok" if native else None)
+                expected[worker] = "ignored" if native else None
+                expected[preview] = "ok" if core and unix else None
+                expected[focus] = "ok" if unix else None
+                rows = [n + " ... ok" for n in rule.required_passes if n not in expected]
+                rows.extend(n + " ... ignored" for n in rule.required_ignored if n not in expected)
+                rows.extend(f"{n} ... {status}" for n, status in expected.items() if status)
+                rows.extend(["other ... ok", "device ... ignored"])
+                self.check(plan, suite(target, *rows))
+                for name, status in expected.items():
+                    # Keep both counts fixed, including when leaking a case through a closed gate.
+                    for result, spare in (("ok", "other"), ("ignored", "device")):
+                        changed = [row.replace(name + " ...", "unrelated ...") for row in rows]
+                        if result != status:
+                            changed[changed.index(f"{spare} ... {result}")] = f"{name} ... {result}"
+                        with self.subTest(mode=mode, unix=unix, linux=linux, name=name, result=result):
+                            with self.assertRaisesRegex(ValueError, name):
+                                self.check(plan, suite(target, *changed))
+
     def test_sibling_history_requires_an_ordinary_native_viewport_pass(self):
         name = "layers_panel::actual_sibling_move_has_one_native_history_step"
         target = "src/lib.rs"

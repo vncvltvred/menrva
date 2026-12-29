@@ -335,6 +335,17 @@ DOCUMENT_DEVICE_CASES = (
 DOCUMENT_GALLERY_OPEN = "document_worker::document_tests::reviewed_gallery_open_replaces_only_the_clean_retired_owner"
 DOCUMENT_STUDY_SCENE = "document_worker::scene::study_scene_requires_the_exact_paint_and_acknowledgement"
 DOCUMENT_GALLERY_DEVICE = "document_worker::document_tests::reviewed_gallery_replacement_waits_for_staging_and_worker_credit"
+VIEWPORT_RUNTIME_CASES = (
+    "viewport_runtime::tests::only_the_latest_deadline_or_a_single_progress_retry_can_fire",
+    "viewport_runtime::tests::retirement_waits_for_the_exact_reply_and_does_not_republish_without_credit",
+    "viewport_runtime::tests::coalesced_wake_retains_front_and_rejects_late_or_failed_replacements",
+)
+VIEWPORT_DEVICE = "viewport_runtime::worker_tests::owner_to_native_viewport"
+GALLERY_PREVIEW = "gallery_view::tests::completed_preview_cannot_follow_a_reordered_or_restored_browse_row"
+# The chooser exercises the shared header even without a connected Gallery.
+GALLERY_FOCUS = (
+    "native_focus::connected_focus_contract::gallery_header_chooser_cancel_and_back_restore_before_a_fresh_editor_owner"
+)
 # All other integration targets, the library and the binary are always required.
 CORE_ONLY = {
     "colour_pipeline_contract", "core_adapter_contract", "document_io_contract",
@@ -363,23 +374,27 @@ def suite_plan(mode, unix, linux=False):
     targets = {p.relative_to(PORT).as_posix() for p in integration_sources()}
     require(targets, "no integration test sources")
     plan = dict.fromkeys(targets | {"src/lib.rs", "src/main.rs"}, REQUIRED)
-    doc_passes, doc_ignored, doc_closed = [], [], []
+    lib_passes, lib_ignored, lib_closed = [], [], []
     for enabled, expected, names in (
-        (core, doc_passes, DOCUMENT_CASES),
-        (core and unix, doc_passes, (DOCUMENT_GALLERY_OPEN,)),
-        (native, doc_passes, (DOCUMENT_STUDY_SCENE,)),
-        (native, doc_ignored, DOCUMENT_DEVICE_CASES),
-        (native and unix, doc_ignored, (DOCUMENT_GALLERY_DEVICE,)),
+        (core, lib_passes, DOCUMENT_CASES),
+        (core and unix, lib_passes, (DOCUMENT_GALLERY_OPEN,)),
+        (native, lib_passes, (DOCUMENT_STUDY_SCENE,)),
+        (native, lib_ignored, DOCUMENT_DEVICE_CASES),
+        (native and unix, lib_ignored, (DOCUMENT_GALLERY_DEVICE,)),
+        (native, lib_passes, VIEWPORT_RUNTIME_CASES),
+        (native, lib_ignored, (VIEWPORT_DEVICE,)),
+        (core and unix, lib_passes, (GALLERY_PREVIEW,)),
+        (unix, lib_passes, (GALLERY_FOCUS,)),
     ):
-        (expected if enabled else doc_closed).extend(names)
+        (expected if enabled else lib_closed).extend(names)
     plan["src/lib.rs"] = Suite(
         True,
         required_passes=FOCUS_MODEL_CASES + STUDIO_SHELL_CASES
         + (STUDIO_SHELL_UNIX_CASES if unix else ()) + (LAYER_WORKER_CASES if core else ())
-        + ((SIBLING_HISTORY,) if native else ()) + tuple(doc_passes),
-        required_ignored=(LAYER_DEVICE_CASES if native else ()) + tuple(doc_ignored),
+        + ((SIBLING_HISTORY,) if native else ()) + tuple(lib_passes),
+        required_ignored=(LAYER_DEVICE_CASES if native else ()) + tuple(lib_ignored),
         closed_cases=(() if core else LAYER_WORKER_CASES)
-        + (() if native else (*LAYER_DEVICE_CASES, SIBLING_HISTORY)) + tuple(doc_closed),
+        + (() if native else (*LAYER_DEVICE_CASES, SIBLING_HISTORY)) + tuple(lib_closed),
     )
     plan["src/main.rs"] = Suite(True, required_passes=(
         "launch_options_tests::dedicated_settings_and_new_fixture_keep_distinct_launch_ownership",
