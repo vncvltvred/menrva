@@ -762,7 +762,7 @@ fn model_row(
                         model::Channel::Metallic => "tile-metallic",
                     },
                     tile.label,
-                    "Choose paint channel",
+                    &format!("Choose {} paint channel", tile.label),
                     model::RowAction::ChooseTile(tile.channel),
                 );
                 button.toggled = Some(tile.selected);
@@ -2131,6 +2131,50 @@ mod tests {
         let control = control_by(&mut plan.blocks[0], "-add");
         assert_eq!(control.disabled, Some(Disabled::Artwork(flat::Disabled::Busy)));
         assert!(control.take().is_none());
+        assert_eq!(*source.calls.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn model_channel_tile_names_identify_original_channel_even_when_not_enabled() {
+        let source = ModelSpy::new();
+        let mut inspector = model::Inspector::new(&source).unwrap();
+        for active in model::Channel::ALL {
+            for chosen in [false, true] {
+                {
+                    let mut state = source.state.lock().unwrap();
+                    state.scope.channel = active;
+                    state.tile_chosen = chosen;
+                }
+                let snap = inspector.refresh(flat::Context::Ready).unwrap();
+                let mut view = model_view("dock", Geometry::new(300.0), snap);
+                let row = &mut view.blocks[1].children[2].children[2];
+                let tray = &mut row.children[0];
+                let mut names = HashSet::new();
+                for (channel, suffix) in [
+                    (model::Channel::Color, "-tile-color"),
+                    (model::Channel::Roughness, "-tile-roughness"),
+                    (model::Channel::Metallic, "-tile-metallic"),
+                ] {
+                    let tile = control_by(tray, suffix);
+                    assert_eq!(tile.title, channel.label());
+                    assert_eq!(tile.accessible, format!("Choose {} paint channel: Same", channel.label()));
+                    assert!(names.insert(tile.accessible.clone()));
+                    assert_eq!(tile.toggled, Some(active == channel && chosen));
+                    let expected = if active != channel {
+                        Some(Disabled::Material(model::Refusal::HostRequired(model::HostRoute::ChannelSwitch)))
+                    } else if chosen {
+                        Some(Disabled::Material(model::Refusal::NoChange))
+                    } else {
+                        None
+                    };
+                    assert_eq!(tile.disabled, expected);
+                    assert_eq!(tile.take().is_some(), expected.is_none());
+                    assert!(tile.take().is_none());
+                }
+                assert_eq!(names.len(), 3);
+                assert_eq!(tray.controls.iter().any(|c| c.id.ends_with("-leave-tile")), chosen);
+            }
+        }
         assert_eq!(*source.calls.lock().unwrap(), 0);
     }
 
