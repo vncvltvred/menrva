@@ -30,6 +30,17 @@ with tempfile.TemporaryDirectory() as t:
         os.utime(f,(9999,9999))
         f.chmod(0o777 if f.is_dir() or f.parent.name=="bin" else 0o666)
     m.create(root,output,1000); assert output.read_bytes()==first
+    from unittest.mock import patch
+    for env in ({"TAR_OPTIONS": "--blocking-factor=4"},
+                {"TAR_OPTIONS": "--blocking-factor=64"},
+                {"TAR_OPTIONS": "--exclude=*.png"},
+                {"GZIP": "--rsyncable"},
+                {"TAR_OPTIONS": "--blocking-factor=64", "GZIP": "--rsyncable"},
+                {"TAR_OPTIONS": "--not-a-valid-tar-option", "GZIP": "--not-a-valid-gzip-option"}):
+        with patch.dict(os.environ, env):
+            m.create(root, output, 1000)
+            assert output.read_bytes()==first, env
+    print("Six inherited producer-option variants preserve exact portable archive bytes.")
     # Matching tar members are insufficient if the compressed frame or final
     # tar records are damaged. Exercise both verify and the actual publication
     # path with a mocked gzip producer returning the exact malformed bytes.
@@ -71,8 +82,9 @@ with tempfile.TemporaryDirectory() as t:
         else:
             raise AssertionError("accepted invalid archive " + label)
         original_run = m.subprocess.run
-        def producer(cmd, *, stdin, stdout):
+        def producer(cmd, *, stdin, stdout, env):
             assert cmd == ["gzip","-n","-6"]
+            assert "TAR_OPTIONS" not in env and "GZIP" not in env
             stdin.read()  # drain the real producer so its successful exit is independent
             stdout.write(content)
             return subprocess.CompletedProcess(cmd, 0)

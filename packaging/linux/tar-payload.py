@@ -124,11 +124,16 @@ def create(root: Path, output: Path, epoch: int):
         temporary=Path(temp.name)
         try:
             # Normalize modes using a symbolic tar mode so executables remain executable.
-            cmd=["tar","--format=gnu","--sort=name",f"--mtime=@{epoch}","--owner=0","--group=0","--numeric-owner",
+            cmd=["tar","--format=gnu","--blocking-factor=20","--sort=name",f"--mtime=@{epoch}","--owner=0","--group=0","--numeric-owner",
                  "--mode=u=rwX,go=rX","-C",str(root.parent),"-cf","-",root.name]
-            tar=subprocess.Popen(cmd, stdout=subprocess.PIPE)
+            # Inherited producer options must not alter qualified output
+            # framing, compression, content or reproducibility.
+            env = dict(os.environ)
+            env.pop("TAR_OPTIONS", None)
+            env.pop("GZIP", None)
+            tar=subprocess.Popen(cmd, stdout=subprocess.PIPE, env=env)
             try:
-                gz=subprocess.run(["gzip","-n","-6"],stdin=tar.stdout,stdout=temp)
+                gz=subprocess.run(["gzip","-n","-6"],stdin=tar.stdout,stdout=temp,env=env)
             finally:
                 tar.stdout.close()
                 status=tar.wait()
