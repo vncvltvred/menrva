@@ -66,6 +66,7 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.shape.CircleShape
@@ -436,6 +437,11 @@ private fun TextStyleSheet(vm: CanvasViewModel, info: TextInfo, width: Dp, room:
             Box(Modifier.size(44.dp, 45.dp).clip(CircleShape).background(DoneBlue).clickable { vm.endText(true) }, contentAlignment = Alignment.Center) {
                 Icon(PcIcons.DoneTick, contentDescription = tr("Done"), tint = Color.White, modifier = Modifier.requiredSize(40.dp))
             }
+        }
+        val selection = vm.textField.selection
+        val scope = textStyleScope(vm.textField.text.length, selection.start, selection.end)
+        TextStyleScopeBar(scope, ink = SheetInk, fill = SheetCapsule) {
+            vm.changeTextField(vm.textField.copy(selection = TextRange(0, vm.textField.text.length)))
         }
         // Wide: all cards. Narrow: dedicated Typeface, Design and Attributes pages.
         BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {

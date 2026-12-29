@@ -6,5 +6,5 @@ internal fun textInspectorHeight(width: Float, height: Float, expanded: Boolean)
     val ceiling = if (width >= 900f) 521f else 561f
     val room = (height - minOf(96f, height * 0.28f)).coerceAtLeast(0f)
     val desired = if (expanded) minOf(ceiling, height * 0.78f) else minOf(340f, height * 0.46f)
-    return desired.coerceAtLeast(minOf(190f, room)).coerceAtMost(room)
+    return desired.coerceAtLeast(minOf(220f, room)).coerceAtMost(room)
 }

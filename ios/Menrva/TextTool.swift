@@ -49,7 +49,7 @@ private func sheetTall(_ screen: CGSize, expanded: Bool) -> CGFloat {
     let ceiling: CGFloat = width >= wideSheet ? 521 : 561
     let room = max(0, height - min(96, height * 0.28))
     let desired = expanded ? min(ceiling, height * 0.78) : min(340, height * 0.46)
-    return min(max(desired, min(190, room)), room)
+    return min(max(desired, min(220, room)), room)
 }
 
 /// The size slider runs 1 to 2000 pixels, finer at the small end.
@@ -1094,6 +1094,19 @@ private struct TextBox: View {
     }
 }
 
+/// Character style affects the selected range, or subsequent typing at a caret.
+enum TextStyleScope: Equatable {
+    case whole, selection, typing
+}
+
+func textStyleScope(length: Int, first: Int, last: Int) -> TextStyleScope {
+    let count = max(0, length)
+    let start = min(count, max(0, min(first, last)))
+    let end = min(count, max(0, max(first, last)))
+    if count == 0 || (start == 0 && end == count) { return .whole }
+    return start == end ? .typing : .selection
+}
+
 /// The style sheet in the keyboard's place: a bar (the keyboard back, cut, copy and paste, import a
 /// font, Cancel, Done); then Typeface, Design and Attributes. Compact by default, with an
 /// expansion control that leaves the current text edit intact.
@@ -1171,6 +1184,40 @@ private struct TextStyleSheet: View {
             .frame(maxHeight: .infinity)
             .contentShape(Rectangle())
             .onTapGesture(perform: tap)
+    }
+
+    private var scopeBar: some View {
+        let count = (tool.field as NSString).length
+        let start = min(max(0, tool.selection.location), count)
+        let end = start + min(max(0, tool.selection.length), count - start)
+        let scope = textStyleScope(length: count, first: start, last: end)
+        let label: String
+        switch scope {
+        case .whole: label = tr("Whole text")
+        case .selection: label = tr("Selected characters")
+        case .typing: label = tr("Next typed characters")
+        }
+        return HStack(spacing: 6) {
+            Text(verbatim: label)
+                .font(.system(size: 12))
+                .foregroundStyle(sheetInk)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button {
+                tool.selectionChanged(NSRange(location: 0, length: count))
+            } label: {
+                Text(verbatim: tr("Select All"))
+                    .font(.system(size: 12))
+                    .foregroundStyle(sheetInk.opacity(scope == .whole ? 0.55 : 1))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(sheetCapsule))
+            }
+            .buttonStyle(.plain)
+            .disabled(scope == .whole)
+        }
+        .padding(.horizontal, 8)
+        .frame(height: 34)
     }
 
     /// Three flexible tabs when the four cards cannot fit side by side.
@@ -1324,6 +1371,7 @@ private struct TextStyleSheet: View {
         let wide = screen.width >= wideSheet
         VStack(spacing: 0) {
             bar
+            scopeBar
             // Wide: all four cards together. Narrow: three dedicated pages.
             GeometryReader { place in
                 let room = place.size.width - 20

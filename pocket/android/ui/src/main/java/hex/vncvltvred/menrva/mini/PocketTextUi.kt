@@ -89,6 +89,8 @@ import hex.vncvltvred.menrva.core.textCaret
 import hex.vncvltvred.menrva.core.textIndexFromUtf16
 import hex.vncvltvred.menrva.ui.PcIcons
 import hex.vncvltvred.menrva.ui.TouchedText
+import hex.vncvltvred.menrva.ui.TextStyleScopeBar
+import hex.vncvltvred.menrva.ui.textStyleScope
 import hex.vncvltvred.menrva.ui.fingerDensity
 import hex.vncvltvred.menrva.ui.textTouches
 
@@ -387,8 +389,14 @@ fun BoxWithConstraintsScope.TextStyleSheet(vm: PocketViewModel) {
                 }
             }
         }
-        val room = frame.height - s.ContentTop
-        Box(Modifier.offset(s.Margin, s.ContentTop).width(frame.width - s.Margin * 2).height(room)) {
+        val scope = textStyleScope(t.field.text.length, t.field.selection.start, t.field.selection.end)
+        TextStyleScopeBar(
+            scope, Modifier.offset(s.Margin, s.ContentTop).width(frame.width - s.Margin * 2),
+            ink = k.ink, fill = k.button, selectAll = t::selectAll,
+        )
+        val contentTop = s.ContentTop + 34.dp
+        val room = (frame.height - contentTop).coerceAtLeast(0.dp)
+        Box(Modifier.offset(s.Margin, contentTop).width(frame.width - s.Margin * 2).height(room)) {
             when (t.styleTab) {
                 0 -> TypefaceTab(t, frame.width, k, c.accent)
                 1 -> DesignTab(t, info, k, c.accent, room)

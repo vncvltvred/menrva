@@ -2408,4 +2408,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("‹ Settings", "‹ ਸੈਟਿੰਗਾਂ"),
     ("□ + Pen", "□ + ਪੈੱਨ"),
     ("□ + Touch", "□ + ਛੋਹ"),
+    ("Whole text", "ਸਾਰਾ ਟੈਕਸਟ"),
+    ("Selected characters", "ਚੁਣੇ ਹੋਏ ਅੱਖਰ"),
+    ("Next typed characters", "ਅੱਗੇ ਟਾਈਪ ਕੀਤੇ ਜਾਣ ਵਾਲੇ ਅੱਖਰ"),
 ];

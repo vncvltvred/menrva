@@ -2513,4 +2513,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("‹ Settings", "‹ Cài đặt"),
     ("□ + Pen", "□ + Bút"),
     ("□ + Touch", "□ + Cảm ứng"),
+    ("Whole text", "Toàn bộ văn bản"),
+    ("Selected characters", "Ký tự đã chọn"),
+    ("Next typed characters", "Ký tự sẽ nhập tiếp theo"),
 ];

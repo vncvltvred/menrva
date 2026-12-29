@@ -2354,4 +2354,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("‹ Settings", "‹ సెట్టింగ్‌లు"),
     ("□ + Pen", "□ + పెన్"),
     ("□ + Touch", "□ + స్పర్శ"),
+    ("Whole text", "మొత్తం పాఠ్యం"),
+    ("Selected characters", "ఎంచుకున్న అక్షరాలు"),
+    ("Next typed characters", "తదుపరి టైప్ చేసే అక్షరాలు"),
 ];

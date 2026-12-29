@@ -2612,4 +2612,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("‹ Settings", "‹ Pengaturan"),
     ("□ + Pen", "□ + Pena"),
     ("□ + Touch", "□ + Sentuhan"),
+    ("Whole text", "Seluruh teks"),
+    ("Selected characters", "Karakter yang dipilih"),
+    ("Next typed characters", "Karakter yang diketik berikutnya"),
 ];

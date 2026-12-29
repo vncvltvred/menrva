@@ -2288,4 +2288,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("‹ Settings", "‹ การตั้งค่า"),
     ("□ + Pen", "□ + ปากกา"),
     ("□ + Touch", "□ + สัมผัส"),
+    ("Whole text", "ข้อความทั้งหมด"),
+    ("Selected characters", "อักขระที่เลือก"),
+    ("Next typed characters", "อักขระที่จะพิมพ์ถัดไป"),
 ];

@@ -2525,4 +2525,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("‹ Settings", "‹ அமைப்புகள்"),
     ("□ + Pen", "□ + பேனா"),
     ("□ + Touch", "□ + தொடுதல்"),
+    ("Whole text", "முழு உரை"),
+    ("Selected characters", "தேர்ந்தெடுத்த எழுத்துகள்"),
+    ("Next typed characters", "அடுத்து உள்ளிடும் எழுத்துகள்"),
 ];

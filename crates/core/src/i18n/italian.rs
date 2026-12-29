@@ -2654,4 +2654,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("‹ Settings", "‹ Impostazioni"),
     ("□ + Pen", "□ + Penna"),
     ("□ + Touch", "□ + Tocco"),
+    ("Whole text", "Tutto il testo"),
+    ("Selected characters", "Caratteri selezionati"),
+    ("Next typed characters", "Caratteri digitati successivamente"),
 ];

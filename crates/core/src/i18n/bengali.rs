@@ -2432,4 +2432,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("‹ Settings", "‹ সেটিংস"),
     ("□ + Pen", "□ + কলম"),
     ("□ + Touch", "□ + স্পর্শ"),
+    ("Whole text", "সম্পূর্ণ লেখা"),
+    ("Selected characters", "নির্বাচিত অক্ষর"),
+    ("Next typed characters", "পরবর্তী টাইপ করা অক্ষর"),
 ];

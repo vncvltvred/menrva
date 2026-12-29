@@ -2549,4 +2549,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("‹ Settings", "‹ 設定"),
     ("□ + Pen", "□ + ペン"),
     ("□ + Touch", "□ + タッチ"),
+    ("Whole text", "テキスト全体"),
+    ("Selected characters", "選択した文字"),
+    ("Next typed characters", "次に入力する文字"),
 ];

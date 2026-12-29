@@ -2489,4 +2489,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("‹ Settings", "‹ 설정"),
     ("□ + Pen", "□ + 펜"),
     ("□ + Touch", "□ + 터치"),
+    ("Whole text", "전체 텍스트"),
+    ("Selected characters", "선택한 문자"),
+    ("Next typed characters", "다음에 입력할 문자"),
 ];

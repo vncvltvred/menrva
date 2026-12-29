@@ -2300,4 +2300,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("‹ Settings", "‹ 設定"),
     ("□ + Pen", "□ + 觸控筆"),
     ("□ + Touch", "□ + 觸控"),
+    ("Whole text", "全部文字"),
+    ("Selected characters", "選取的字元"),
+    ("Next typed characters", "接下來輸入的字元"),
 ];

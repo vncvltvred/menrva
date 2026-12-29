@@ -1558,6 +1558,64 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn styling_one_text_range_does_not_change_another_layer_or_a_new_text_default() {
+        let s = CanvasSession::new(400, 400);
+        let a = s.text_begin(None, text("Alpha")).unwrap();
+        s.text_end(true);
+        let b = s.text_begin(None, text("Bravo")).unwrap();
+        s.text_end(true);
+        let a_before = s.layer_text(a).unwrap();
+        let b_before = s.layer_text(b).unwrap();
+        let fresh_default = s.new_text_placed(text("Fresh"), 400.0, 400.0, 1.0);
+        assert_eq!(s.text_begin(Some(a), a_before.clone()), Some(a));
+        s.text_select(1, 3);
+        let styled = s.text_restyle(1, 3, TextStyleChange::Size { size: 32.0 }).unwrap();
+        assert_eq!(
+            styled.each_run().iter().map(|r| (r.len, r.size)).collect::<Vec<_>>(),
+            [(1, 20.0), (2, 32.0), (2, 20.0)]
+        );
+        assert_eq!(s.layer_text(b).unwrap(), b_before);
+        s.text_select(2, 2);
+        assert_eq!(s.text_restyle(2, 2, TextStyleChange::Size { size: 45.0 }).unwrap(), styled);
+        assert_eq!(s.text_look(2, 2).unwrap().size, 45.0);
+        s.text_select(0, 5);
+        let all = s.text_restyle(0, 5, TextStyleChange::Size { size: 28.0 }).unwrap();
+        assert_eq!(all.each_run().iter().map(|r| (r.len, r.size)).collect::<Vec<_>>(), [(5, 28.0)]);
+        s.text_end(true);
+        assert_eq!(s.layer_text(b).unwrap(), b_before);
+        let fresh_placed = s.new_text_placed(text("Fresh"), 400.0, 400.0, 1.0);
+        assert_eq!(fresh_placed.size, fresh_default.size);
+        let fresh = s.text_begin(None, fresh_placed).unwrap();
+        assert_eq!(s.text_look(0, 5).unwrap().size, fresh_default.size);
+        assert_eq!(s.layer_text(a).unwrap(), all);
+        assert_eq!(s.layer_text(b).unwrap(), b_before);
+        s.text_end(true);
+        assert_ne!(fresh, a);
+        assert_ne!(fresh, b);
+    }
+
+    #[test]
+    fn undo_and_redo_of_a_text_style_edit_keep_the_other_text_unchanged() {
+        let Some(s) = session(Affine::IDENTITY) else { return };
+        let a = s.text_begin(None, text("Alpha")).unwrap();
+        s.text_end(true);
+        let b = s.text_begin(None, text("Bravo")).unwrap();
+        s.text_end(true);
+        let a_before = s.layer_text(a).unwrap();
+        let b_before = s.layer_text(b).unwrap();
+        assert_eq!(s.text_begin(Some(a), a_before.clone()), Some(a));
+        let after = s.text_restyle(0, 5, TextStyleChange::Size { size: 28.0 }).unwrap();
+        assert_ne!(after, a_before);
+        s.text_end(true);
+        assert!(s.undo().is_some());
+        assert_eq!(s.layer_text(a).unwrap(), a_before);
+        assert_eq!(s.layer_text(b).unwrap(), b_before);
+        assert!(s.redo().is_some());
+        assert_eq!(s.layer_text(a).unwrap(), after);
+        assert_eq!(s.layer_text(b).unwrap(), b_before);
+    }
+
+    #[test]
     fn a_text_opened_again_takes_a_style_picked_straight_away_whole() {
         // as before letters could be chosen: a text opened for editing (and new text before
         // anything is typed) has all of it chosen, so a look picked then is the whole text's

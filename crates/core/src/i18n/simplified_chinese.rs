@@ -2291,4 +2291,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("‹ Settings", "‹ 设置"),
     ("□ + Pen", "□ + 笔"),
     ("□ + Touch", "□ + 触摸"),
+    ("Whole text", "全部文本"),
+    ("Selected characters", "所选字符"),
+    ("Next typed characters", "接下来输入的字符"),
 ];

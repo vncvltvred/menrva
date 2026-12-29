@@ -2459,4 +2459,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("‹ Settings", "› الإعدادات"),
     ("□ + Pen", "□ + قلم"),
     ("□ + Touch", "□ + لمس"),
+    ("Whole text", "النص بالكامل"),
+    ("Selected characters", "الأحرف المحددة"),
+    ("Next typed characters", "الأحرف التي ستُكتب لاحقًا"),
 ];

@@ -2627,4 +2627,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("‹ Settings", "‹ Mga setting"),
     ("□ + Pen", "□ + Pen"),
     ("□ + Touch", "□ + Dampi"),
+    ("Whole text", "Buong teksto"),
+    ("Selected characters", "Mga napiling karakter"),
+    ("Next typed characters", "Mga susunod na ita-type na karakter"),
 ];

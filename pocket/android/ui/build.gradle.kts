@@ -96,6 +96,8 @@ val sharedFromApp = listOf(
     // the touches on a text being edited
     "hex/vncvltvred/menrva/ui/TextTouches.kt",
     "hex/vncvltvred/menrva/ui/TextNavigation.kt",
+    "hex/vncvltvred/menrva/ui/TextStyleScope.kt",
+    "hex/vncvltvred/menrva/ui/TextStyleScopeBar.kt",
     // what a selection being made and a transform's nodes show over the canvas
     "hex/vncvltvred/menrva/ui/SelectionMarks.kt",
 )

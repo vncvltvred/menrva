@@ -2627,4 +2627,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("‹ Settings", "‹ Mipangilio"),
     ("□ + Pen", "□ + Kalamu"),
     ("□ + Touch", "□ + Mguso"),
+    ("Whole text", "Maandishi yote"),
+    ("Selected characters", "Herufi zilizochaguliwa"),
+    ("Next typed characters", "Herufi zitakazoandikwa baadaye"),
 ];

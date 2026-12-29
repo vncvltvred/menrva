@@ -2513,4 +2513,7 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("‹ Settings", "‹ ترتیبات"),
     ("□ + Pen", "□ + قلم"),
     ("□ + Touch", "□ + لمس"),
+    ("Whole text", "پورا متن"),
+    ("Selected characters", "منتخب حروف"),
+    ("Next typed characters", "آگے ٹائپ کیے جانے والے حروف"),
 ];
