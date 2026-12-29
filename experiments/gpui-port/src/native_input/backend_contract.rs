@@ -65,9 +65,12 @@ fn classify(w: RawWindowHandle, d: RawDisplayHandle) -> Result<XcbSurface, Unava
 
 #[cfg(any(test, all(target_os = "linux", feature = "x11-tablet")))]
 mod ingress {
-    use super::super::{Capture, Command, ContactKey, Epoch, Focus, Geometry, NativeInput, Route};
+    use super::super::{
+        Capture, Command, ContactKey, Device, Epoch, Focus, Geometry, Hit, NativeInput, Pen, Point, Reject, Rejection,
+        Route, Tool,
+    };
     use super::Unavailable::{self, *};
-    use std::{ffi::OsString, time::Duration};
+    use std::{collections::BTreeMap, ffi::OsString, time::Duration};
 
     pub(super) fn display(value: Option<OsString>) -> Result<String, Unavailable> {
         value.and_then(|v| v.into_string().ok()).filter(|s| !s.is_empty() && !s.contains('\0')).ok_or(MissingXDisplay)
@@ -135,12 +138,15 @@ mod ingress {
         pub input: NativeInput,
         pub active: Option<Epoch>,
         pub clock: Clock,
+        // Exact physical id and eraser identity of a canvas primary press
+        // awaiting pressure. No capture, point or sensor history yet.
+        waiting: BTreeMap<u16, bool>,
     }
 
     impl Session {
         pub fn new() -> Result<Self, Unavailable> {
             let input = NativeInput::new(Route::NativeOnly).map_err(|_| Exhausted)?;
-            Ok(Self { input, active: None, clock: Clock::default() })
+            Ok(Self { input, active: None, clock: Clock::default(), waiting: BTreeMap::new() })
         }
 
         pub fn arm(&mut self, geometry: Geometry) -> Result<Epoch, Unavailable> {
@@ -167,7 +173,46 @@ mod ingress {
             self.input.live.iter().find(|c| c.slot == Self::slot(device)).copied()
         }
 
+        pub fn leave(&mut self, id: u16) -> Result<(), Unavailable> {
+            self.waiting.remove(&id);
+            if self.capture(id).is_some() {
+                return Err(CaptureLost);
+            }
+            Ok(())
+        }
+
+        /// Only for an uncaptured physical pen. A button report may precede
+        /// measured pressure. Recheck the current canvas hit on every attempt.
+        pub fn land(
+            &mut self,
+            id: u16,
+            press: bool,
+            held_motion: bool,
+            report: impl FnOnce() -> Result<(Pen, Point), Unavailable>,
+            hit: impl FnOnce(Point) -> Hit,
+        ) -> Result<Option<Command>, Unavailable> {
+            let previous = self.waiting.remove(&id);
+            if !press && (!held_motion || previous.is_none()) {
+                return Ok(None);
+            }
+            let (pen, at) = report()?;
+            if !press && previous != Some(pen.eraser) {
+                return Err(DeviceChanged);
+            }
+            let device = Device { slot: Self::slot(id), tool: Tool::Pen(pen) };
+            match self.input.down(self.active.ok_or(Stale)?, device, hit(at), at) {
+                Ok((_, cmd)) => Ok(Some(cmd)),
+                Err(Reject::Admission(Rejection::HoverOnly | Rejection::MissingPenPressure)) => {
+                    self.waiting.insert(id, pen.eraser);
+                    Ok(None)
+                }
+                Err(Reject::Admission(Rejection::NotCanvas)) => Ok(None),
+                Err(_) => Err(BadReport),
+            }
+        }
+
         pub fn detach(&mut self) -> Result<Option<Command>, Unavailable> {
+            self.waiting.clear();
             if self.active.is_none() {
                 return Ok(None);
             }
@@ -183,7 +228,7 @@ mod ingress {
 #[cfg(all(target_os = "linux", feature = "x11-tablet"))]
 pub mod x11 {
     use super::super::{
-        Command, Device, Epoch, Geometry, Hit, Point, Reject, Rejection, Tool,
+        Command, Device, Epoch, Geometry, Hit, Point, Tool,
         platform_pen::{Axis, Pen},
     };
     use super::{
@@ -504,7 +549,10 @@ pub mod x11 {
                 Event::XinputHierarchy(_) => return Err(DeviceChanged),
                 Event::XinputDeviceChanged(e) if self.devices.contains_key(&e.deviceid) => return Err(DeviceChanged),
                 Event::XinputProperty(e) if self.devices.contains_key(&e.deviceid) => return Err(DeviceChanged),
-                Event::XinputLeave(e) if session.capture(e.sourceid).is_some() => return Err(CaptureLost),
+                Event::XinputLeave(e) => {
+                    session.leave(e.sourceid)?;
+                    return Ok(Step::Ignored);
+                }
                 Event::XinputButtonPress(e) | Event::XinputMotion(e) | Event::XinputButtonRelease(e) => e,
                 _ => return Ok(Step::Ignored),
             };
@@ -522,33 +570,34 @@ pub mod x11 {
                 return Ok(Step::Ignored);
             }
             let Some(axes) = self.devices.get(&id) else { return Ok(Step::Ignored) };
-            let capture = session.capture(id);
             let time = session.clock.stamp(e.time, seen)?;
-            if e.event_type != xi::BUTTON_PRESS_EVENT && capture.is_none() {
-                return Ok(Step::Ignored);
-            }
+            let report = || {
+                if count(&e.valuator_mask) != e.axisvalues.len() {
+                    return Err(BadReport);
+                }
+                let tilt = axes.tilt.and_then(|(x, y)| x.get(&e).zip(y.get(&e)));
+                let pen = Pen::xinput(axes.eraser, axes.pressure.get(&e), tilt).map_err(|_| BadReport)?;
+                let at = Point {
+                    x: logical(e.event_x, self.request.scale),
+                    y: logical(e.event_y, self.request.scale),
+                    time,
+                };
+                Ok((pen, at))
+            };
+            let held = e.event_type == xi::MOTION_EVENT && primary_held(&e.button_mask);
+            let Some(c) = session.capture(id) else {
+                let command = session.land(id, e.event_type == xi::BUTTON_PRESS_EVENT, held, report, hit)?;
+                return Ok(command.map_or(Step::Ignored, Step::Dispatch));
+            };
             // A lost primary release must not turn subsequent hover into ink.
-            if e.event_type == xi::MOTION_EVENT && !primary_held(&e.button_mask) {
+            if e.event_type == xi::MOTION_EVENT && !held {
                 return Err(CaptureLost);
             }
-            if count(&e.valuator_mask) != e.axisvalues.len() {
-                return Err(BadReport);
-            }
-            let tilt = axes.tilt.and_then(|(x, y)| x.get(&e).zip(y.get(&e)));
-            let pen = Pen::xinput(axes.eraser, axes.pressure.get(&e), tilt).map_err(|_| BadReport)?;
+            let (pen, at) = report()?;
             let device = Device { slot: Session::slot(id), tool: Tool::Pen(pen) };
-            let at =
-                Point { x: logical(e.event_x, self.request.scale), y: logical(e.event_y, self.request.scale), time };
-            let command = match (e.event_type, capture) {
-                (xi::BUTTON_PRESS_EVENT, None) => match session.input.down(self.request.epoch, device, hit(at), at) {
-                    Ok((_, cmd)) => cmd,
-                    Err(Reject::Admission(
-                        Rejection::NotCanvas | Rejection::HoverOnly | Rejection::MissingPenPressure,
-                    )) => return Ok(Step::Ignored),
-                    Err(_) => return Err(BadReport),
-                },
-                (xi::MOTION_EVENT, Some(c)) => session.input.moved(c, device, at).map_err(|_| BadReport)?,
-                (xi::BUTTON_RELEASE_EVENT, Some(c)) => session.input.up(c, device, Some(at)).map_err(|_| BadReport)?,
+            let command = match e.event_type {
+                xi::MOTION_EVENT => session.input.moved(c, device, at).map_err(|_| BadReport)?,
+                xi::BUTTON_RELEASE_EVENT => session.input.up(c, device, Some(at)).map_err(|_| BadReport)?,
                 _ => return Err(BadReport),
             };
             Ok(Step::Dispatch(command))
@@ -634,6 +683,76 @@ mod tests {
         let mut overflow = Clock::default();
         assert_eq!(overflow.stamp(0, Duration::MAX), Ok(Duration::MAX));
         assert_eq!(overflow.stamp(1, Duration::MAX), Err(BadTime));
+    }
+
+    fn reading(eraser: bool, pressure: Option<f64>, tick: u64) -> (super::super::Pen, Point) {
+        use super::super::platform_pen::{Axis, Pen};
+        let pressure = pressure.map(|value| Axis { value, min: 0., max: 2048. });
+        let tilt = |value| Axis { value, min: -64., max: 63. };
+        let pose = pressure.is_some_and(|p| p.value > 0.).then(|| (tilt(30.), tilt(-15.)));
+        let pen = Pen::xinput(eraser, pressure, pose).unwrap();
+        (pen, Point { x: tick as f64, y: 4., time: Duration::from_millis(tick) })
+    }
+
+    #[test]
+    fn held_pen_lands_at_the_first_real_pressure_and_lifts_once() {
+        use crate::input_bridge::{Kind, Pressure};
+        for (eraser, first, kind) in [(true, None, Kind::StylusEraser), (false, Some(0.), Kind::Stylus)] {
+            let mut s = Session::new().unwrap();
+            s.arm(geometry()).unwrap();
+            for (press, pressure, tick) in [(true, first, 1), (false, Some(0.), 2), (false, None, 3)] {
+                assert_eq!(s.land(7, press, !press, || Ok(reading(eraser, pressure, tick)), |_| Hit::Canvas), Ok(None));
+                assert_eq!(s.input.count(), 0);
+            }
+            let (pen, at) = reading(eraser, Some(512.), 8);
+            let down = s.land(7, false, true, || Ok((pen, at)), |_| Hit::Canvas).unwrap();
+            let Some(Command::Down { id, kind: actual, sample, tilt_known: true }) = down else { panic!() };
+            assert_eq!(
+                (actual, sample.pressure, sample.lean, sample.roll),
+                (kind, Pressure::Measured(0.25), pen.lean, None)
+            );
+            assert_eq!((sample.x, sample.y, sample.time_ms), (16., 8., 8.));
+            let (lift, end) = reading(eraser, None, 9);
+            let d = Device { slot: Session::slot(7), tool: Tool::Pen(lift) };
+            let cap = s.capture(7).unwrap();
+            assert_eq!(s.input.up(cap, d, Some(end)), Ok(Command::Up { id, sample: None }));
+            assert_eq!(s.land(7, false, true, || Ok((pen, at)), |_| Hit::Canvas), Ok(None));
+            assert_eq!(s.detach(), Ok(None));
+        }
+    }
+
+    #[test]
+    fn only_a_continuous_primary_press_on_the_same_canvas_can_wait() {
+        let mut s = Session::new().unwrap();
+        s.arm(geometry()).unwrap();
+        let canvas = |_: Point| Hit::Canvas;
+        let wait = || Ok(reading(false, None, 1));
+        let ink = || Ok(reading(false, Some(512.), 2));
+        assert_eq!(s.land(7, true, false, wait, |_| Hit::Interface), Ok(None));
+        assert_eq!(s.land(7, false, true, ink, canvas), Ok(None));
+        let mut interrupted = |end: fn(&mut Session)| {
+            assert_eq!(s.land(7, true, false, wait, canvas), Ok(None));
+            assert_eq!(s.land(8, false, true, ink, canvas), Ok(None));
+            end(&mut s);
+            assert_eq!(s.land(7, false, true, ink, canvas), Ok(None));
+        };
+        // Release or loss of primary discards the press without reading any axes.
+        interrupted(|s| assert_eq!(s.land(7, false, false, || panic!(), |_| panic!()), Ok(None)));
+        interrupted(|s| {
+            assert_eq!(s.land(7, false, true, || Ok(reading(false, Some(512.), 2)), |_| Hit::Interface), Ok(None))
+        });
+        interrupted(|s| s.leave(7).unwrap());
+        interrupted(|s| {
+            assert_eq!(s.detach(), Ok(None));
+            s.arm(geometry()).unwrap();
+        });
+        interrupted(|s| {
+            assert_eq!(s.land(7, false, true, || Ok(reading(true, Some(512.), 2)), |_| Hit::Canvas), Err(DeviceChanged))
+        });
+        interrupted(|s| assert_eq!(s.land(7, false, true, || Err(BadReport), |_| Hit::Canvas), Err(BadReport)));
+        assert!(matches!(s.land(7, true, false, ink, canvas), Ok(Some(Command::Down { .. }))));
+        assert_eq!(s.leave(7), Err(CaptureLost));
+        assert_eq!(s.detach(), Ok(Some(Command::CancelAll)));
     }
 
     #[test]
