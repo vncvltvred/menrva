@@ -1366,10 +1366,10 @@ impl Part {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn link_opened_proc(&self, leaf: &std::ffi::OsStr) -> std::io::Result<()> {
         use rustix::fs::{AtFlags, CWD, linkat};
-        use std::os::fd::AsRawFd;
-        let proc_fd = format!("/proc/self/fd/{}", self.file.as_raw_fd());
-        linkat(CWD, proc_fd.as_str(), &self.parent.directory, leaf, AtFlags::SYMLINK_FOLLOW)
-            .map_err(std::io::Error::from)
+        crate::device::with_proc_fd_path(&self.file, |path| {
+            linkat(CWD, path, &self.parent.directory, leaf, AtFlags::SYMLINK_FOLLOW)
+        })
+        .map_err(std::io::Error::from)
     }
     fn publish_new(&self, leaf: &std::ffi::OsStr, seal: &fs::Metadata) -> Result<()> {
         self.parent.verify_stamped_leaf(&self.leaf, &self.file, seal)?;

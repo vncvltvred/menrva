@@ -157,15 +157,32 @@ fn memory_free() -> Option<u64> {
     None
 }
 
+/// The single platform-specific procfs pathname constructor.
+#[cfg(any(target_os = "android", target_os = "linux"))]
+fn proc_path(name: impl std::fmt::Display) -> PathBuf {
+    PathBuf::from(format!("/proc/{name}"))
+}
+
+/// Use the procfs link to an already-open, still-borrowed file descriptor.
+/// Only these systems have the self-fd namespace. The caller performs its
+/// own operation and identity checks inside the borrow: never substitute a
+/// previously named file if the descriptor path or operation is unavailable.
+#[cfg(any(target_os = "android", target_os = "linux"))]
+pub(crate) fn with_proc_fd_path<T>(file: &std::fs::File, use_path: impl FnOnce(&Path) -> T) -> T {
+    use std::os::fd::AsRawFd;
+    let path = proc_path(format_args!("self/fd/{}", file.as_raw_fd()));
+    use_path(&path)
+}
+
 /// A file of the system's `/proc` read whole (`name`: as "meminfo", "self/status"), where the
-/// system has one (Android and Linux); none elsewhere, and nothing asked there. The one place such
-/// a file is asked for: a file that isn't there is not free to ask for (looked for on a Windows PC
-/// with its disk busy, `/proc/self/status` took up to 14 s to be found missing, and over 50 ms 21
-/// times in four minutes in which a file missing from a folder that is there took 30 ms at most).
+/// system has one (Android and Linux); none elsewhere, and nothing asked there. A file that isn't
+/// there is not free to ask for (looked for on a Windows PC with its disk busy,
+/// `/proc/self/status` took up to 14 s to be found missing, and over 50 ms 21 times in four minutes
+/// in which a file missing from a folder that is there took 30 ms at most).
 pub(crate) fn proc_file(name: &str) -> Option<String> {
     #[cfg(any(target_os = "android", target_os = "linux"))]
     {
-        std::fs::read_to_string(format!("/proc/{name}")).ok()
+        std::fs::read_to_string(proc_path(name)).ok()
     }
     #[cfg(not(any(target_os = "android", target_os = "linux")))]
     {
@@ -678,7 +695,7 @@ mod tests {
         }
     }
 
-    /// A file of `/proc` is asked for in one place, [`proc_file`], which asks only where the
+    /// A file of `/proc` is named in one place, [`proc_path`], only compiled where the
     /// system has one: no other source of the core names such a file to open. (Two did, on every
     /// system: the frames' look at the app's memory and an import's at the memory to spare, and
     /// where there is no `/proc` the system took its time to say so, the first with the canvas
@@ -703,6 +720,51 @@ mod tests {
         if cfg!(not(any(target_os = "android", target_os = "linux"))) {
             assert_eq!(proc_file("self/status"), None);
         }
+    }
+
+    /// Both descriptor consumers must stay on the opened object even when its
+    /// original name changes. Exercise actual read and link operations on the
+    /// pinned handle in a private synthetic directory.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_fd_operations_keep_the_opened_file_identity() {
+        use rustix::fs::{AtFlags, CWD, Mode, OFlags, linkat, open};
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("menrva-proc-fd-{}-{stamp}", std::process::id()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let original = dir.join("original");
+        let moved = dir.join("moved");
+        let linked = dir.join("linked");
+        std::fs::write(&original, b"opened contents").unwrap();
+        let pinned = std::fs::File::from(
+            open(&original, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()).unwrap(),
+        );
+        let handle = std::fs::File::open(&original).unwrap();
+        let identity = |m: std::fs::Metadata| (m.dev(), m.ino());
+        let expected = identity(handle.metadata().unwrap());
+        std::fs::rename(&original, &moved).unwrap();
+        std::fs::write(&original, b"other contents").unwrap();
+        assert_ne!(identity(std::fs::metadata(&original).unwrap()), expected);
+        let mut reader = with_proc_fd_path(&pinned, |path| {
+            std::fs::File::from(open(path, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()).unwrap())
+        });
+        assert_eq!(identity(reader.metadata().unwrap()), expected);
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut reader, &mut bytes).unwrap();
+        assert_eq!(bytes, b"opened contents");
+        let parent = std::fs::File::open(&dir).unwrap();
+        with_proc_fd_path(&handle, |path| linkat(CWD, path, &parent, "linked", AtFlags::SYMLINK_FOLLOW)).unwrap();
+        assert_eq!(identity(std::fs::metadata(&linked).unwrap()), expected);
+        assert_eq!(std::fs::read(&linked).unwrap(), b"opened contents");
+        assert_eq!(std::fs::read(&original).unwrap(), b"other contents");
     }
 
     /// Android's backends, Vulkan first.

@@ -13,7 +13,6 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::{File, Metadata};
 use std::io::{self, Read};
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -204,10 +203,11 @@ fn read_pinned(
     if len > cap || len > *remaining {
         return Err(ReadFailure::Limit);
     }
-    let proc = format!("/proc/self/fd/{}", pinned.as_raw_fd());
     let mut reader = File::from(
-        open(proc.as_str(), OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty())
-            .map_err(|_| ReadFailure::Refused)?,
+        crate::device::with_proc_fd_path(pinned, |path| {
+            open(path, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty())
+        })
+        .map_err(|_| ReadFailure::Refused)?,
     );
     if stamp(&reader)? != before {
         return Err(ReadFailure::Refused);
