@@ -1484,12 +1484,13 @@ pub mod native {
         use menrva_core::ArtworkStore;
         use menrva_gpu::Gpu;
         use menrva_gpui_experiment::{
-            app_actions::{DirectCoreOnly, Stop},
+            app_actions::Stop,
             dispatch::{Progress, Reject},
             document_session::{Error, HostWork, Next, Start},
             document_worker::{Command as Work, Config, Event, Outcome},
             native_input::Route,
             staging::StagingPool,
+            studio_action_host::{self, ActionView, CursorPolicy},
             viewport::TargetLimits,
             viewport_runtime::{
                 FrameWake,
@@ -1738,6 +1739,7 @@ pub mod native {
         }
         struct Port {
             token: SessionToken,
+            observed: Option<Box<Snapshot>>,
             draw: Option<Job>,
             control: Option<Control>,
             wake: FrameWake<SessionToken>,
@@ -1746,7 +1748,15 @@ pub mod native {
         }
         impl Port {
             fn new(token: SessionToken) -> Self {
-                Self { token, draw: None, control: None, wake: FrameWake::new(token), waiter: None, fault: None }
+                Self {
+                    token,
+                    observed: None,
+                    draw: None,
+                    control: None,
+                    wake: FrameWake::new(token),
+                    waiter: None,
+                    fault: None,
+                }
             }
             fn signal(&mut self) {
                 if let Some(w) = self.waiter.take() {
@@ -1774,8 +1784,12 @@ pub mod native {
         // There is no synchronous mutation acknowledgement for a queued
         // operation. Only the renderer and reviewed leave are admitted here.
         impl palette::Host<SessionToken> for Bridge {
-            fn context(&self, _: SessionToken) -> palette::Context {
-                palette::Context::default()
+            fn context(&self, token: SessionToken) -> palette::Context {
+                let port = self.port.borrow();
+                let Some(s) = port.observed.as_ref().filter(|s| s.stamp.token() == token && port.token == token) else {
+                    return palette::Context::default();
+                };
+                palette::Context { can_undo: s.can_undo, can_redo: s.can_redo, ..Default::default() }
             }
             fn supports(&self, _: SessionToken, _: palette::Target) -> bool {
                 false
@@ -1844,6 +1858,8 @@ pub mod native {
 
         struct Driver<'a> {
             worker: Worker<Job>,
+            actions: ActionView,
+            attached: bool,
             ui: WeakEntity<Studio>,
             cx: &'a mut AsyncWindowContext,
         }
@@ -1957,8 +1973,18 @@ pub mod native {
                             self.update(|s, w, c| s.action_status(token, Some(block), w, c))?;
                             return Err(Protocol("Retirement blocked by a returned action"));
                         }
-                        Ok(Event::Drained { drain, .. }) if drain.stop == Stop::Budget => Work::Drain { budget: 16 },
-                        Ok(Event::Drained { drain, .. }) if drain.stop == Stop::Empty => Work::Advance,
+                        Ok(Event::Drained { drain, .. }) => {
+                            // The old presentation is retiring. Only inspect the
+                            // receipt, never mark a retired frame as current.
+                            if drain.applied > 0 && self.actions.snapshot(token).is_some_and(|s| s.token != token) {
+                                return Err(Protocol("Foreign action receipt"));
+                            }
+                            match drain.stop {
+                                Stop::Budget => Work::Drain { budget: 16 },
+                                Stop::Empty => Work::Advance,
+                                _ => return Err(Protocol("Retirement action refused")),
+                            }
+                        }
                         Ok(Event::Progress(Progress::AwaitingQuiescence)) => Work::FinishRetirement,
                         Err(Fault::Owner(Error::Dispatch(Reject::Busy))) => {
                             self.cx.background_executor().timer(CHECK).await;
@@ -1978,6 +2004,17 @@ pub mod native {
                 }
             }
 
+            async fn observe(&mut self, port: &RefCell<Port>, token: SessionToken) -> ResultOf<()> {
+                let Event::Snapshot(snapshot) = self.issue(Some(token), Work::Snapshot).await? else {
+                    return Err(Protocol("Missing document receipt"));
+                };
+                if snapshot.stamp.token() != token || snapshot.phase != Phase::Active || port.borrow().token != token {
+                    return Err(Protocol("Stale document receipt"));
+                }
+                port.borrow_mut().observed = Some(snapshot);
+                Ok(())
+            }
+
             async fn resume(&mut self, port: &RefCell<Port>, stamp: Stamp) -> ResultOf<SessionToken> {
                 let previous = stamp.token();
                 let Event::Resumed { next, source } = self.issue(Some(previous), Work::Resume(stamp)).await? else {
@@ -1986,7 +2023,15 @@ pub mod native {
                 if previous == next || self.worker.ticket().generation() != Some(next) {
                     return Err(Protocol("Invalid resume token"));
                 }
+                // A failed device bind never attached an action source. Such
+                // a connection can only cancel a close and stay stopped.
+                if self.attached && !self.actions.resumed(previous, next, &source) {
+                    return Err(Protocol("Action owner rejected the resumed identity"));
+                }
                 *port.borrow_mut() = Port::new(next);
+                if self.attached {
+                    self.observe(port, next).await?;
+                }
                 if !self.update(|s, w, c| s.resumed(previous, next, &source, w, c))? {
                     return Err(Protocol("Unexpected resume source"));
                 }
@@ -2011,6 +2056,12 @@ pub mod native {
                 let binding = self.issue(Some(token), Work::Frame(Request::bind(token))).await?;
                 match binding {
                     Event::Frame(Receipt::Bound { token: t, session, binding }) if t == token => {
+                        // This host has no qualified physical reader yet. Keep the
+                        // brush cursor explicitly disabled, never guess proximity.
+                        if !self.actions.attach(token, &session, CursorPolicy::Hidden) {
+                            return Err(Protocol("Action owner rejected the renderer identity"));
+                        }
+                        self.attached = true;
                         link.session = Some(session);
                         if let Err(error) = link.view.attach(Some(*binding)) {
                             eprintln!("Menrva GPUI document attach failed: {error:?}");
@@ -2026,6 +2077,9 @@ pub mod native {
                         link.fault("The owner refused the canvas device");
                     }
                     _ => return Err(Protocol("Wrong viewport binding receipt")),
+                }
+                if self.attached {
+                    self.observe(&port, token).await?;
                 }
                 self.update(move |s, w, c| {
                     s.document_status = None;
@@ -2156,13 +2210,14 @@ pub mod native {
                         let view = NativeViewport::new().map_err(|_| Protocol("Viewport unavailable"))?;
                         let input =
                             NativeInput::new(Route::NativeOnly).map_err(|_| Protocol("Input admission unavailable"))?;
+                        let (factory, actions) = studio_action_host::channel();
                         let worker = Worker::<Job>::spawn(config, move || {
-                            runtime::Renderer::<_, Job, _>::new(DirectCoreOnly, Gpu::headless, LIMITS, pool.clone())
+                            runtime::Renderer::<_, Job, _>::new(factory.host(), Gpu::headless, LIMITS, pool.clone())
                         })
                         .map_err(|_| Protocol("Document worker unavailable"))?;
-                        let mut driver = Driver { worker, ui: ui.clone(), cx: app };
+                        let mut driver = Driver { worker, actions, attached: false, ui: ui.clone(), cx: app };
                         if let Err(error) = driver.drive(view, input, start).await {
-                            let Driver { worker, ui, cx } = driver;
+                            let Driver { worker, ui, cx, .. } = driver;
                             eprintln!("Menrva GPUI driver stopped: {error:?}");
                             let _ = ui.update_in(cx, move |s, w, c| {
                                 if s.canvas.is_some() || worker.ticket().generation().is_some() {
