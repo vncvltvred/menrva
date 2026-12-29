@@ -1083,6 +1083,7 @@ pub mod native {
         pub(super) host: Box<dyn Host>,
         pub(super) gate: Gate,
         view: NativeViewport,
+        retired: bool,
         session: Option<Weak<CanvasSession>>,
         pub(super) token: SessionToken,
         last: Option<Admission>,
@@ -1114,6 +1115,7 @@ pub mod native {
                 host,
                 gate: Gate::default(),
                 view,
+                retired: false,
                 session: None,
                 review: None,
                 permission: None,
@@ -1606,7 +1608,7 @@ pub mod native {
             // The reviewed document is irrevocably closed. Retire its port
             // even when presentation cleanup or window permission fails.
             let Some(permission) = link.permission.take() else { return false };
-            let detached = link.view.attach(None);
+            let detached = if link.retired { Ok(()) } else { link.view.attach(None) };
             self.canvas = None;
             #[cfg(unix)]
             {
@@ -2014,6 +2016,8 @@ pub mod native {
         struct Driver<'a> {
             worker: Worker<Job>,
             actions: ActionView,
+            pool: StagingPool,
+            retired: Option<runtime::Retired>,
             attached: bool,
             ui: WeakEntity<Studio>,
             cx: &'a mut AsyncWindowContext,
@@ -2178,6 +2182,33 @@ pub mod native {
                 if previous == next || self.worker.ticket().generation() != Some(next) {
                     return Err(Protocol("Invalid resume token"));
                 }
+                if let Some(retired) = self.retired.take() {
+                    let restored = self.issue(Some(next), Work::Frame(retired.restore(next))).await?;
+                    let Event::Frame(Receipt::Bound { token, session, binding }) = restored else {
+                        return Err(Protocol("Viewport restore failed"));
+                    };
+                    if token != next || !session.ptr_eq(&source) {
+                        return Err(Protocol("Foreign viewport restore"));
+                    }
+                    self.update(move |s, _, _| {
+                        let link = s
+                            .canvas
+                            .as_mut()
+                            .filter(|l| {
+                                l.token == previous
+                                    && l.retired
+                                    && l.gate.closing()
+                                    && l.gate.can_detach()
+                                    && l.review.is_some_and(|(review, _)| review == stamp)
+                                    && l.permission.is_none()
+                                    && l.session.as_ref().is_some_and(|old| old.ptr_eq(&session))
+                            })
+                            .ok_or(Protocol("Expired viewport restore"))?;
+                        link.view.attach(Some(*binding)).map_err(|_| Protocol("Cannot restore the viewport"))?;
+                        link.retired = false;
+                        Ok::<_, Fault>(())
+                    })??;
+                }
                 // A failed device bind never attached an action source. Such
                 // a connection can only cancel a close and stay stopped.
                 if self.attached && !self.actions.resumed(previous, next, &source) {
@@ -2289,33 +2320,55 @@ pub mod native {
                         Signal::Control(Control::Commit(stamp, leave)) => {
                             // The foreground has consumed every job. Release the
                             // presentation lease before declaring settled work.
-                            let ready = self.update(|s, _, _| {
-                                let Some(link) = s
+                            let pool = self.pool.clone();
+                            let retired = self.update(|s, _, _| {
+                                let link = s
                                     .canvas
                                     .as_mut()
-                                    .filter(|l| l.token == token && l.gate.can_detach() && l.gate.closing())
-                                else {
-                                    return false;
-                                };
-                                let Some((review, document)) = link.review else { return false };
+                                    .filter(|l| {
+                                        l.token == token && l.gate.can_detach() && l.gate.closing() && !l.retired
+                                    })
+                                    .ok_or(Protocol("Stale viewport retirement"))?;
+                                let (review, document) = link.review.ok_or(Protocol("Missing review"))?;
                                 if review != stamp
                                     || !link.permission.as_ref().is_some_and(|p| p.check(&document).is_ok())
                                 {
-                                    return false;
+                                    return Err(Protocol("Expired close review"));
                                 }
-                                if link.session.is_none() || matches!(link.gate.status(), Status::Fatal(_)) {
-                                    return true;
+                                let Some(session) = &link.session else {
+                                    return if matches!(link.gate.status(), Status::Fatal(_)) {
+                                        Ok(None)
+                                    } else {
+                                        Err(Protocol("Missing renderer identity"))
+                                    };
+                                };
+                                let receipt = runtime::retire_presentation(&mut link.view, &pool, token, session)
+                                    .map_err(|_| Protocol("Viewport retirement incomplete"))?;
+                                link.retired = true;
+                                Ok(Some(receipt))
+                            })??;
+                            self.retired = retired;
+                            let work = match &self.retired {
+                                Some(receipt) => receipt.work(&self.worker),
+                                // A failed bind has no renderer source or restoration
+                                // receipt. Still check this worker and the exact pool.
+                                None if !self.attached
+                                    && self.worker.ticket().generation() == Some(token)
+                                    && self.worker.pending() == 0
+                                    && self.pool.in_use()
+                                        == (menrva_gpui_experiment::staging::InUse { frames: 0, bytes: 0 }) =>
+                                {
+                                    HostWork::Settled
                                 }
-                                link.view.resize(Bounds::default(), 1.).is_ok()
-                            })?;
-                            if !ready {
-                                return Err(Protocol("Viewport retirement incomplete"));
+                                None => HostWork::Outstanding,
+                            };
+                            if work != HostWork::Settled {
+                                return Err(Protocol("Document resources still outstanding"));
                             }
-                            let result = self
-                                .issue(Some(token), Work::Commit(stamp, leave, Next::Close, HostWork::Settled))
-                                .await;
+                            let result = self.issue(Some(token), Work::Commit(stamp, leave, Next::Close, work)).await;
                             match result {
                                 Ok(Event::Committed { stamp: accepted, next: None }) if accepted == stamp => {
+                                    self.retired = None;
                                     self.stop().await?;
                                     if !self
                                         .update(|s, w, c| s.close_result(stamp, Ok(None), Barrier::Drained, w, c))?
@@ -2366,11 +2419,18 @@ pub mod native {
                         let input =
                             NativeInput::new(Route::NativeOnly).map_err(|_| Protocol("Input admission unavailable"))?;
                         let (factory, actions) = studio_action_host::channel();
+                        let renderer_pool = pool.clone();
                         let worker = Worker::<Job>::spawn(config, move || {
-                            runtime::Renderer::<_, Job, _>::new(factory.host(), Gpu::headless, LIMITS, pool.clone())
+                            runtime::Renderer::<_, Job, _>::new(
+                                factory.host(),
+                                Gpu::headless,
+                                LIMITS,
+                                renderer_pool.clone(),
+                            )
                         })
                         .map_err(|_| Protocol("Document worker unavailable"))?;
-                        let mut driver = Driver { worker, actions, attached: false, ui: ui.clone(), cx: app };
+                        let mut driver =
+                            Driver { worker, actions, pool, retired: None, attached: false, ui: ui.clone(), cx: app };
                         if let Err(error) = driver.drive(view, input, start).await {
                             let Driver { worker, ui, cx, .. } = driver;
                             eprintln!("Menrva GPUI driver stopped: {error:?}");
