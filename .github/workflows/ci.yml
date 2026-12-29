@@ -202,10 +202,20 @@ jobs:
       - run: cargo clippy --target aarch64-apple-darwin -p menrva-desktop -- -D warnings
       - run: cargo clippy --target aarch64-apple-ios -p menrva-core --lib -- -D warnings
 
-  android:
-    name: Android (clippy, Full/Mini lint, app and Mini library unit tests)
+  android_variants:
+    name: Android checks (${{ matrix.lane }})
     if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-24.04
+    strategy:
+      # Keep private dispatches serial to avoid duplicate billed work.
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        lane: ${{ fromJSON(github.event.repository.private && '["all"]' || '["full","mini"]') }}
+    outputs:
+      full: ${{ matrix.lane == 'full' && job.status == 'success' && steps.verified.outputs.sha || '' }}
+      mini: ${{ matrix.lane == 'mini' && job.status == 'success' && steps.verified.outputs.sha || '' }}
+      all: ${{ matrix.lane == 'all' && job.status == 'success' && steps.verified.outputs.sha || '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -220,28 +230,38 @@ jobs:
           targets: aarch64-linux-android, x86_64-linux-android
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Do not race cache saves of distinct native dependency inventories.
+          key: android-${{ matrix.lane }}
       - name: cargo-ndk
         run: cargo install cargo-ndk --version "^4" --locked
       - name: Prepare the pinned Android compiler for CI
         run: bash packaging/android-tools.sh prepare-ci
       # the code only Android builds (the surface and the render thread)
       - name: Clippy for Android
+        if: matrix.lane != 'mini'
         run: cargo ndk -t arm64-v8a --platform 26 clippy -p menrva-core --lib -- -D warnings
       - uses: gradle/actions/setup-gradle@v4
-      # Lint both release variants without assembling APKs. The app host
-      # tests and lint share one x86_64 native/binding producer. Also enable
-      # Mini's independent library projects to run their own local tests;
-      # those bindings come from the library's native producer. ARM64 clippy
-      # above still checks the other architecture. APK assembly, signing
-      # and per-ABI ELF/ZIP verification belong exclusively to Release.
+      # Each runner owns its native/binding and Gradle task graph. Mini's
+      # independent library producer remains checked in Mini (or all).
+      # APK assembly/signing and per-ABI ELF/ZIP verification remain Release.
       - name: Full and Mini lint and local unit tests
         working-directory: android
+        env:
+          ANDROID_CI_LANE: ${{ matrix.lane }}
         run: |
           set -euo pipefail
           bash ../packaging/android-tools.sh check-ci
           # All four app variants compile the shared Kotlin sources. Budget
           # their compiler daemon explicitly, rather than inheriting Gradle's
           # heap. Public Linux runners have 16 GB; private dispatches have 8 GB.
+          lane="${ANDROID_CI_LANE:?Android CI lane required}"
+          case "$lane" in
+            full) tasks=(:app:lintFullRelease :app:testFullDebugUnitTest --rerun) ;;
+            mini) tasks=(:app:lintMiniRelease :app:testMiniDebugUnitTest --rerun :mini-ui:testDebugUnitTest --rerun) ;;
+            all) tasks=(:app:lintFullRelease :app:lintMiniRelease :app:testFullDebugUnitTest --rerun :app:testMiniDebugUnitTest --rerun :mini-ui:testDebugUnitTest --rerun) ;;
+            *) echo "Unknown Android CI lane: $lane" >&2; exit 1 ;;
+          esac
           read -r total_kib available_kib < <(awk '/^MemTotal:/ {total=$2} /^MemAvailable:/ {available=$2} END {print total, available}' /proc/meminfo)
           if (( total_kib >= 12 * 1024 * 1024 && available_kib >= 11 * 1024 * 1024 )); then
             gradle_heap=3072
@@ -260,17 +280,42 @@ jobs:
           ./gradlew --no-daemon --continue --max-workers=1 --no-parallel --no-configuration-cache \
             "-Dorg.gradle.jvmargs=-Xmx${gradle_heap}m -Dfile.encoding=UTF-8" \
             "-Pkotlin.daemon.jvmargs=-Xmx${kotlin_heap}m" \
-            :app:lintFullRelease :app:lintMiniRelease \
-            :app:testFullDebugUnitTest --rerun :app:testMiniDebugUnitTest --rerun \
-            :mini-ui:testDebugUnitTest --rerun -Pprocraft.abis=x86_64 -Pprocraft.mini=true
-          python3 -B ../packaging/android-ci-unit-receipts.py --not-before-ns "$started"
+            "${tasks[@]}" -Pprocraft.abis=x86_64 -Pprocraft.mini=true
+          python3 -B ../packaging/android-ci-unit-receipts.py --not-before-ns "$started" --lane "$lane"
+      - name: Record verified lane
+        id: verified
+        run: printf 'sha=%s\n' "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
       - name: Android local unit-test XML
         if: ${{ success() || failure() }}
         uses: actions/upload-artifact@v4
         with:
-          name: android-local-unit-tests
+          name: android-local-unit-tests-${{ matrix.lane }}-${{ github.run_attempt }}
           path: |
             android/app/build/test-results/testFullDebugUnitTest/TEST-*.xml
             android/app/build/test-results/testMiniDebugUnitTest/TEST-*.xml
             mini/android/ui/build/test-results/testDebugUnitTest/TEST-*.xml
           if-no-files-found: warn
+
+  android:
+    # Preserve the existing required-check name. A skipped/failed dependency
+    # cannot turn this gate green, and each expected lane must attest success.
+    name: Android (clippy, Full/Mini lint, app and Mini library unit tests)
+    if: ${{ always() && (!github.event.repository.private || github.event_name == 'workflow_dispatch') }}
+    needs: android_variants
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Verify Android lane outcomes
+        env:
+          RESULT: ${{ needs.android_variants.result }}
+          PRIVATE: ${{ github.event.repository.private }}
+          FULL_SHA: ${{ needs.android_variants.outputs.full }}
+          MINI_SHA: ${{ needs.android_variants.outputs.mini }}
+          ALL_SHA: ${{ needs.android_variants.outputs.all }}
+        run: |
+          set -euo pipefail
+          [[ "$RESULT" == success ]]
+          case "$PRIVATE" in
+            true) [[ "$ALL_SHA" == "$GITHUB_SHA" && -z "$FULL_SHA" && -z "$MINI_SHA" ]] ;;
+            false) [[ "$FULL_SHA" == "$GITHUB_SHA" && "$MINI_SHA" == "$GITHUB_SHA" && -z "$ALL_SHA" ]] ;;
+            *) exit 1 ;;
+          esac

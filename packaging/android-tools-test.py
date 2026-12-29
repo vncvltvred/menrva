@@ -94,6 +94,7 @@ exec /usr/bin/awk "$@"
         self.env = {
             "PATH": str(base / "bin") + os.pathsep + os.defpath,
             "MOCK_MEMINFO": str(self.meminfo),
+            "ANDROID_CI_LANE": "all",
             "ANDROID_HOME": str(self.sdk) + "/",
             "NDK_VERSION": NDK,
             "GITHUB_ENV": str(self.receipt),
@@ -132,23 +133,29 @@ exec /usr/bin/awk "$@"
             assert self.receipt.read_text() == "EXISTING=unchanged\n"
         return result
 
-    def check_assembly(self, want, *, ci=False, heaps=(1536, 4096)):
+    def check_assembly(self, want, *, ci=False, heaps=(1536, 4096), lane="all"):
         block = CI_BUILD if ci else RELEASE_BUILD
         self.assembly_marker.unlink(missing_ok=True)
         result = subprocess.run(["bash", "-e", "-c", block], cwd=self.workdir,
-                                env=self.env, capture_output=True, text=True)
+                                env=dict(self.env, ANDROID_CI_LANE=lane), capture_output=True, text=True)
         if want:
             # Stop at the stub, before any real Gradle work.
             assert result.returncode == 99 and self.assembly_marker.is_file(), result.stderr
             args = self.assembly_marker.read_text().splitlines()
             if ci:
                 gradle_heap, kotlin_heap = heaps
+                expected_tasks = {
+                    "full": [":app:lintFullRelease", ":app:testFullDebugUnitTest", "--rerun"],
+                    "mini": [":app:lintMiniRelease", ":app:testMiniDebugUnitTest", "--rerun",
+                             ":mini-ui:testDebugUnitTest", "--rerun"],
+                    "all": [":app:lintFullRelease", ":app:lintMiniRelease",
+                            ":app:testFullDebugUnitTest", "--rerun", ":app:testMiniDebugUnitTest", "--rerun",
+                            ":mini-ui:testDebugUnitTest", "--rerun"],
+                }[lane]
                 assert args == ["--no-daemon", "--continue", "--max-workers=1", "--no-parallel", "--no-configuration-cache",
                                 f"-Dorg.gradle.jvmargs=-Xmx{gradle_heap}m -Dfile.encoding=UTF-8",
                                 f"-Pkotlin.daemon.jvmargs=-Xmx{kotlin_heap}m",
-                                ":app:lintFullRelease", ":app:lintMiniRelease",
-                                ":app:testFullDebugUnitTest", "--rerun", ":app:testMiniDebugUnitTest", "--rerun",
-                                ":mini-ui:testDebugUnitTest", "--rerun",
+                                *expected_tasks,
                                 "-Pprocraft.abis=x86_64", "-Pprocraft.mini=true"], args
                 assert not (self.workspace / "dist").exists(), "CI staged package output"
             else:
@@ -159,7 +166,7 @@ exec /usr/bin/awk "$@"
             assert not (self.workspace / "dist").exists(), "staged output before the gate"
 
 
-    def check_ci_receipts(self, missing="none"):
+    def check_ci_receipts(self, missing="none", lane="all"):
         # Feed the actual CI shell and verifier synthetic JUnit XML after a successful stub
         # Gradle run. This proves the gate, not the native Android tests.
         shutil.copyfile(ROOT / "packaging/android-ci-unit-receipts.py",
@@ -173,7 +180,8 @@ from pathlib import Path
 import runpy
 import xml.etree.ElementTree as ET
 root = Path(os.environ["GITHUB_WORKSPACE"])
-tasks = runpy.run_path(str(root / "packaging/android-ci-unit-receipts.py"))["TASKS"]
+verifier = runpy.run_path(str(root / "packaging/android-ci-unit-receipts.py"))
+tasks = {task: verifier["TASKS"][task] for task in verifier["LANES"][os.environ["ANDROID_CI_LANE"]]}
 mode = os.environ["MOCK_RECEIPTS"]
 omit = {
     "new-full-method": (":app:testFullDebugUnitTest", "CanvasInfoTextDraftTest"),
@@ -197,7 +205,7 @@ for task, (directory, classes) in tasks.items():
         output = directory
         if (mode == "new-library-wrong-root" and task == ":mini-ui:testDebugUnitTest"
                 and name.endswith(".MiniCanvasInfoDiskTest")):
-            output = tasks[":app:testFullDebugUnitTest"][0]
+            output = verifier["TASKS"][":app:testFullDebugUnitTest"][0]
         path = root / output / f"TEST-{name}.xml"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(ET.tostring(suite))
@@ -206,11 +214,16 @@ for task, (directory, classes) in tasks.items():
 PY
 """)
         result = subprocess.run(["bash", "-e", "-c", CI_BUILD], cwd=self.workdir,
-                                env=dict(self.env, MOCK_RECEIPTS=missing), capture_output=True, text=True)
+                                env=dict(self.env, MOCK_RECEIPTS=missing, ANDROID_CI_LANE=lane), capture_output=True, text=True)
         assert self.assembly_marker.is_file(), result.stderr
         assert (result.returncode == 0) == (missing == "none"), (result.stdout, result.stderr)
         if missing == "none":
-            assert ":mini-ui:testDebugUnitTest" in result.stdout
+            for task in {
+                "full": (":app:testFullDebugUnitTest",),
+                "mini": (":app:testMiniDebugUnitTest", ":mini-ui:testDebugUnitTest"),
+                "all": (":app:testFullDebugUnitTest", ":app:testMiniDebugUnitTest", ":mini-ui:testDebugUnitTest"),
+            }[lane]:
+                assert task in result.stdout
             assert "required named local tests passed in fresh XML" in result.stdout
         else:
             task = {"new-full-method": ":app:testFullDebugUnitTest",
@@ -343,6 +356,22 @@ def main():
             f.prepare(ci=True)
             f.check_ci_receipts(missing=mode)
 
+        # Exercise actual lane-specific task commands and exact per-root receipts.
+        for lane, modes in (
+                ("full", ("none", "new-full-method", "full-camera-method")),
+                ("mini", ("none", "missing", "stale", "new-mini-method", "new-library-method",
+                          "new-library-wrong-root", "mini-reach-method", "library-camera-method"))):
+            f = fixture("ci-lane-" + lane)
+            f.prepare(ci=True)
+            f.check_assembly(want=True, ci=True, lane=lane)
+            for mode in modes:
+                f = fixture("ci-lane-" + lane + "-" + mode)
+                f.prepare(ci=True)
+                f.check_ci_receipts(missing=mode, lane=lane)
+        f = fixture("ci-unknown-lane")
+        f.prepare(ci=True)
+        f.check_assembly(want=False, ci=True, lane="unexpected")
+
         for mode in ("missing", "nonexec", "directory"):
             f = fixture("ci-compiler-" + mode)
             if mode == "nonexec":
@@ -389,6 +418,29 @@ def main():
     assert "--readelf " not in ci and "app-full-release.apk" not in ci
     for verifier in ("android-release-verify", "android-native-symbols", "android-elf-alignment"):
         assert f"python3 packaging/{verifier}.py --self-test" in ci
+    for lane in ("full", "mini", "all"):
+        output = ("      " + lane + ": " + "$" + "{{ matrix.lane == '" + lane +
+                  "' && job.status == 'success' && steps.verified.outputs.sha || '' }}")
+        assert output in ci, "a failed/cancelled lane must not attest even if its receipt step ran"
+
+    gate = ci.split("      - name: Verify Android lane outcomes\n", 1)[1]
+    gate = gate.split("        run: |\n", 1)[1]
+    gate_shell = "\n".join(line[10:] for line in gate.splitlines() if line.startswith("          "))
+    sha = "a" * 40
+    for private in ("true", "false", "unexpected"):
+        for result in ("success", "failure", "cancelled", "skipped", ""):
+            for full in ("", sha, "wrong"):
+                for mini in ("", sha, "wrong"):
+                    for serial in ("", sha, "wrong"):
+                        want = result == "success" and (
+                            (private == "true" and (full, mini, serial) == ("", "", sha)) or
+                            (private == "false" and (full, mini, serial) == (sha, sha, "")))
+                        passed = subprocess.run(
+                            ["bash", "-c", gate_shell],
+                            env=dict(os.environ, PRIVATE=private, RESULT=result, GITHUB_SHA=sha,
+                                     FULL_SHA=full, MINI_SHA=mini, ALL_SHA=serial),
+                            capture_output=True, text=True).returncode == 0
+                        assert passed == want, (private, result, full, mini, serial)
     print(f"Android tool preflight: {cases} offline SDK/NDK cases and both real Gradle entry blocks passed (stub Gradle only).")
 
 

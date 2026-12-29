@@ -200,6 +200,15 @@ TASKS = {
 }
 
 
+# Public Full and Mini runners cover disjoint task roots. Private dispatch
+# retains the complete original inventory.
+LANES = {
+    "full": (":app:testFullDebugUnitTest",),
+    "mini": (":app:testMiniDebugUnitTest", ":mini-ui:testDebugUnitTest"),
+    "all": tuple(TASKS),
+}
+
+
 class ReceiptError(ValueError):
     pass
 
@@ -266,9 +275,10 @@ def check_suite(report, class_name, required, not_before_ns):
     return passed
 
 
-def verify(root, not_before_ns, loader=read_report):
+def verify(root, not_before_ns, loader=read_report, *, lane="all"):
     results = []
-    for task, (directory, classes) in TASKS.items():
+    for task in LANES[lane]:
+        directory, classes = TASKS[task]
         for class_name, required in classes.items():
             path = root / directory / f"TEST-{class_name}.xml"
             try:
@@ -303,6 +313,27 @@ def self_test():
             reports[path] = Report(xml(class_name, names), started + 1)
     want = sum(len(spec.methods) for _, (_, classes) in TASKS.items() for spec in classes.values())
     assert sum(len(passed) for _, _, passed, _ in verify(root, started, reports.__getitem__)) == want
+
+    full = verify(root, started, reports.__getitem__, lane="full")
+    mini = verify(root, started, reports.__getitem__, lane="mini")
+    assert full + mini == verify(root, started, reports.__getitem__)
+    for lane, expected in (("full", full), ("mini", mini)):
+        directories = {root / TASKS[task][0] for task in LANES[lane]}
+        own = {path: report for path, report in reports.items() if path.parent in directories}
+        assert verify(root, started, own.__getitem__, lane=lane) == expected
+        for path in own:
+            missing = dict(own)
+            del missing[path]
+            def load(path):
+                if path not in missing:
+                    raise FileNotFoundError(path)
+                return missing[path]
+            try:
+                verify(root, started, load, lane=lane)
+            except ReceiptError:
+                pass
+            else:
+                raise AssertionError("lane accepted a missing required class")
 
     def refuse_inventory(invalid):
         def load(wanted):
@@ -374,6 +405,7 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--not-before-ns", type=int)
     mode.add_argument("--self-test", action="store_true")
+    parser.add_argument("--lane", choices=LANES, default="all")
     args = parser.parse_args()
     if args.self_test:
         self_test()
@@ -381,7 +413,7 @@ def main():
     if args.not_before_ns <= 0:
         parser.error("positive CI start timestamp required")
     try:
-        results = verify(ROOT, args.not_before_ns)
+        results = verify(ROOT, args.not_before_ns, lane=args.lane)
     except ReceiptError as error:
         print(f"Android unit receipts refused: {error}", file=sys.stderr)
         raise SystemExit(1)
