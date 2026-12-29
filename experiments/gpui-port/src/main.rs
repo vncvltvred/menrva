@@ -234,7 +234,7 @@ impl Studio {
         self.search.interrupt();
         #[cfg(feature = "native-viewport")]
         if let Some(link) = &mut self.canvas {
-            link.publish(false, false);
+            link.deactivate();
         }
     }
 
@@ -2420,6 +2420,10 @@ pub mod native {
                 bounds: None,
                 dirty: false,
             }
+        }
+
+        pub(super) fn deactivate(&mut self) {
+            self.publish(false, false);
         }
 
         fn publish(&mut self, active: bool, focused: bool) {
