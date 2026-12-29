@@ -763,6 +763,133 @@ fn time_projection(book: &Book, dirty: age::Dirty, renderer: &mut Renderer) -> R
         spectral_work: memo.as_ref().map(spectral::ProjectionOperation::work),
     })
 }
+fn time_edit(
+    canvas: &mut Canvas,
+    gpu: &Gpu,
+    doc: &Document,
+    cache: &mut Option<Renderer>,
+    layer: LayerId,
+    prior: &MaterialBinding,
+    palette: Arc<Palette>,
+    climate: Environment,
+    ticks: u32,
+) -> Result<Option<(WetReceipt, WetCohortReceipt)>, String> {
+    let extent = planes::Extent::new(doc.width(), doc.height()).map_err(|e| format!("{e:?}"))?;
+    let full = read_full(canvas, gpu, layer, prior)?;
+    let mut book = read_book(layer, extent, prior, full.planes())?;
+    let before = book.owner();
+    let (cv, version) = (canvas.id(), canvas.layer_version(layer));
+    let elapsed = book.advance(before, climate, ticks).map_err(|e| format!("Curing time refused: {e:?}"))?;
+    if ticks == 0 {
+        return Ok(None);
+    }
+    let next = make_binding(layer, &palette, Some(prior), Some(&book))?;
+    let projection = if let Some(dirty) = elapsed.dirty {
+        let renderer = select_native_renderer(cache, canvas, layer, Some(palette.clone()))?;
+        time_projection(&book, dirty, renderer)?
+    } else {
+        // Real chemistry changed but the quantized raw/visible has not. Use
+        // one actual current pixel and exact full-source raw witness. The GPU
+        // bound owner has a metadata-only inverse store snapshot; no fake
+        // paint pixel, rerender or automatic elapsed wall time is needed.
+        let r = planes::Rect::new(extent, 0, 0, 1, 1).map_err(|e| format!("{e:?}"))?;
+        let raw = planes::extract(extent, r, full.planes()).map_err(|e| format!("{e:?}"))?.into_planes();
+        let rect = native_rect(r);
+        let visible = canvas.read_layer_part(gpu, layer, rect).map_err(|e| e.to_string())?;
+        Projection {
+            rect,
+            raw,
+            visible,
+            rendered: false,
+            #[cfg(test)]
+            spectral_work: None,
+        }
+    };
+    let age = WetCohortReceipt {
+        revision: next.revision(),
+        clock: book.clock(),
+        stroke: None,
+        flow: None,
+        returned_lots: Vec::new(),
+        advance: Some(elapsed),
+    };
+    let receipt = WetReceipt {
+        fixed: elapsed.fixed_gain.iter().sum(),
+        pixels: if projection.rendered { projection.rect.area() as u32 } else { 0 },
+        full_spectral: projection.rendered,
+        palette: Some(palette.id()),
+        ..WetReceipt::default()
+    };
+    if !canvas
+        .commit_bound_oil_material_time_region_from_read(
+            gpu,
+            doc,
+            layer,
+            cv,
+            version,
+            projection.rect,
+            &projection.visible,
+            &projection.raw,
+            next,
+            &full,
+        )
+        .map_err(|e| e.to_string())?
+    {
+        return Err("A real curing metadata successor was not committed.".into());
+    }
+    Ok(Some((receipt, age)))
+}
+impl CanvasSession {
+    pub fn advance_bound_wet_material(&self, climate: Environment, ticks: u32) -> bool {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        let result = (|| -> Result<Option<(WetReceipt, WetCohortReceipt)>, String> {
+            if let Some(why) = st.wet_explicit_edit_input_reason(&self.shared) {
+                return Err(why.into());
+            }
+            if let Some(why) = st.wet_common_reason() {
+                return Err(why.into());
+            }
+            st.settle_but_beside();
+            st.flush();
+            if let Some(why) = st.wet_common_reason() {
+                return Err(why.into());
+            }
+            let layer = st.doc.current();
+            let actual = owner_binding(st.canvas.as_ref().ok_or_else(|| "No canvas.".to_owned())?, layer)?
+                .ok_or_else(|| "Select an actual age-tracked material layer.".to_owned())?;
+            if actual.cohorts().is_none() {
+                return Err("This layer has no admitted age history.".into());
+            }
+            let palette = admitted_palette(st, &actual, None)?;
+            let (canvas, gpu) = (
+                st.canvas.as_mut().ok_or_else(|| "No canvas.".to_owned())?,
+                st.gpu.as_ref().ok_or_else(|| "No GPU.".to_owned())?,
+            );
+            time_edit(canvas, gpu, &st.doc, &mut st.wet_renderer, layer, &actual, palette, climate, ticks)
+        })();
+        let ok = match result {
+            Ok(Some((receipt, age))) => {
+                st.revision += 1;
+                st.wet_notice = Some((
+                    format!("Model time {} ticks; {} exact material units newly fixed.", age.clock, receipt.fixed),
+                    false,
+                ));
+                st.wet_receipt = Some(receipt);
+                st.wet_cohort_receipt = Some(age);
+                true
+            }
+            Ok(None) => true,
+            Err(e) => {
+                st.wet_error(e);
+                false
+            }
+        };
+        self.shared.frame(st);
+        ok
+    }
+}
+
 #[cfg(test)]
 mod projection_operation_tests {
     use super::*;
@@ -916,132 +1043,5 @@ mod projection_operation_tests {
                 }
             }
         }
-    }
-}
-
-fn time_edit(
-    canvas: &mut Canvas,
-    gpu: &Gpu,
-    doc: &Document,
-    cache: &mut Option<Renderer>,
-    layer: LayerId,
-    prior: &MaterialBinding,
-    palette: Arc<Palette>,
-    climate: Environment,
-    ticks: u32,
-) -> Result<Option<(WetReceipt, WetCohortReceipt)>, String> {
-    let extent = planes::Extent::new(doc.width(), doc.height()).map_err(|e| format!("{e:?}"))?;
-    let full = read_full(canvas, gpu, layer, prior)?;
-    let mut book = read_book(layer, extent, prior, full.planes())?;
-    let before = book.owner();
-    let (cv, version) = (canvas.id(), canvas.layer_version(layer));
-    let elapsed = book.advance(before, climate, ticks).map_err(|e| format!("Curing time refused: {e:?}"))?;
-    if ticks == 0 {
-        return Ok(None);
-    }
-    let next = make_binding(layer, &palette, Some(prior), Some(&book))?;
-    let projection = if let Some(dirty) = elapsed.dirty {
-        let renderer = select_native_renderer(cache, canvas, layer, Some(palette.clone()))?;
-        time_projection(&book, dirty, renderer)?
-    } else {
-        // Real chemistry changed but the quantized raw/visible has not. Use
-        // one actual current pixel and exact full-source raw witness. The GPU
-        // bound owner has a metadata-only inverse store snapshot; no fake
-        // paint pixel, rerender or automatic elapsed wall time is needed.
-        let r = planes::Rect::new(extent, 0, 0, 1, 1).map_err(|e| format!("{e:?}"))?;
-        let raw = planes::extract(extent, r, full.planes()).map_err(|e| format!("{e:?}"))?.into_planes();
-        let rect = native_rect(r);
-        let visible = canvas.read_layer_part(gpu, layer, rect).map_err(|e| e.to_string())?;
-        Projection {
-            rect,
-            raw,
-            visible,
-            rendered: false,
-            #[cfg(test)]
-            spectral_work: None,
-        }
-    };
-    let age = WetCohortReceipt {
-        revision: next.revision(),
-        clock: book.clock(),
-        stroke: None,
-        flow: None,
-        returned_lots: Vec::new(),
-        advance: Some(elapsed),
-    };
-    let receipt = WetReceipt {
-        fixed: elapsed.fixed_gain.iter().sum(),
-        pixels: if projection.rendered { projection.rect.area() as u32 } else { 0 },
-        full_spectral: projection.rendered,
-        palette: Some(palette.id()),
-        ..WetReceipt::default()
-    };
-    if !canvas
-        .commit_bound_oil_material_time_region_from_read(
-            gpu,
-            doc,
-            layer,
-            cv,
-            version,
-            projection.rect,
-            &projection.visible,
-            &projection.raw,
-            next,
-            &full,
-        )
-        .map_err(|e| e.to_string())?
-    {
-        return Err("A real curing metadata successor was not committed.".into());
-    }
-    Ok(Some((receipt, age)))
-}
-impl CanvasSession {
-    pub fn advance_bound_wet_material(&self, climate: Environment, ticks: u32) -> bool {
-        let mut guard = self.shared.lock();
-        let st = &mut *guard;
-        let result = (|| -> Result<Option<(WetReceipt, WetCohortReceipt)>, String> {
-            if let Some(why) = st.wet_explicit_edit_input_reason(&self.shared) {
-                return Err(why.into());
-            }
-            if let Some(why) = st.wet_common_reason() {
-                return Err(why.into());
-            }
-            st.settle_but_beside();
-            st.flush();
-            if let Some(why) = st.wet_common_reason() {
-                return Err(why.into());
-            }
-            let layer = st.doc.current();
-            let actual = owner_binding(st.canvas.as_ref().ok_or_else(|| "No canvas.".to_owned())?, layer)?
-                .ok_or_else(|| "Select an actual age-tracked material layer.".to_owned())?;
-            if actual.cohorts().is_none() {
-                return Err("This layer has no admitted age history.".into());
-            }
-            let palette = admitted_palette(st, &actual, None)?;
-            let (canvas, gpu) = (
-                st.canvas.as_mut().ok_or_else(|| "No canvas.".to_owned())?,
-                st.gpu.as_ref().ok_or_else(|| "No GPU.".to_owned())?,
-            );
-            time_edit(canvas, gpu, &st.doc, &mut st.wet_renderer, layer, &actual, palette, climate, ticks)
-        })();
-        let ok = match result {
-            Ok(Some((receipt, age))) => {
-                st.revision += 1;
-                st.wet_notice = Some((
-                    format!("Model time {} ticks; {} exact material units newly fixed.", age.clock, receipt.fixed),
-                    false,
-                ));
-                st.wet_receipt = Some(receipt);
-                st.wet_cohort_receipt = Some(age);
-                true
-            }
-            Ok(None) => true,
-            Err(e) => {
-                st.wet_error(e);
-                false
-            }
-        };
-        self.shared.frame(st);
-        ok
     }
 }

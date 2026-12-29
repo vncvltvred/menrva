@@ -196,7 +196,7 @@ fn actual_native_mobile_film_depth_changes_thin_level_and_squeeze_but_not_thick_
             let stock = |n: u32| t::Stock::new([n / 2, 0, 0, 0, n - n / 2]).unwrap();
             let peak = t::Cell::new(stock(mobile), stock(4096 - mobile)).unwrap();
             let seed = |x: usize, y: usize| {
-                Some(if (36..=60).contains(&x) && (36..=60).contains(&y) && (x + y) % 2 == 0 {
+                Some(if (36..=60).contains(&x) && (36..=60).contains(&y) && (x + y).is_multiple_of(2) {
                     peak
                 } else {
                     t::Cell::default()

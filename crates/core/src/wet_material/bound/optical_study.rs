@@ -39,14 +39,15 @@ fn stamp(st: &State, at: [u32; 2]) -> Result<Identity, String> {
     }
     let extent = planes::Extent::new(w, h).map_err(|_| "Invalid actual material extent.")?;
     planes::Rect::new(extent, at[0], at[1], 1, 1).map_err(|_| "Choose a pixel inside the actual material layer.")?;
-    let stored = canvas.store(layer).filter(|s| s.kind == STORE_OIL_BOUND && s.planes.len() == planes::PLANES).ok_or(
-        "No current kind4 spectral Wet Material owner. Ordinary RGB and legacy material cannot supply spectra.",
-    )?;
+    let no_owner =
+        "No current kind4 spectral Wet Material owner. Ordinary RGB and legacy material cannot supply spectra.";
+    let stored = canvas
+        .store(layer)
+        .filter(|s| s.kind == STORE_OIL_BOUND && s.planes.len() == planes::PLANES)
+        .ok_or(no_owner)?;
     let binding = stored.material.as_ref().ok_or("Missing actual immutable palette binding.")?;
-    let versions: [(LayerId, u64); 7] = std::array::from_fn(|i| {
-        let id = stored.planes[i];
-        (id, canvas.layer_version(id))
-    });
+    let source: &[LayerId; 7] = stored.planes.as_slice().try_into().map_err(|_| no_owner)?;
+    let versions = source.map(|id| (id, canvas.layer_version(id)));
     Ok(Identity {
         canvas: canvas.id(),
         layer,

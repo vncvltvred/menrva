@@ -33,7 +33,7 @@ fn actual_native_crowding_retains_pigment_rich_old_mix_without_opacity_or_histor
     let binder_rich = t::Cell::new(t::Stock::new([32, 0, 0, 0, 96]).unwrap(), t::Stock::EMPTY).unwrap();
     let seed = |x: usize, y: usize| {
         Some(if (38..=58).contains(&x) && (38..=58).contains(&y) {
-            if (x + y) % 2 == 0 { rich } else { binder_rich }
+            if (x + y).is_multiple_of(2) { rich } else { binder_rich }
         } else {
             t::Cell::default()
         })

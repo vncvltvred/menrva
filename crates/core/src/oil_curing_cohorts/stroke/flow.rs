@@ -164,7 +164,7 @@ impl FlowScratch {
             }
             storage.resize_with(n, T::default);
         }
-        Ok(&mut storage[..n])
+        storage.get_mut(..n).ok_or(Error::Custody)
     }
 }
 impl CellBefore {
@@ -235,11 +235,11 @@ fn cohort_face_portions(
         return Err(Error::Custody);
     }
     let mut weights = [0u32; MAX_COHORTS_PER_CELL];
-    for (i, (part, &offer)) in parts.iter().zip(offers).enumerate() {
+    for ((part, &offer), weight) in parts.iter().zip(offers).zip(&mut weights) {
         if offer > volume(part.mobile) {
             return Err(Error::Custody);
         }
-        weights[i] = offer;
+        *weight = offer;
     }
     let total = faces.into_iter().sum::<u32>();
     if total > weights.into_iter().sum::<u32>() {
@@ -252,36 +252,38 @@ fn cohort_face_portions(
         return Err(Error::Custody);
     }
     let mut prefix = [0u32; MAX_COHORTS_PER_CELL + 1];
-    for (i, q) in accepted.into_iter().enumerate() {
-        prefix[i + 1] = prefix[i] + q;
+    let mut cumulative = 0;
+    for (p, q) in prefix.iter_mut().skip(1).zip(accepted) {
+        cumulative += q;
+        *p = cumulative;
     }
     let mut lot_faces = [[0u32; 4]; MAX_COHORTS_PER_CELL];
     let mut placed = 0u32;
     for (d, wanted) in faces.into_iter().enumerate() {
         let end = placed + wanted;
         let mut shares = [0u32; MAX_COHORTS_PER_CELL];
-        cumulative_quota_delta(&prefix, placed, end, &mut shares);
+        cumulative_quota_delta(&prefix, placed, end, &mut shares).ok_or(Error::Custody)?;
         if shares.into_iter().sum::<u32>() != wanted {
             return Err(Error::Custody);
         }
         for (row, q) in lot_faces.iter_mut().zip(shares) {
-            row[d] = q;
+            *row.get_mut(d).ok_or(Error::Custody)? = q;
         }
         placed = end;
     }
     let mut amounts = [[[0u16; CHANNELS]; MAX_COHORTS_PER_CELL]; 4];
-    for (i, part) in parts.iter_mut().enumerate() {
-        if lot_faces[i].into_iter().sum::<u32>() != accepted[i] {
+    for (i, ((part, faces), accepted)) in parts.iter_mut().zip(lot_faces).zip(accepted).enumerate() {
+        if faces.into_iter().sum::<u32>() != accepted {
             return Err(Error::Custody);
         }
-        if accepted[i] == 0 {
+        if accepted == 0 {
             continue;
         }
         let source = Stock::new(part.mobile.map(u32::from))?;
-        let (remaining, portions) = split_face_stock(source, lot_faces[i]);
+        let (remaining, portions) = split_face_stock(source, faces).ok_or(Error::Custody)?;
         part.mobile = remaining.units().map(|n| n as u16);
-        for (d, stock) in portions.into_iter().enumerate() {
-            amounts[d][i] = stock.units().map(|n| n as u16);
+        for (row, stock) in amounts.iter_mut().zip(portions) {
+            *row.get_mut(i).ok_or(Error::Custody)? = stock.units().map(|n| n as u16);
         }
     }
     Ok(amounts)
@@ -377,9 +379,17 @@ pub(super) fn advect_with_pressure(
                 Rates::depth_response(scale(rates.wet_response_with_crowding(slope, crowd), rates.leveling) / 4, depth);
             let direction = directional(motion, d);
             let directed = scale(drag, direction);
-            let drop = pressure.map_or(0, |p| p[i].saturating_sub(p[j]));
+            let drop = match pressure {
+                Some(p) => p.get(i).ok_or(Error::Custody)?.saturating_sub(*p.get(j).ok_or(Error::Custody)?),
+                None => 0,
+            };
             let face = if let Some(s) = tracer {
-                let gradient = tracer_drive(rates.volatile_gradient_drag, s[i], s[j], touch);
+                let gradient = tracer_drive(
+                    rates.volatile_gradient_drag,
+                    *s.get(i).ok_or(Error::Custody)?,
+                    *s.get(j).ok_or(Error::Custody)?,
+                    touch,
+                );
                 let gradient_offer = scale(cap, gradient) / 4;
                 rates.face_offer_with_extra_drive(
                     directed + level + gradient_offer,
@@ -436,19 +446,19 @@ pub(super) fn advect_with_pressure(
         // Neither workability nor these original snapshot rows has
         // changed since capture. Determine the complete accepted age and
         // channel sample once, then visit the original face order.
-        let eligible = &src.offers[..src.parts.len()];
+        let eligible = src.offers.get(..src.parts.len()).ok_or(Error::Custody)?;
         if out.into_iter().sum::<u32>() > src.eligible {
             return Err(Error::Custody);
         }
         let portions = cohort_face_portions(&mut src.parts, eligible, out)?;
-        for (d, wanted) in out.into_iter().enumerate() {
+        for (d, (wanted, portion)) in out.into_iter().zip(portions).enumerate() {
             if wanted == 0 {
                 continue;
             }
             let j = neighbor(i, wu, hu, d).ok_or(Error::Custody)?;
             let cell = (y + j as u32 / w) * canvas_w + x + j as u32 % w;
             let dst = arrivals.get_mut(j).ok_or(Error::Custody)?;
-            for (part, amount) in src.parts.iter().zip(portions[d]) {
+            for (part, amount) in src.parts.iter().zip(portion) {
                 if amount == [0; CHANNELS] {
                     continue;
                 }

@@ -353,7 +353,7 @@ fn actual_aged_pen_sparse_pickup_preserves_old_new_and_channel_origin_on_reopen(
     let r = s.wet_material_receipt().unwrap();
     assert_eq!(r.continuous_dabs, 1);
     let picked = r.picked;
-    assert!(picked >= 4 && picked <= 1024);
+    assert!((4..=1024).contains(&picked));
     assert_eq!((r.deposited, r.moved, r.fixed), (0, 0, 0));
     let after = capture(&s);
     let mut touched = 0u64;

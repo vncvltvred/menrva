@@ -271,7 +271,7 @@ impl WetSettings {
     fn brush(self) -> Result<BrushLoad, t::Error> {
         let binder = (u64::from(self.stroke_load) * u64::from(self.binder_share) / u64::from(t::ONE)) as u32;
         let mut stock = [0; t::CHANNELS];
-        stock[self.material.slot()] = self.stroke_load - binder;
+        *stock.get_mut(self.material.slot()).ok_or(t::Error::Amount)? = self.stroke_load - binder;
         stock[t::BINDER] = binder;
         BrushLoad::new((self.stroke_load * 2).max(t::CELL_CAP), Stock::new(stock)?)
     }

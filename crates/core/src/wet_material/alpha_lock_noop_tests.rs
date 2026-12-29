@@ -6,13 +6,15 @@ use menrva_engine::document::{BlendMode, Document};
 use menrva_gpu::LayerStore;
 use std::sync::{Arc, atomic::Ordering};
 
+type LayerSnapshot = (LayerId, u64, Vec<u8>, Option<LayerStore>, Vec<Vec<u8>>);
+
 #[derive(Debug, PartialEq)]
 struct Actual {
     canvas: u64,
     document: Document,
     history: (usize, usize, u64),
     revision: u64,
-    layers: Vec<(LayerId, u64, Vec<u8>, Option<LayerStore>, Vec<Vec<u8>>)>,
+    layers: Vec<LayerSnapshot>,
 }
 fn actual(s: &CanvasSession) -> Actual {
     let mut st = s.shared.lock();
@@ -55,7 +57,8 @@ fn draw(s: &CanvasSession, p: [PenSample; 4]) {
     s.stroke_add(p[1..3].to_vec());
     s.stroke_end(vec![p[3]]);
 }
-fn queue(s: &CanvasSession) -> (Vec<[u64; 7]>, Option<Vec<[u64; 7]>>, usize) {
+type QueueSnapshot = (Vec<[u64; 7]>, Option<Vec<[u64; 7]>>, usize);
+fn queue(s: &CanvasSession) -> QueueSnapshot {
     let bits = |p: &PenSample| {
         [
             u64::from(p.x.to_bits()),
@@ -3842,7 +3845,7 @@ fn fill_admission_fixture(palette: Option<Arc<crate::spectral_palette::Palette>>
     assert_eq!(filled.history.0, before_fill.history.0 + 1);
     let find = |x: &Actual, id: LayerId| x.layers.iter().position(|r| r.0 == id).unwrap();
     assert_ne!(filled.layers[find(&filled, spare)].2, before_fill.layers[find(&before_fill, spare)].2);
-    assert!(filled.layers[find(&filled, spare)].2.chunks_exact(4).all(|p| p == [51, 102, 204, 255]));
+    assert!(filled.layers[find(&filled, spare)].2.as_chunks::<4>().0.iter().all(|p| *p == [51, 102, 204, 255]));
     for old in &before_fill.layers {
         if old.0 != spare {
             let now = &filled.layers[find(&filled, old.0)];
@@ -3870,7 +3873,7 @@ fn fill_admission_fixture(palette: Option<Arc<crate::spectral_palette::Palette>>
     let flattened = actual(&s);
     let flat = &flattened.layers[find(&flattened, owner)];
     assert!(flat.3.is_none() && flat.4.is_empty());
-    assert!(flat.2.chunks_exact(4).all(|p| p == [255, 0, 0, 255]));
+    assert!(flat.2.as_chunks::<4>().0.iter().all(|p| *p == [255, 0, 0, 255]));
     assert_eq!(flattened.document, before_flatten.document);
     assert_eq!(flattened.history.0, before_flatten.history.0 + 1);
     assert!(s.has_private_oil_material_for_export());
@@ -3936,8 +3939,8 @@ fn selected_fill_noop_fixture(palette: Option<Arc<crate::spectral_palette::Palet
     let mask = selection().unwrap();
     assert!(mask.data.iter().any(|&v| v != 0));
     let seeded_pixels = &seeded.layers[0].2;
-    assert!(mask.data.iter().zip(seeded_pixels.chunks_exact(4)).all(|(&m, p)| m == 0 || p == [0; 4]));
-    assert!(seeded_pixels.chunks_exact(4).any(|p| p[3] > 0 && p[..3].iter().any(|&v| v != 0)));
+    assert!(mask.data.iter().zip(seeded_pixels.as_chunks::<4>().0.iter()).all(|(&m, p)| m == 0 || *p == [0; 4]));
+    assert!(seeded_pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0 && p[..3].iter().any(|&v| v != 0)));
     // An actual visibility step in redo, with this same selection
     // and material owner still live. A redundant raster write used
     // to discard it along with the complete material store.
@@ -3991,7 +3994,15 @@ fn selected_fill_noop_fixture(palette: Option<Arc<crate::spectral_palette::Palet
     assert_eq!(filled.history.0, before_fill.history.0 + 1);
     assert!(filled.layers[0].3.is_none() && filled.layers[0].4.is_empty());
     assert_ne!(filled.layers[0].2, before_fill.layers[0].2);
-    assert!(filled.layers[0].2.chunks_exact(4).zip(before_fill.layers[0].2.chunks_exact(4)).all(|(a, b)| a[3] == b[3]));
+    assert!(
+        filled.layers[0]
+            .2
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(before_fill.layers[0].2.as_chunks::<4>().0.iter())
+            .all(|(a, b)| a[3] == b[3])
+    );
     assert_eq!(selection(), painted_selection);
     assert!(s.has_private_oil_material_for_export());
     assert!(s.undo().is_some());
@@ -4163,7 +4174,7 @@ fn actual_fill_refusal_does_not_close_ordinary_pen() {
     assert_eq!(filled.document, painted.document);
     assert_eq!(filled.history.0, painted.history.0 + 2);
     assert_ne!(filled.layers[find(&filled, owner)].2, painted.layers[find(&painted, owner)].2);
-    assert!(filled.layers[find(&filled, spare)].2.chunks_exact(4).all(|p| p == [51, 102, 204, 255]));
+    assert!(filled.layers[find(&filled, spare)].2.as_chunks::<4>().0.iter().all(|p| *p == [51, 102, 204, 255]));
     s.stroke_end(vec![p[3]]);
     assert_eq!(actual(&s), filled);
     assert!(s.undo().is_some());
@@ -4295,8 +4306,8 @@ fn selection_contents_admission_fixture(
     activate();
     let before_select = actual(&s);
     let expected: Vec<_> =
-        before_select.layers.iter().find(|r| r.0 == text).unwrap().2.chunks_exact(4).map(|p| p[3]).collect();
-    assert!(expected.iter().any(|&p| p != 0) && expected.iter().any(|&p| p == 0));
+        before_select.layers.iter().find(|r| r.0 == text).unwrap().2.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
+    assert!(expected.iter().any(|&p| p != 0) && expected.contains(&0));
     let p = points(66., 1000.);
     s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
     s.stroke_add(vec![p[1]]);
@@ -4381,7 +4392,7 @@ fn actual_selection_contents_refusal_does_not_close_ordinary_pen_or_clear_mask()
     assert_eq!(painted.history.0, blank.history.0 + 1);
     let find = |p: &Actual, id: LayerId| p.layers.iter().position(|r| r.0 == id).unwrap();
     assert_ne!(painted.layers[find(&painted, owner)].2, blank.layers[find(&blank, owner)].2);
-    let expected: Vec<_> = painted.layers[find(&painted, text)].2.chunks_exact(4).map(|p| p[3]).collect();
+    let expected: Vec<_> = painted.layers[find(&painted, text)].2.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
     // A genuine coverage request keeps the real ordinary stroke,
     // then makes the actual different mask as an independent step.
     let p = points(66., 1000.);
@@ -5157,12 +5168,12 @@ fn actual_unshown_new_mask_has_white_pixels_on_initial_canvas_and_save_reopen() 
         // The actual shader's mask luma must show the full red owner,
         // not the transparent texture that masked it before this fix.
         let red = composite(&s);
-        assert!(red.chunks_exact(4).all(|p| p == [255, 0, 0, 255]));
+        assert!(red.as_chunks::<4>().0.iter().all(|p| *p == [255, 0, 0, 255]));
         assert!(s.select_layer(mask.0));
         s.set_color(0., 0., 0.);
         assert!(s.fill_layer(mask.0));
         let hidden = composite(&s);
-        assert!(hidden.chunks_exact(4).all(|p| p == [255, 255, 255, 255]));
+        assert!(hidden.as_chunks::<4>().0.iter().all(|p| *p == [255, 255, 255, 255]));
         assert!(s.undo().is_some());
         assert_eq!(composite(&s), red);
         drop(s);

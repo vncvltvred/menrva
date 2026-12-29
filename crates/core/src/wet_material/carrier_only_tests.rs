@@ -133,9 +133,9 @@ fn optical(actual: &Actual, c: &Carrier, bound: bool) {
         // Its transparent RGBA bytes do not mean the material is absent.
         assert!(actual.visible.iter().all(|&v| v == 0));
     } else {
-        for (i, p) in actual.visible.chunks_exact(4).enumerate() {
+        for (i, p) in actual.visible.as_chunks::<4>().0.iter().enumerate() {
             let q = legacy_sheen(c, i % SIZE as usize, i / SIZE as usize);
-            assert_eq!(p, [q; 4]);
+            assert_eq!(*p, [q; 4]);
         }
     }
 }

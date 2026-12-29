@@ -98,8 +98,10 @@ pub enum Owner<'a> {
     Bound(&'a [u8]),
 }
 
-fn coefficients() -> Result<&'static [[(f64, f64); 3]; 5], Error> {
-    static COEFF: OnceLock<Option<[[(f64, f64); 3]; 5]>> = OnceLock::new();
+type OpticalCoefficients = [[(f64, f64); 3]; 5];
+
+fn coefficients() -> Result<&'static OpticalCoefficients, Error> {
+    static COEFF: OnceLock<Option<OpticalCoefficients>> = OnceLock::new();
     COEFF
         .get_or_init(|| {
             // Native wet slot order maps explicitly to existing shared synthetic

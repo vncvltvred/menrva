@@ -20,7 +20,7 @@ fn ordinary_cardinal_flow_samples_original_mixture_once() {
     let (old, biased) = legacy_shrinking(source, [1; 4]);
     assert_eq!(total(biased), [0, 0, 0, 0, 4]);
     assert_eq!(old.units(), [8, 0, 0, 0, 4]);
-    let (remain, got) = split_face_stock(source, [1; 4]);
+    let (remain, got) = split_face_stock(source, [1; 4]).unwrap();
     assert_eq!(got.map(Stock::units), [[0, 0, 0, 0, 1], [1, 0, 0, 0, 0], [0, 0, 0, 0, 1], [1, 0, 0, 0, 0]]);
     assert_eq!(remain.units(), [6, 0, 0, 0, 6]);
     assert_eq!(total(got), [2, 0, 0, 0, 2]);
@@ -68,14 +68,14 @@ fn cardinal_face_stock_quotas_exact_one_face_clipped_and_fixed_source_conservati
         let accepted = offers.into_iter().sum::<u32>();
         let mut expected = source;
         let sample = expected.take(accepted);
-        let (remain, parts) = split_face_stock(source, offers);
+        let (remain, parts) = split_face_stock(source, offers).unwrap();
         assert_eq!(remain, expected);
         assert_eq!(total(parts), sample.units());
         assert_eq!(parts.map(Stock::volume), offers);
         for d in 0..4 {
             let mut one = [0; 4];
             one[d] = accepted;
-            assert_eq!(split_face_stock(source, one), legacy_shrinking(source, one));
+            assert_eq!(split_face_stock(source, one).unwrap(), legacy_shrinking(source, one));
         }
     }
     // Partially saturated receiver admits only its ORIGINAL free volume.

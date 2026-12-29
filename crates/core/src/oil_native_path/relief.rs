@@ -67,7 +67,7 @@ impl Surface {
         if load == 0. {
             return if contact.has_effective_touch() { Err(Error::Contact) } else { Ok(()) };
         }
-        let height = |cx: u32, cy: u32| u32::from(self.heights[((cy - by) * bw + (cx - bx)) as usize]);
+        let height = |cx: u32, cy: u32| self.heights.get(((cy - by) * bw + (cx - bx)) as usize).copied().map(u32::from);
         let load = (load * f64::from(ONE)).round().clamp(0., f64::from(ONE)) as u16;
         if load == ONE {
             return Ok(()); // exact original raster at full reach
@@ -81,7 +81,7 @@ impl Surface {
             if q == 0 || !writable {
                 continue;
             }
-            let z = height(x + i as u32 % w, y + i as u32 / w);
+            let z = height(x + i as u32 % w, y + i as u32 / w).ok_or(Error::Contact)?;
             low = low.min(z);
             peak = peak.max(z);
             engaged = true;
@@ -98,7 +98,10 @@ impl Surface {
         // Apply exactly one additional support gate to effective touch and,
         // if admitted, its separate pressure sidecar. No paper or alpha
         // multiplication a second time; owner/write mask is never changed.
-        contact.modulate_touch(roi, |cx, cy| gate(peak.saturating_sub(height(cx, cy)), reach, feather))
+        contact.modulate_touch(roi, |cx, cy| {
+            // modulate_touch rejects a gate above ONE as Error::Contact.
+            height(cx, cy).map_or(ONE + 1, |z| gate(peak.saturating_sub(z), reach, feather))
+        })
     }
 }
 /// Q10 strength and independently carried settled normalized pen load.

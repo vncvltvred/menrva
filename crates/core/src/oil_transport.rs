@@ -59,10 +59,10 @@ impl Stock {
         self.0.iter().sum()
     }
     pub fn pigment(self, slot: usize) -> Option<u32> {
-        if slot < PIGMENTS { Some(self.0[slot]) } else { None }
+        if slot < PIGMENTS { self.0.get(slot).copied() } else { None }
     }
     pub fn binder(self) -> u32 {
-        self.0[BINDER]
+        self.0.last().copied().unwrap_or_default()
     }
 
     /// Take a proportional integer sample. Prefix differences exactly sum to
@@ -108,20 +108,28 @@ impl Stock {
 /// with an exact sum, bounded by their original quantities. Unlike subtracting
 /// independently rounded flat prefix samples, no component can go backwards.
 /// Work is O(number of leaves), never O(number of paint quanta).
-pub(crate) fn cumulative_quota_delta(prefix: &[u32], before: u32, after: u32, out: &mut [u32]) {
-    let total = prefix[out.len()] - prefix[0];
-    debug_assert_eq!(prefix.len(), out.len() + 1);
-    debug_assert!(before <= after && after <= total);
+pub(crate) fn cumulative_quota_delta(prefix: &[u32], before: u32, after: u32, out: &mut [u32]) -> Option<()> {
+    if prefix.len() != out.len().checked_add(1)?
+        || prefix.windows(2).any(|w| matches!(w, [a, b] if a > b))
+        || before > after
+        || after > prefix.last()?.checked_sub(*prefix.first()?)?
+    {
+        return None;
+    }
+    cumulative_quota_delta_valid(prefix, before, after, out)
+}
+fn cumulative_quota_delta_valid(prefix: &[u32], before: u32, after: u32, out: &mut [u32]) -> Option<()> {
+    let total = prefix.last()?.checked_sub(*prefix.first()?)?;
     if before == after {
         out.fill(0);
-        return;
+        return Some(());
     }
     if out.len() == 1 {
-        out[0] = after - before;
-        return;
+        *out.first_mut()? = after - before;
+        return Some(());
     }
     let middle = out.len() / 2;
-    let weight = prefix[middle] - prefix[0];
+    let weight = prefix.get(middle)?.checked_sub(*prefix.first()?)?;
     let left = |n: u32| -> u32 {
         if n == 0 || weight == 0 {
             0
@@ -132,9 +140,9 @@ pub(crate) fn cumulative_quota_delta(prefix: &[u32], before: u32, after: u32, ou
         }
     };
     let (a, b) = (left(before), left(after));
-    let (lo, hi) = out.split_at_mut(middle);
-    cumulative_quota_delta(&prefix[..=middle], a, b, lo);
-    cumulative_quota_delta(&prefix[middle..], before - a, after - b, hi);
+    let (lo, hi) = out.split_at_mut_checked(middle)?;
+    cumulative_quota_delta_valid(prefix.get(..=middle)?, a, b, lo)?;
+    cumulative_quota_delta_valid(prefix.get(middle..)?, before - a, after - b, hi)
 }
 
 /// A single pre-dab proportional stock sample, split exactly across all
@@ -146,13 +154,15 @@ pub(crate) struct StockPortions {
 impl StockPortions {
     pub(crate) fn new(stock: Stock) -> Self {
         let mut prefix = [0; CHANNELS + 1];
-        for (i, q) in stock.units().into_iter().enumerate() {
-            prefix[i + 1] = prefix[i] + q;
+        let mut total = 0;
+        for (p, q) in prefix.iter_mut().skip(1).zip(stock.units()) {
+            total += q;
+            *p = total;
         }
         Self { prefix, used: 0 }
     }
     pub(crate) fn remaining(&self) -> u32 {
-        self.prefix[CHANNELS] - self.used
+        self.prefix.last().copied().unwrap_or_default() - self.used
     }
     pub(crate) fn take(&mut self, wanted: u32) -> Option<Stock> {
         if wanted > self.remaining() {
@@ -160,7 +170,7 @@ impl StockPortions {
         }
         let next = self.used + wanted;
         let mut units = [0; CHANNELS];
-        cumulative_quota_delta(&self.prefix, self.used, next, &mut units);
+        cumulative_quota_delta(&self.prefix, self.used, next, &mut units)?;
         self.used = next;
         Some(Stock(units))
     }
@@ -170,12 +180,20 @@ impl StockPortions {
 /// proportional channel sample. Re-sampling the shrinking remainder per
 /// face repeats the same quantization residual, e.g. four one-unit offers
 /// from an 8+8 donor can all take binder instead of the accepted 2+2.
-pub(crate) fn split_face_stock(mut original: Stock, faces: [u32; 4]) -> (Stock, [Stock; 4]) {
-    let total = faces.into_iter().sum::<u32>();
+pub(crate) fn split_face_stock(mut original: Stock, faces: [u32; 4]) -> Option<(Stock, [Stock; 4])> {
+    let total = faces.into_iter().try_fold(0u32, u32::checked_add)?;
+    if total > original.volume() {
+        return None;
+    }
     let mut sample = StockPortions::new(original.take(total));
-    let split = faces.map(|q| sample.take(q).expect("admitted donor face quota"));
-    debug_assert_eq!(sample.remaining(), 0);
-    (original, split)
+    let mut split = [Stock::EMPTY; 4];
+    for (part, q) in split.iter_mut().zip(faces) {
+        *part = sample.take(q)?;
+    }
+    if sample.remaining() != 0 {
+        return None;
+    }
+    Some((original, split))
 }
 
 /// A pulse-local periodic sequence of an ORIGINAL per-cell distribution.
@@ -200,15 +218,15 @@ pub(crate) struct CyclicQuota<const N: usize> {
     phase: u32,
 }
 impl<const N: usize> CyclicQuota<N> {
-    fn at(&self, n: usize) -> u32 {
-        if n == 0 { 0 } else { self.prefix[n - 1] }
+    fn at(&self, n: usize) -> Option<u32> {
+        if n == 0 { Some(0) } else { self.prefix.get(n - 1).copied() }
     }
     fn new(weights: [u32; N], first: u32) -> Option<Self> {
         let mut prefix = [0u32; N];
         let mut total = 0u32;
-        for (i, n) in weights.into_iter().enumerate() {
+        for (p, n) in prefix.iter_mut().zip(weights) {
             total = total.checked_add(n)?;
-            prefix[i] = total;
+            *p = total;
         }
         // The source is one local cell, not a whole brush or unbounded lot.
         if total == 0 || total > CELL_CAP || first > total {
@@ -223,7 +241,7 @@ impl<const N: usize> CyclicQuota<N> {
             return Some(());
         }
         let mid = (lo + hi) / 2;
-        let (start, center, end) = (self.at(lo), self.at(mid), self.at(hi));
+        let (start, center, end) = (self.at(lo)?, self.at(mid)?, self.at(hi)?);
         let whole = end - start;
         let left = center - start;
         if whole != 0 {
@@ -235,27 +253,31 @@ impl<const N: usize> CyclicQuota<N> {
             if offset >= u64::from(whole) || (product + offset) / u64::from(whole) != l {
                 return None;
             }
-            self.offset[mid] = offset as u32;
+            *self.offset.get_mut(mid)? = offset as u32;
         }
         self.tune(lo, mid, first)?;
         self.tune(mid, hi, first)
     }
-    fn delta(&self, lo: usize, hi: usize, before: u32, after: u32, out: &mut [u32; N]) {
+    fn delta(&self, lo: usize, hi: usize, before: u32, after: u32, out: &mut [u32; N]) -> Option<()> {
         if before == after {
-            out[lo..hi].fill(0);
-            return;
+            out.get_mut(lo..hi)?.fill(0);
+            return Some(());
         }
         if hi - lo == 1 {
-            out[lo] = after - before;
-            return;
+            *out.get_mut(lo)? = after - before;
+            return Some(());
         }
         let mid = (lo + hi) / 2;
-        let whole = self.at(hi) - self.at(lo);
-        let left = self.at(mid) - self.at(lo);
-        let q = |n: u32| ((u64::from(n) * u64::from(left) + u64::from(self.offset[mid])) / u64::from(whole)) as u32;
+        let whole = self.at(hi)? - self.at(lo)?;
+        let left = self.at(mid)? - self.at(lo)?;
+        let offset = *self.offset.get(mid)?;
+        if whole == 0 {
+            return None;
+        }
+        let q = |n: u32| ((u64::from(n) * u64::from(left) + u64::from(offset)) / u64::from(whole)) as u32;
         let (a, b) = (q(before), q(after));
-        self.delta(lo, mid, a, b, out);
-        self.delta(mid, hi, before - a, after - b, out);
+        self.delta(lo, mid, a, b, out)?;
+        self.delta(mid, hi, before - a, after - b, out)
     }
     fn take(&mut self, wanted: u32) -> Option<[u32; N]> {
         if wanted > self.total {
@@ -263,10 +285,10 @@ impl<const N: usize> CyclicQuota<N> {
         }
         let end = self.phase + wanted; // at most 2*CELL_CAP
         let mut out = [0u32; N];
-        self.delta(0, N, self.phase, end.min(self.total), &mut out);
+        self.delta(0, N, self.phase, end.min(self.total), &mut out)?;
         if end > self.total {
             let mut rest = [0u32; N];
-            self.delta(0, N, 0, end - self.total, &mut rest);
+            self.delta(0, N, 0, end - self.total, &mut rest)?;
             for (a, b) in out.iter_mut().zip(rest) {
                 *a += b;
             }
@@ -691,7 +713,7 @@ impl Film {
         &self.cells
     }
     pub fn cell(&self, x: usize, y: usize) -> Option<Cell> {
-        if x < self.width && y < self.height { Some(self.cells[y * self.width + x]) } else { None }
+        if x < self.width && y < self.height { self.cells.get(y * self.width + x).copied() } else { None }
     }
     /// Channel-wise exact film + brush sums. No floating tolerance is needed.
     pub fn totals(&self, brush: &BrushLoad) -> [u64; CHANNELS] {
@@ -744,8 +766,8 @@ impl Film {
             return Err(Error::Motion);
         }
         let mut report = Report::default();
-        self.advect(contact, pressure, rates, &mut report, scratch);
-        self.exchange(brush, contact, rates, &mut report, scratch);
+        self.advect(contact, pressure, rates, &mut report, scratch)?;
+        self.exchange(brush, contact, rates, &mut report, scratch)?;
         if rates.setting > 0 {
             for (cell, &allowed) in self.cells.iter_mut().zip(contact.writable) {
                 if !allowed {
@@ -782,9 +804,9 @@ impl Film {
         r: Rates,
         report: &mut Report,
         scratch: &mut PulseScratch,
-    ) {
+    ) -> Result<(), Error> {
         if r.mobility == 0 || r.viscosity == ONE || !r.flow_enabled() {
-            return;
+            return Ok(());
         }
         let n = self.cells.len();
         scratch.reset_words(n);
@@ -792,10 +814,10 @@ impl Film {
         // Donor and destination amounts are all ORIGINAL for this phase.
         // Movement-directed drag and downhill leveling are separate offers.
         for (i, request) in flux.iter_mut().enumerate() {
-            if !c.writable[i] {
+            if !*c.writable.get(i).ok_or(Error::Length)? {
                 continue;
             }
-            let source = self.cells[i];
+            let source = *self.cells.get(i).ok_or(Error::Length)?;
             let wet = source.mobile.volume();
             let crowd = r.crowding_gate(wet, source.mobile.binder());
             let cap = r.wet_response_with_crowding(wet, crowd);
@@ -804,14 +826,15 @@ impl Film {
             }
             let depth = r.film_depth_gate(wet);
             let squeeze_cap = Rates::depth_response(cap, depth);
-            let drag = scaled(scaled(cap, r.drag), c.touch[i]);
+            let touch = *c.touch.get(i).ok_or(Error::Length)?;
+            let drag = scaled(scaled(cap, r.drag), touch);
             let mut wanted = [0u32; 4];
             for (d, w) in wanted.iter_mut().enumerate() {
                 let Some(j) = self.neighbor(i, d) else { continue };
-                if !c.writable[j] {
+                if !*c.writable.get(j).ok_or(Error::Length)? {
                     continue;
                 }
-                let dest = self.cells[j];
+                let dest = *self.cells.get(j).ok_or(Error::Length)?;
                 let slope = source.height().saturating_sub(dest.height());
                 // Bounded local leveling: at most a quarter of the chosen
                 // height difference per face, and never move fixed film.
@@ -819,8 +842,11 @@ impl Film {
                     Rates::depth_response(scaled(r.wet_response_with_crowding(slope, crowd), r.leveling) / 4, depth);
                 let direction = c.motion.in_direction(d);
                 let directed = scaled(drag, direction);
-                let drop = pressure.map_or(0, |p| p[i].saturating_sub(p[j]));
-                *w = r.face_offer(directed + level, squeeze_cap, slope, c.touch[i], direction, drop).min(dest.space());
+                let drop = match pressure {
+                    Some(p) => p.get(i).ok_or(Error::Length)?.saturating_sub(*p.get(j).ok_or(Error::Length)?),
+                    None => 0,
+                };
+                *w = r.face_offer(directed + level, squeeze_cap, slope, touch, direction, drop).min(dest.space());
             }
             // Drag, leveling and squeeze all spend one responsive original
             // mobile-stock budget; no control can bypass mobility/viscosity.
@@ -830,19 +856,19 @@ impl Film {
         // is apportioned across its incoming face offers. This cannot borrow
         // room from another outgoing edge in the same phase.
         for i in 0..n {
-            if !c.writable[i] {
+            if !*c.writable.get(i).ok_or(Error::Length)? {
                 continue;
             }
             let mut incoming = [0u32; 4];
             for (d, q) in incoming.iter_mut().enumerate() {
                 if let Some(j) = self.neighbor(i, d) {
-                    *q = flux[j][(d + 2) % 4];
+                    *q = *flux.get(j).and_then(|row| row.get((d + 2) % 4)).ok_or(Error::Length)?;
                 }
             }
-            let accepted = allocate_faces(incoming, self.cells[i].space());
+            let accepted = allocate_faces(incoming, self.cells.get(i).ok_or(Error::Length)?.space());
             for (d, &q) in accepted.iter().enumerate() {
                 if let Some(j) = self.neighbor(i, d) {
-                    flux[j][(d + 2) % 4] = q;
+                    *flux.get_mut(j).and_then(|row| row.get_mut((d + 2) % 4)).ok_or(Error::Length)? = q;
                 }
             }
         }
@@ -852,23 +878,24 @@ impl Film {
         // incoming material never becomes part of the same-phase snapshot.
         PulseScratch::clear_for(&mut scratch.donors, n);
         scratch.donors.extend(self.cells.iter().map(|cell| cell.mobile));
-        for (i, donor) in scratch.donors.iter().copied().enumerate() {
-            if flux[i] == [0; 4] {
+        for (i, (donor, &faces)) in scratch.donors.iter().copied().zip(flux.iter()).enumerate() {
+            if faces == [0; 4] {
                 continue;
             }
-            let (_, portions) = split_face_stock(donor, flux[i]);
-            for (d, &q) in flux[i].iter().enumerate() {
+            let (_, portions) = split_face_stock(donor, faces).ok_or(Error::Amount)?;
+            for (d, (q, portion)) in faces.into_iter().zip(portions).enumerate() {
                 if q == 0 {
                     continue;
                 }
-                let j = self.neighbor(i, d).expect("accepted cardinal edge");
-                let portion = portions[d];
-                self.cells[i].mobile.subtract(portion);
-                self.cells[j].mobile.add(portion);
+                let j = self.neighbor(i, d).ok_or(Error::Extent)?;
+                let [src, dst] = self.cells.get_disjoint_mut([i, j]).map_err(|_| Error::Length)?;
+                src.mobile.subtract(portion);
+                dst.mobile.add(portion);
                 report.moved += u64::from(q);
                 report.flux_edges += 1;
             }
         }
+        Ok(())
     }
 
     fn exchange(
@@ -878,30 +905,32 @@ impl Film {
         r: Rates,
         report: &mut Report,
         scratch: &mut PulseScratch,
-    ) {
+    ) -> Result<(), Error> {
         if r.pickup == 0 && r.deposit == 0 {
-            return;
+            return Ok(());
         }
         let n = self.cells.len();
         // Advection is finished. Reuse its zeroed four words per cell as
         // the four original, disjoint contiguous row-major exchange arrays.
         scratch.reset_words(n);
-        let (wants, rest) = scratch.words.as_mut_slice().as_flattened_mut().split_at_mut(n);
-        let (weights, rest) = rest.split_at_mut(n);
-        let (pickups, deposits) = rest.split_at_mut(n);
+        let (wants, rest) =
+            scratch.words.as_mut_slice().as_flattened_mut().split_at_mut_checked(n).ok_or(Error::Length)?;
+        let (weights, rest) = rest.split_at_mut_checked(n).ok_or(Error::Length)?;
+        let (pickups, deposits) = rest.split_at_mut_checked(n).ok_or(Error::Length)?;
         let mut max_touch = 0u16;
-        for (i, cell) in self.cells.iter().enumerate() {
-            if !c.writable[i] || c.touch[i] == 0 {
+        for ((((cell, &allowed), &touch), want), weight) in
+            self.cells.iter().zip(c.writable).zip(c.touch).zip(wants.iter_mut()).zip(weights.iter_mut())
+        {
+            if !allowed || touch == 0 {
                 continue;
             }
-            let touch = c.touch[i];
             if r.pickup != 0 {
                 let wet = cell.mobile.volume();
                 let crowd = r.crowding_gate(wet, cell.mobile.binder());
-                wants[i] = scaled(scaled(r.wet_response_with_crowding(wet, crowd), r.pickup), touch);
+                *want = scaled(scaled(r.wet_response_with_crowding(wet, crowd), r.pickup), touch);
             }
             if cell.space() > 0 {
-                weights[i] = u32::from(touch);
+                *weight = u32::from(touch);
                 max_touch = max_touch.max(touch);
             }
         }
@@ -929,19 +958,15 @@ impl Film {
         // Keep table allocation only. A numerical quota phase belongs to
         // this one pulse, never to a later dab with an identical donor.
         scratch.pickup_periods.clear();
-        for i in 0..n {
-            let q = pickups[i];
-            let d = deposits[i];
+        for ((cell, &q), &d) in self.cells.iter_mut().zip(pickups.iter()).zip(deposits.iter()) {
             // Eligibility and room were measured after flux, before this
             // cell's pickup; no new room is borrowed from that pickup.
-            let source = self.cells[i].mobile.units();
-            let carried = Stock(
-                pickup_partition(&mut scratch.pickup_periods, source, source, q).expect("accepted local pickup volume"),
-            );
-            self.cells[i].mobile.subtract(carried);
+            let source = cell.mobile.units();
+            let carried = Stock(pickup_partition(&mut scratch.pickup_periods, source, source, q).ok_or(Error::Amount)?);
+            let placed = sample.take(d).ok_or(Error::Amount)?;
+            cell.mobile.subtract(carried);
             got.add(carried);
-            let placed = sample.take(d).expect("accepted recipient volume");
-            self.cells[i].mobile.add(placed);
+            cell.mobile.add(placed);
             report.picked += u64::from(q);
             report.deposited += u64::from(d);
         }
@@ -950,6 +975,7 @@ impl Film {
         old_brush.add(got);
         brush.stock = old_brush;
         debug_assert!(brush.stock.volume() <= brush.capacity);
+        Ok(())
     }
 }
 
@@ -1459,7 +1485,7 @@ mod tests {
         let mut effects = [0u64; 4];
         for _ in 0..250 {
             let touch: Vec<u16> = (0..256).map(|_| (random(&mut seed) % 1025) as u16).collect();
-            let allow: Vec<bool> = (0..256).map(|_| random(&mut seed) % 6 != 0).collect();
+            let allow: Vec<bool> = (0..256).map(|_| !random(&mut seed).is_multiple_of(6)).collect();
             let x = (random(&mut seed) % 2049) as i16 - 1024;
             let rem = 1024 - x.unsigned_abs();
             let y = (random(&mut seed) % (u32::from(rem) * 2 + 1)) as i16 - rem as i16;

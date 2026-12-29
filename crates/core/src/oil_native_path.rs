@@ -240,7 +240,7 @@ where
         let mut patch = Vec::with_capacity(roi.pixels());
         for cy in y..y + h {
             for cx in x..x + w {
-                patch.push(cells[offset(cx, cy)]);
+                patch.push(*cells.get(offset(cx, cy)).ok_or(Error::Capture)?);
             }
         }
         let mut field = Film::from_cells(w as usize, h as usize, patch).map_err(|_| Error::Transport)?;
@@ -253,7 +253,9 @@ where
         aggregate.fixed += report.fixed;
         for cy in y..y + h {
             for cx in x..x + w {
-                cells[offset(cx, cy)] = field.cells()[((cy - y) * w + cx - x) as usize];
+                let src = ((cy - y) * w + (cx - x)) as usize;
+                *cells.get_mut(offset(cx, cy)).ok_or(Error::Capture)? =
+                    *field.cells().get(src).ok_or(Error::Transport)?;
             }
         }
     }
@@ -331,7 +333,7 @@ mod tests {
         let edit = stroke(extent, b, empty.clone(), &dabs, brush, rates, &mut Renderer::default()).unwrap().unwrap();
         assert_eq!(edit.raw.custody().with_brush(edit.load_after), empty.custody().with_brush(brush));
         assert!(edit.report.deposited > 0 && edit.report.picked > 0 && edit.report.moved > 0);
-        assert!(edit.visible.chunks_exact(4).any(|p| p[3] > 0));
+        assert!(edit.visible.as_chunks::<4>().0.iter().any(|&[_, _, _, a]| a > 0));
         assert_eq!(edit.visible.len(), edit.raw.rect().plane_bytes());
         assert!(edit.work.output_pixels > 0);
     }
@@ -425,21 +427,44 @@ pub(crate) struct FullSetting {
     #[cfg(test)]
     pub spectral_work: Option<crate::spectral_palette::OperationWork>,
 }
-fn tiles(extent: Extent) -> impl Iterator<Item = Rect> {
+fn tiles(extent: Extent) -> impl Iterator<Item = Result<Rect, Error>> {
     let (w, h) = extent.size();
     (0..h).step_by(256).flat_map(move |y| {
         (0..w)
             .step_by(256)
-            .map(move |x| Rect::new(extent, x, y, (w - x).min(256), (h - y).min(256)).expect("bounded tile"))
+            .map(move |x| Rect::new(extent, x, y, (w - x).min(256), (h - y).min(256)).map_err(|_| Error::Bounds))
     })
 }
-fn patch_rows(full_width: u32, dst: &mut [u8], r: Rect, bytes: &[u8]) {
+fn render_rect(r: Rect) -> oil_render::Rect {
     let (x, y, w, h) = r.xywh();
-    let n = w as usize * 4;
-    for i in 0..h as usize {
-        let to = ((y as usize + i) * full_width as usize + x as usize) * 4;
-        dst[to..to + n].copy_from_slice(&bytes[i * n..(i + 1) * n]);
+    oil_render::Rect { x: x as usize, y: y as usize, w: w as usize, h: h as usize }
+}
+/// Check the whole patch before writing any row. A projected tile's halo
+/// may exceed the 256-pixel limit on transport rectangles.
+fn copy_rows<T: Copy>(width: usize, dst: &mut [T], r: oil_render::Rect, src: &[T]) -> Result<(), Error> {
+    if width == 0
+        || !dst.len().is_multiple_of(width)
+        || r.w == 0
+        || r.h == 0
+        || r.x.checked_add(r.w).is_none_or(|right| right > width)
+        || r.y.checked_add(r.h).is_none_or(|bottom| bottom > dst.len() / width)
+        || r.w.checked_mul(r.h) != Some(src.len())
+    {
+        return Err(Error::Bounds);
     }
+    for (i, row) in src.chunks_exact(r.w).enumerate() {
+        let start = (r.y + i) * width + r.x;
+        dst.get_mut(start..start + r.w).ok_or(Error::Bounds)?.copy_from_slice(row);
+    }
+    Ok(())
+}
+fn patch_rows(full_width: u32, dst: &mut [u8], r: oil_render::Rect, bytes: &[u8]) -> Result<(), Error> {
+    let (dst, dst_tail) = dst.as_chunks_mut::<4>();
+    let (src, src_tail) = bytes.as_chunks::<4>();
+    if !dst_tail.is_empty() || !src_tail.is_empty() {
+        return Err(Error::Bounds);
+    }
+    copy_rows(full_width as usize, dst, r, src)
 }
 /// The exact separately selected sample target's integer gain for one
 /// admitted stock channel. Used by both preflight and actual publication;
@@ -464,8 +489,9 @@ pub(crate) fn setting(
     let mut new = planes::empty_full(extent);
     let mut cells = vec![Cell::default(); extent.pixels()];
     let mut fixed = 0u64;
-    for r in tiles(extent) {
-        let (x, y, rw, rh) = r.xywh();
+    for tile in tiles(extent) {
+        let r = tile?;
+        let (_, _, rw, rh) = r.xywh();
         let region = planes::extract(extent, r, raw).map_err(|_| Error::Capture)?;
         let f = region.film().map_err(|_| Error::Capture)?;
         let mut out = Vec::with_capacity(r.pixels());
@@ -486,45 +512,37 @@ pub(crate) fn setting(
                 .map_err(|_| Error::Transport)?,
             );
         }
-        for cy in 0..rh as usize {
-            let dst = (y as usize + cy) * w as usize + x as usize;
-            let src = cy * rw as usize;
-            cells[dst..dst + rw as usize].copy_from_slice(&out[src..src + rw as usize]);
-        }
+        copy_rows(w as usize, &mut cells, render_rect(r), &out)?;
         let f = Film::from_cells(rw as usize, rh as usize, out).map_err(|_| Error::Transport)?;
         let region = Region::of_film(r, &f).map_err(|_| Error::Transport)?;
         for (dst, src) in new.iter_mut().zip(region.planes()) {
-            patch_rows(w, dst, r, src);
+            patch_rows(w, dst, render_rect(r), src)?;
         }
     }
     if fixed == 0 {
         return Ok(None);
     }
     let after = planes::validate_full(extent, &new).map_err(|_| Error::Custody)?;
-    for i in 0..t::CHANNELS {
-        if before.mobile[i] + before.fixed[i] != after.mobile[i] + after.fixed[i] || after.fixed[i] < before.fixed[i] {
+    for ((m0, f0), (m1, f1)) in
+        before.mobile.into_iter().zip(before.fixed).zip(after.mobile.into_iter().zip(after.fixed))
+    {
+        if m0 + f0 != m1 + f1 || f1 < f0 {
             return Err(Error::Custody);
         }
     }
     let mut visible = vec![0; extent.plane_bytes()];
     let mut memo = renderer.projection_operation();
-    for r in tiles(extent) {
-        let (x, y, rw, rh) = r.xywh();
+    for tile in tiles(extent) {
+        let r = tile?;
         let rendered = renderer
             .region_in_operation(
                 [w as usize, h as usize],
-                oil_render::Rect { x: x as usize, y: y as usize, w: rw as usize, h: rh as usize },
+                render_rect(r),
                 |x, y| cells.get(y * w as usize + x).copied(),
                 &mut memo,
             )
             .map_err(Error::Projection)?;
-        // Halo may be 258 wide. Copy directly into the checked full rectangle.
-        let rr = rendered.rect;
-        let stride = rr.w * 4;
-        for row in 0..rr.h {
-            let dst = ((rr.y + row) * w as usize + rr.x) * 4;
-            visible[dst..dst + stride].copy_from_slice(&rendered.rgba[row * stride..(row + 1) * stride]);
-        }
+        patch_rows(w, &mut visible, rendered.rect, &rendered.rgba)?;
     }
     Ok(Some(FullSetting {
         planes: new,
@@ -569,12 +587,13 @@ mod setting_tests {
 
     #[test]
     #[ignore = "needs original local CIE D65 and CIE1931 files"]
-    fn actual_full_setting_reuses_exact_colliding_spectra_across_tiles() {
+    fn actual_full_setting_reuses_exact_colliding_spectra_across_tiles() -> Result<(), Error> {
         let [palette, _] = oil_render::spectral_fixture_pair();
         let extent = Extent::new(512, 4).unwrap();
         let mut raw = planes::empty_full(extent);
-        let input = |x: usize| if x % 2 == 0 { [1000, 0, 0, 0, 500] } else { [9192, 0, 0, 0, 500] };
-        for r in tiles(extent) {
+        let input = |x: usize| if x.is_multiple_of(2) { [1000, 0, 0, 0, 500] } else { [9192, 0, 0, 0, 500] };
+        for tile in tiles(extent) {
+            let r = tile?;
             let (x, _, w, h) = r.xywh();
             let cells = (0..w as usize * h as usize)
                 .map(|i| {
@@ -583,7 +602,7 @@ mod setting_tests {
                 .collect();
             let part = Region::of_film(r, &Film::from_cells(w as usize, h as usize, cells).unwrap()).unwrap();
             for (dst, src) in raw.iter_mut().zip(part.planes()) {
-                patch_rows(512, dst, r, src);
+                patch_rows(512, dst, render_rect(r), src)?;
             }
         }
         let source = planes::validate_full(extent, &raw).unwrap();
@@ -616,6 +635,27 @@ mod setting_tests {
             }
         }
         assert_eq!(old_solves, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn setting_rejects_partial_rows_before_writing_and_accepts_a_full_halo() {
+        let r = oil_render::Rect { x: 1, y: 1, w: 258, h: 2 };
+        let mut dst = vec![7; 260 * 3 * 4];
+        let original = dst.clone();
+        let data = vec![19; 258 * 2 * 4];
+        for bad in [oil_render::Rect { x: 3, ..r }, oil_render::Rect { y: usize::MAX, ..r }] {
+            assert_eq!(patch_rows(260, &mut dst, bad, &data), Err(Error::Bounds));
+        }
+        for n in [data.len() - 1, data.len() - 4] {
+            assert_eq!(patch_rows(260, &mut dst, r, &data[..n]), Err(Error::Bounds));
+        }
+        assert_eq!(dst, original);
+        assert_eq!(patch_rows(260, &mut dst, r, &data), Ok(()));
+        for (i, pixel) in dst.as_chunks::<4>().0.iter().enumerate() {
+            let inside = i >= 260 && (1..259).contains(&(i % 260));
+            assert_eq!(*pixel, [if inside { 19 } else { 7 }; 4]);
+        }
     }
 
     #[test]

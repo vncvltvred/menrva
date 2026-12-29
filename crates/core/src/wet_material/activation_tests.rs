@@ -7,13 +7,15 @@ use menrva_engine::document::Document;
 use menrva_gpu::LayerStore;
 use std::sync::Arc;
 
+type LayerSnapshot = (LayerId, u64, Vec<u8>, Option<LayerStore>, Vec<Vec<u8>>);
+
 #[derive(Debug, PartialEq)]
 struct Snapshot {
     canvas: u64,
     document: Document,
     history: (usize, usize, u64),
     revision: u64,
-    rows: Vec<(LayerId, u64, Vec<u8>, Option<LayerStore>, Vec<Vec<u8>>)>,
+    rows: Vec<LayerSnapshot>,
 }
 fn actual(s: &CanvasSession) -> Snapshot {
     let mut guard = s.shared.lock();
@@ -74,7 +76,7 @@ fn fixture(palette: Option<Arc<crate::spectral_palette::Palette>>, curing: Optio
     refused(&s, "genuinely blank ordinary layer");
     let full = actual(&s);
     assert_eq!(full.rows.len(), 1);
-    assert!(full.rows[0].2.chunks_exact(4).all(|q| q == [0, 0, 0, 255]));
+    assert!(full.rows[0].2.as_chunks::<4>().0.iter().all(|q| *q == [0, 0, 0, 255]));
     assert!(full.rows[0].3.is_none());
     assert!(!s.wet_material_settings().is_some());
     assert!(s.wet_material_receipt().is_none());
@@ -127,7 +129,7 @@ fn fixture(palette: Option<Arc<crate::spectral_palette::Palette>>, curing: Optio
     let row = material.rows.iter().find(|r| r.0 == blank_layer).unwrap();
     let store = row.3.as_ref().unwrap();
     assert_eq!(row.4.len(), 7);
-    assert!(row.4.iter().any(|b| b.chunks_exact(4).any(|q| q[..3] != [0, 0, 0])));
+    assert!(row.4.iter().any(|b| b.as_chunks::<4>().0.iter().any(|q| q[..3] != [0, 0, 0])));
     let ordinary = material.rows.iter().find(|r| r.0 == layer).unwrap();
     assert_eq!(ordinary.2, hidden.rows[0].2);
     assert!(ordinary.3.is_none());
