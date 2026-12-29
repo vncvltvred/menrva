@@ -40,7 +40,9 @@ impl Population {
         self.counts
     }
     pub fn stock_by_class(self) -> [u32; 5] {
-        std::array::from_fn(|i| CLASSES[i] * self.counts[i])
+        let [s1, s2, s4, s8, s16] = CLASSES;
+        let [n1, n2, n4, n8, n16] = self.counts;
+        [s1 * n1, s2 * n2, s4 * n4, s8 * n8, s16 * n16]
     }
     pub fn stock(self) -> u32 {
         self.stock_by_class().into_iter().sum()
@@ -112,20 +114,25 @@ impl Study {
             return Err(Error::PulseLimit);
         }
         let before = self.current;
-        let counts = before.counts;
-        let merged_pairs =
-            std::array::from_fn(|i| if i < CLASSES.len() - 1 { counts[i] * quotas.merge / (2 * ONE) } else { 0 });
-        let split_objects = std::array::from_fn(|i| if i > 0 { counts[i] * quotas.split / ONE } else { 0 });
+        let [n1, n2, n4, n8, n16] = before.counts;
+        let merge = |count| count * quotas.merge / (2 * ONE);
+        let split = |count| count * quotas.split / ONE;
+        let merged_pairs = [merge(n1), merge(n2), merge(n4), merge(n8), 0];
+        let split_objects = [0, split(n2), split(n4), split(n8), split(n16)];
         // Both event offers come from the same original counts. Since the
         // total authored quota is <= 1, 2*merged + split <= old count;
         // newly formed recipients are never donors in this pulse. Every
         // product and total is bounded by the admitted primary stock.
+        let [m1, m2, m4, m8, _] = merged_pairs;
+        let [_, s2, s4, s8, s16] = split_objects;
         let after = Population {
-            counts: std::array::from_fn(|i| {
-                counts[i] - 2 * merged_pairs[i] - split_objects[i]
-                    + if i > 0 { merged_pairs[i - 1] } else { 0 }
-                    + if i + 1 < CLASSES.len() { 2 * split_objects[i + 1] } else { 0 }
-            }),
+            counts: [
+                n1 - 2 * m1 + 2 * s2,
+                n2 - 2 * m2 - s2 + m1 + 2 * s4,
+                n4 - 2 * m4 - s4 + m2 + 2 * s8,
+                n8 - 2 * m8 - s8 + m4 + 2 * s16,
+                n16 - s16 + m8,
+            ],
         };
         debug_assert_eq!(after.stock(), before.stock());
         debug_assert_eq!(

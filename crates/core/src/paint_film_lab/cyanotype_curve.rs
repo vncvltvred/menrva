@@ -169,10 +169,13 @@ impl Curve {
             return Err(Error::QueryExposure);
         }
         match self.points.binary_search_by(|p| p.at.exposure_ratio.total_cmp(&h)) {
-            Ok(i) => Ok(Evaluation { point: self.points[i], origin: Origin::EnteredKnot }),
+            Ok(i) => Ok(Evaluation {
+                point: *self.points.get(i).ok_or(Error::OutsideExposure)?,
+                origin: Origin::EnteredKnot,
+            }),
             Err(i) if i == 0 || i == self.points.len() => Err(Error::OutsideExposure),
             Err(i) => {
-                let [a, b] = [self.points[i - 1], self.points[i]];
+                let Some([a, b]) = self.points.get(i - 1..=i) else { return Err(Error::OutsideExposure) };
                 let at = location(h);
                 let t = ((at.log10_ratio - a.at.log10_ratio) / (b.at.log10_ratio - a.at.log10_ratio)).clamp(0., 1.);
                 Ok(Evaluation {
@@ -197,9 +200,9 @@ impl Curve {
             return Err(Error::NoSecondTrace);
         }
         let mut result: Vec<Interval> = Vec::with_capacity(self.points.len() - 1);
-        for pair in self.points.windows(2) {
-            let [a, b] = [pair[0], pair[1]];
-            let [da, db] = [a.density(trace).unwrap(), b.density(trace).unwrap()];
+        for &[a, b] in self.points.array_windows::<2>() {
+            let [da, db] =
+                [a.density(trace).ok_or(Error::NoSecondTrace)?, b.density(trace).ok_or(Error::NoSecondTrace)?];
             if target < da.min(db) || target > da.max(db) {
                 continue;
             }

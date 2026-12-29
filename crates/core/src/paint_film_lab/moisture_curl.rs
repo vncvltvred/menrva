@@ -115,7 +115,9 @@ pub struct Comparison {
 }
 
 fn row(input: Input, pref: [i128; 4], total: [i128; 4], flat: bool) -> Result<Row, Error> {
-    let offset = std::array::from_fn::<_, 4, _>(|i| total[i] - pref[i]);
+    let [t0, t1, t2, t3] = total;
+    let [p0, p1, p2, p3] = pref;
+    let offset = [t0 - p0, t1 - p1, t2 - p2, t3 - p3];
     // Within each half all these fields are affine. Endpoint bounds
     // therefore enforce the whole thickness including either interface
     // side, exactly, before publication. Values scaled by 4*1e6.
@@ -133,7 +135,7 @@ fn row(input: Input, pref: [i128; 4], total: [i128; 4], flat: bool) -> Result<Ro
     let holding_moment = if flat { Ratio::new(-moment.n, moment.d) } else { Ratio::new(0, 1) };
     // Integral of affine delta² over a half-length: (a²+ab+b²)/6;
     // energy = E/2 * integral(delta² dz).
-    let energy_sum = offset.chunks_exact(2).map(|v| v[0] * v[0] + v[0] * v[1] + v[1] * v[1]).sum::<i128>();
+    let energy_sum = offset.as_chunks::<2>().0.iter().map(|v| v[0] * v[0] + v[0] * v[1] + v[1] * v[1]).sum::<i128>();
     let energy = Ratio::new(e * energy_sum, 12 * i128::from(Q) * D4 * D4);
     let curvature_n = total[3] - total[0];
     let s = i128::from(input.span);

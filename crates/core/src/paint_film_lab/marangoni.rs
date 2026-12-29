@@ -202,13 +202,15 @@ impl Field {
     /// Compare rational heights exactly; ties are not a fabricated ridge.
     pub fn height_peaks(&self) -> Vec<usize> {
         let mut peaks: Vec<usize> = Vec::with_capacity(self.cells.len());
-        for i in 0..self.cells.len() {
-            let current = self.cells[i].volume;
-            if let Some(&k) = peaks.first() {
-                let a = u64::from(current) * u64::from(self.geometry.area(k));
-                let b = u64::from(self.cells[k].volume) * u64::from(self.geometry.area(i));
+        let mut best: Option<(u32, u32)> = None;
+        for (i, cell) in self.cells.iter().enumerate() {
+            let area = self.geometry.area(i);
+            if let Some((volume, best_area)) = best {
+                let a = u64::from(cell.volume) * u64::from(best_area);
+                let b = u64::from(volume) * u64::from(area);
                 match a.cmp(&b) {
                     Ordering::Greater => {
+                        best = Some((cell.volume, area));
                         peaks.clear();
                         peaks.push(i);
                     }
@@ -216,6 +218,7 @@ impl Field {
                     Ordering::Less => {}
                 }
             } else {
+                best = Some((cell.volume, area));
                 peaks.push(i);
             }
         }
@@ -227,8 +230,11 @@ impl Field {
         if !(1..=ONE).contains(&threshold) {
             return None;
         }
-        let mut found =
-            (0..self.cells.len()).filter(|&i| self.cells[i].tracer >= self.geometry.area(i) * u32::from(threshold));
+        let mut found = self
+            .cells
+            .iter()
+            .enumerate()
+            .filter_map(|(i, cell)| (cell.tracer >= self.geometry.area(i) * u32::from(threshold)).then_some(i));
         let first = found.next()?;
         Some((first, found.next_back().unwrap_or(first)))
     }
@@ -262,6 +268,9 @@ impl Field {
 
     fn pulse(&mut self, rates: Rates, faces: &mut [Face]) -> Result<PulseReceipt, Error> {
         let n = self.cells.len();
+        if !(2..=MAX_CELLS).contains(&n) {
+            return Err(Error::Custody);
+        }
         let f = n - 1;
         if faces.len() != f {
             return Err(Error::Length);
@@ -273,32 +282,37 @@ impl Field {
         let zeros = [0u32; MAX_CELLS];
         for (i, &c) in self.cells.iter().enumerate() {
             let a = self.geometry.area(i);
-            vol[i] = c.volume;
-            tracer[i] = c.tracer;
-            floor[i] = a * u32::from(MIN_HEIGHT);
-            limit[i] = a * u32::from(ONE);
+            *vol.get_mut(i).ok_or(Error::Custody)? = c.volume;
+            *tracer.get_mut(i).ok_or(Error::Custody)? = c.tracer;
+            *floor.get_mut(i).ok_or(Error::Custody)? = a * u32::from(MIN_HEIGHT);
+            *limit.get_mut(i).ok_or(Error::Custody)? = a * u32::from(ONE);
         }
         let mut volume_faces = [0i64; MAX_CELLS - 1];
         let mut tracer_faces = [0i64; MAX_CELLS - 1];
+        let volume_faces = volume_faces.get_mut(..f).ok_or(Error::Custody)?;
+        let tracer_faces = tracer_faces.get_mut(..f).ok_or(Error::Custody)?;
         let mut receipt = PulseReceipt::default();
         for (i, face) in faces.iter_mut().enumerate() {
             *face = self.offer(i, rates)?;
-            volume_faces[i] = face.volume_offer;
-            tracer_faces[i] =
+            *volume_faces.get_mut(i).ok_or(Error::Custody)? = face.volume_offer;
+            *tracer_faces.get_mut(i).ok_or(Error::Custody)? =
                 face.tracer_advection_offer.checked_add(face.tracer_diffusion_offer).ok_or(Error::Custody)?;
             receipt.volume_offered += face.volume_offer.unsigned_abs();
             receipt.tracer_advection_offered += face.tracer_advection_offer.unsigned_abs();
             receipt.tracer_diffusion_offered += face.tracer_diffusion_offer.unsigned_abs();
         }
-        (receipt.volume_donor_admitted, receipt.volume_moved) =
-            admit(&mut volume_faces[..f], &vol[..n], &floor[..n], &limit[..n])?;
+        let vol = vol.get(..n).ok_or(Error::Custody)?;
+        let tracer = tracer.get(..n).ok_or(Error::Custody)?;
+        let floor = floor.get(..n).ok_or(Error::Custody)?;
+        let limit = limit.get(..n).ok_or(Error::Custody)?;
+        let zeros = zeros.get(..n).ok_or(Error::Custody)?;
+        (receipt.volume_donor_admitted, receipt.volume_moved) = admit(volume_faces, vol, floor, limit)?;
         // Area-weighted tracer has its own stock, lower bound and capacity.
         // It is not consumed or entrained according to accepted bulk volume.
-        (receipt.tracer_donor_admitted, receipt.tracer_moved) =
-            admit(&mut tracer_faces[..f], &tracer[..n], &zeros[..n], &limit[..n])?;
+        (receipt.tracer_donor_admitted, receipt.tracer_moved) = admit(tracer_faces, tracer, zeros, limit)?;
         for (i, face) in faces.iter_mut().enumerate() {
-            face.volume_accepted = volume_faces[i];
-            face.tracer_accepted = tracer_faces[i];
+            face.volume_accepted = *volume_faces.get(i).ok_or(Error::Custody)?;
+            face.tracer_accepted = *tracer_faces.get(i).ok_or(Error::Custody)?;
             receipt.volume_faces += u32::from(face.volume_accepted != 0);
             receipt.tracer_faces += u32::from(face.tracer_accepted != 0);
         }
@@ -313,22 +327,22 @@ impl Field {
         // failed bounds nor arithmetic can partially mutate the caller seed.
         let mut next = [Cell::default(); MAX_CELLS];
         let mut inv = Inventory::default();
-        for i in 0..n {
+        for (i, (&volume, &tracer_mass)) in vol.iter().zip(tracer).enumerate() {
             let apply = |old: u32, faces: &[i64]| {
-                let left = if i == 0 { 0 } else { faces[i - 1] };
-                let right = if i == f { 0 } else { faces[i] };
+                let left = if i == 0 { 0 } else { *faces.get(i - 1).ok_or(Error::Custody)? };
+                let right = if i == f { 0 } else { *faces.get(i).ok_or(Error::Custody)? };
                 u32::try_from(i64::from(old) + left - right).map_err(|_| Error::Custody)
             };
-            let c = Cell { volume: apply(vol[i], &volume_faces[..f])?, tracer: apply(tracer[i], &tracer_faces[..f])? };
+            let c = Cell { volume: apply(volume, volume_faces)?, tracer: apply(tracer_mass, tracer_faces)? };
             validate_cell(c, self.geometry.area(i))?;
             inv.volume += u64::from(c.volume);
             inv.tracer += u64::from(c.tracer);
-            next[i] = c;
+            *next.get_mut(i).ok_or(Error::Custody)? = c;
         }
         if inv != self.inventory() {
             return Err(Error::Custody);
         }
-        self.cells.copy_from_slice(&next[..n]);
+        self.cells.copy_from_slice(next.get(..n).ok_or(Error::Custody)?);
         Ok(receipt)
     }
 
@@ -400,8 +414,7 @@ fn quota(offers: [u64; 2], budget: u64) -> [u64; 2] {
 /// A receiver cannot lend space from its outgoing faces in the same pulse.
 fn admit(faces: &mut [i64], stock: &[u32], lo: &[u32], hi: &[u32]) -> Result<(u64, u64), Error> {
     let n = stock.len();
-    if n < 2
-        || n > MAX_CELLS
+    if !(2..=MAX_CELLS).contains(&n)
         || faces.len() != n - 1
         || lo.len() != n
         || hi.len() != n
@@ -409,16 +422,16 @@ fn admit(faces: &mut [i64], stock: &[u32], lo: &[u32], hi: &[u32]) -> Result<(u6
     {
         return Err(Error::Custody);
     }
-    for i in 0..n {
-        let left = if i > 0 { faces[i - 1] } else { 0 };
-        let right = if i + 1 < n { faces[i] } else { 0 };
+    for (i, (&stock, &lo)) in stock.iter().zip(lo).enumerate() {
+        let left = if i > 0 { *faces.get(i - 1).ok_or(Error::Custody)? } else { 0 };
+        let right = if i + 1 < n { *faces.get(i).ok_or(Error::Custody)? } else { 0 };
         let offered = [if left < 0 { left.unsigned_abs() } else { 0 }, right.max(0) as u64];
-        let accepted = quota(offered, u64::from(stock[i] - lo[i]));
+        let accepted = quota(offered, u64::from(stock - lo));
         if left < 0 {
-            faces[i - 1] = -i64::try_from(accepted[0]).map_err(|_| Error::Custody)?;
+            *faces.get_mut(i - 1).ok_or(Error::Custody)? = -i64::try_from(accepted[0]).map_err(|_| Error::Custody)?;
         }
         if right > 0 {
-            faces[i] = i64::try_from(accepted[1]).map_err(|_| Error::Custody)?;
+            *faces.get_mut(i).ok_or(Error::Custody)? = i64::try_from(accepted[1]).map_err(|_| Error::Custody)?;
         }
     }
     // Keep exact intermediate total for the receipt, without allocating a
@@ -428,16 +441,16 @@ fn admit(faces: &mut [i64], stock: &[u32], lo: &[u32], hi: &[u32]) -> Result<(u6
 }
 fn finish_receivers(faces: &mut [i64], stock: &[u32], hi: &[u32], donor: u64) -> Result<(u64, u64), Error> {
     let n = stock.len();
-    for i in 0..n {
-        let left = if i > 0 { faces[i - 1] } else { 0 };
-        let right = if i + 1 < n { faces[i] } else { 0 };
+    for (i, (&stock, &hi)) in stock.iter().zip(hi).enumerate() {
+        let left = if i > 0 { *faces.get(i - 1).ok_or(Error::Custody)? } else { 0 };
+        let right = if i + 1 < n { *faces.get(i).ok_or(Error::Custody)? } else { 0 };
         let offered = [left.max(0) as u64, if right < 0 { right.unsigned_abs() } else { 0 }];
-        let accepted = quota(offered, u64::from(hi[i] - stock[i]));
+        let accepted = quota(offered, u64::from(hi - stock));
         if left > 0 {
-            faces[i - 1] = i64::try_from(accepted[0]).map_err(|_| Error::Custody)?;
+            *faces.get_mut(i - 1).ok_or(Error::Custody)? = i64::try_from(accepted[0]).map_err(|_| Error::Custody)?;
         }
         if right < 0 {
-            faces[i] = -i64::try_from(accepted[1]).map_err(|_| Error::Custody)?;
+            *faces.get_mut(i).ok_or(Error::Custody)? = -i64::try_from(accepted[1]).map_err(|_| Error::Custody)?;
         }
     }
     Ok((donor, faces.iter().map(|x| x.unsigned_abs()).sum()))

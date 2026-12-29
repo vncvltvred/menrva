@@ -173,11 +173,12 @@ impl Field {
     /// average deposit density. Undefined until any pigment is captured.
     pub fn rim_enrichment(&self) -> Option<f64> {
         let deposited = self.inventory().deposited_pigment;
-        (deposited > 0).then(|| {
-            let rim = self.cells.last().unwrap().deposited;
-            let rim_area = area(self.cells.len() - 1);
-            f64::from(rim) * f64::from(self.total_area()) / (f64::from(rim_area) * f64::from(deposited))
-        })
+        if deposited == 0 {
+            return None;
+        }
+        let rim = self.cells.last()?.deposited;
+        let rim_area = area(self.cells.len() - 1);
+        Some(f64::from(rim) * f64::from(self.total_area()) / (f64::from(rim_area) * f64::from(deposited)))
     }
     pub fn replay(&self, rates: Rates, pulses: u16) -> Result<Study, Error> {
         rates.validate()?;
@@ -200,6 +201,9 @@ impl Field {
     pub fn step(&self, rates: Rates) -> Result<(Self, Receipt, Vec<Face>, Vec<u32>), Error> {
         rates.validate()?;
         let n = self.cells.len();
+        if !(2..=MAX_CELLS).contains(&n) || self.reference.len() != n {
+            return Err(Error::Custody);
+        }
         let before = self.inventory();
         let evaporation: Vec<_> = self
             .cells
@@ -221,9 +225,9 @@ impl Field {
         let mut outgoing = [0u32; MAX_CELLS];
         let mut incoming = [0u32; MAX_CELLS];
         let mut faces = Vec::with_capacity(n - 1);
-        for i in 0..n - 1 {
-            ref_prefix += self.reference[i];
-            ev_prefix += evaporation[i];
+        for (i, (&reference, &evaporated)) in self.reference.iter().zip(&evaporation).take(n - 1).enumerate() {
+            ref_prefix += reference;
+            ev_prefix += evaporated;
             let target = if self.initial_solvent == 0 {
                 0
             } else {
@@ -235,8 +239,8 @@ impl Field {
             let amount = request.unsigned_abs();
             if request != 0 {
                 let (d, r) = endpoints(i, request);
-                outgoing[d] += amount;
-                incoming[r] += amount;
+                *outgoing.get_mut(d).ok_or(Error::Custody)? += amount;
+                *incoming.get_mut(r).ok_or(Error::Custody)? += amount;
             }
             receipt.requested += amount;
             faces.push(Face { reference_mismatch: mismatch, requested_solvent: request, ..Default::default() });
@@ -247,8 +251,8 @@ impl Field {
         let mut pigment_sent = [0u32; MAX_CELLS];
         let mut solvent_sent = [0u32; MAX_CELLS];
         let mut solvent_received = [0u32; MAX_CELLS];
-        for (i, &e) in evaporation.iter().enumerate() {
-            solvent_delta[i] -= i64::from(e);
+        for (delta, &e) in solvent_delta.iter_mut().zip(&evaporation) {
+            *delta -= i64::from(e);
         }
         for (i, face) in faces.iter_mut().enumerate() {
             let sign = face.requested_solvent;
@@ -257,28 +261,30 @@ impl Field {
             }
             let amount = sign.unsigned_abs();
             let (d, r) = endpoints(i, sign);
-            let donor = self.cells[d];
-            let receiver = self.cells[r];
-            let available = donor.solvent - evaporation[d];
+            let donor = *self.cells.get(d).ok_or(Error::Custody)?;
+            let receiver = *self.cells.get(r).ok_or(Error::Custody)?;
+            let available = donor.solvent - *evaporation.get(d).ok_or(Error::Custody)?;
             let room = area(r) * u32::from(MAX_HEIGHT) - receiver.solvent;
             // Proportional quotas from prior stocks only. Reserve all
             // old local evaporation first and never reuse that newly
             // freed receiver capacity during this pulse. No relay.
+            let outgoing = u64::from(*outgoing.get(d).ok_or(Error::Custody)?);
+            let incoming = u64::from(*incoming.get(r).ok_or(Error::Custody)?);
             let solvent = u64::from(amount)
-                .min(u64::from(amount) * u64::from(available) / u64::from(outgoing[d]))
-                .min(u64::from(amount) * u64::from(room) / u64::from(incoming[r])) as u32;
+                .min(u64::from(amount) * u64::from(available) / outgoing)
+                .min(u64::from(amount) * u64::from(room) / incoming) as u32;
             let pigment = if solvent == 0 {
                 0
             } else {
                 (u64::from(donor.mobile) * u64::from(solvent) / u64::from(donor.solvent)) as u32
             };
-            solvent_delta[d] -= i64::from(solvent);
-            solvent_delta[r] += i64::from(solvent);
-            pigment_delta[d] -= i64::from(pigment);
-            pigment_delta[r] += i64::from(pigment);
-            pigment_sent[d] += pigment;
-            solvent_sent[d] += solvent;
-            solvent_received[r] += solvent;
+            *solvent_delta.get_mut(d).ok_or(Error::Custody)? -= i64::from(solvent);
+            *solvent_delta.get_mut(r).ok_or(Error::Custody)? += i64::from(solvent);
+            *pigment_delta.get_mut(d).ok_or(Error::Custody)? -= i64::from(pigment);
+            *pigment_delta.get_mut(r).ok_or(Error::Custody)? += i64::from(pigment);
+            *pigment_sent.get_mut(d).ok_or(Error::Custody)? += pigment;
+            *solvent_sent.get_mut(d).ok_or(Error::Custody)? += solvent;
+            *solvent_received.get_mut(r).ok_or(Error::Custody)? += solvent;
             face.admitted_solvent = if sign > 0 { solvent as i32 } else { -(solvent as i32) };
             face.admitted_pigment = if sign > 0 { pigment as i32 } else { -(pigment as i32) };
             if sign > 0 {
@@ -291,14 +297,16 @@ impl Field {
         }
         let mut next = self.clone();
         for (i, c) in next.cells.iter_mut().enumerate() {
-            if solvent_sent[i] + evaporation[i] > c.solvent
-                || solvent_received[i] > area(i) * u32::from(MAX_HEIGHT) - c.solvent
-                || pigment_sent[i] > c.mobile
+            if *solvent_sent.get(i).ok_or(Error::Custody)? + *evaporation.get(i).ok_or(Error::Custody)? > c.solvent
+                || *solvent_received.get(i).ok_or(Error::Custody)? > area(i) * u32::from(MAX_HEIGHT) - c.solvent
+                || *pigment_sent.get(i).ok_or(Error::Custody)? > c.mobile
             {
                 return Err(Error::Custody);
             }
-            c.solvent = u32::try_from(i64::from(c.solvent) + solvent_delta[i]).map_err(|_| Error::Custody)?;
-            let mobile = u32::try_from(i64::from(c.mobile) + pigment_delta[i]).map_err(|_| Error::Custody)?;
+            c.solvent = u32::try_from(i64::from(c.solvent) + *solvent_delta.get(i).ok_or(Error::Custody)?)
+                .map_err(|_| Error::Custody)?;
+            let mobile = u32::try_from(i64::from(c.mobile) + *pigment_delta.get(i).ok_or(Error::Custody)?)
+                .map_err(|_| Error::Custody)?;
             // A separate irreversible *virtual* local hold limit is not
             // modeled chemistry, adsorption kinetics, or wet solubility.
             let capacity = c.solvent * u32::from(self.retention) / u32::from(ONE);

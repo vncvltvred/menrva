@@ -155,7 +155,10 @@ impl Comparison {
         Ok(self.at_valid(ticks))
     }
     fn at_valid(self, ticks: u32) -> [Receipt; 2] {
-        std::array::from_fn(|i| trial(self.surface, self.grounds[i], self.capacities[i], ticks))
+        [
+            trial(self.surface, self.grounds[0], self.capacities[0], ticks),
+            trial(self.surface, self.grounds[1], self.capacities[1], ticks),
+        ]
     }
     /// O(log capacity), independent of the requested time increment. A
     /// refused request leaves both trials' model time and stock unchanged.

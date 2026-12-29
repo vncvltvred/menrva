@@ -515,7 +515,7 @@ mod tests {
     }
     #[test]
     fn finite_equilibrium_is_actual_quadratic_minimum_for_distinct_signed_setups() {
-        let mut seed = 0x9a014f7c1352_2026u64;
+        let mut seed = 0x9a01_4f7c_1352_2026_u64;
         let mut unit = || {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
             (seed >> 32) as f64 / u32::MAX as f64

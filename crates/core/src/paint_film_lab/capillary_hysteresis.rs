@@ -208,7 +208,10 @@ pub fn compare(input: Input) -> Result<Comparison, Error> {
     // A returned pressure strictly below advance can refill a
     // previously displaced tube. At equality the previous binary endpoint
     // is deliberately retained; actual interface position is not determined.
-    let returned = std::array::from_fn(|j| at_reversal[j] || dry[j]);
+    let mut returned = at_reversal;
+    for (slot, d) in returned.iter_mut().zip(dry) {
+        *slot |= d;
+    }
     let histories = [
         state(wet, thresholds, total),
         state(dry, thresholds, total),
