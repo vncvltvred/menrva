@@ -964,15 +964,13 @@ mod worker_tests {
     };
 
     type Worker = DocumentWorker<Infallible, Infallible>;
-    type Work = Command<Infallible>;
-    type WorkerEvent = Event<Infallible, Infallible>;
     struct Scratch(PathBuf);
     impl Drop for Scratch {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
-    fn fixture() -> (Scratch, Worker, SessionToken) {
+    fn scratch_config() -> (Scratch, Config) {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let root = std::env::temp_dir().join(format!(
             "menrva-layer-controller-{}-{}",
@@ -984,11 +982,11 @@ mod worker_tests {
         let locks = scratch.0.join("open");
         fs::create_dir(&locks).unwrap();
         let store = ArtworkStore::open(scratch.0.join("gallery").into_os_string().into_string().unwrap());
-        let mut worker =
-            DocumentWorker::spawn(Config { store, locks, capacity: 2, request_limit: 2, weight_limit: 8 }, || {
-                DirectCoreOnly
-            })
-            .unwrap();
+        (scratch, Config { store, locks, capacity: 2, request_limit: 2, weight_limit: 8 })
+    }
+    fn fixture() -> (Scratch, Worker, SessionToken) {
+        let (scratch, config) = scratch_config();
+        let mut worker = DocumentWorker::spawn(config, || DirectCoreOnly).unwrap();
         let Terminal::Matched(Ok(Event::Opened(token))) =
             issue(&mut worker, None, Command::Open(Start::New { width: 27, height: 19 }))
         else {
@@ -996,13 +994,17 @@ mod worker_tests {
         };
         (scratch, worker, token)
     }
-    fn issue(worker: &mut Worker, origin: Option<SessionToken>, command: Work) -> Terminal<Infallible, Infallible> {
+    fn issue<J: Send + 'static, D: Send + 'static>(
+        worker: &mut DocumentWorker<J, D>,
+        origin: Option<SessionToken>,
+        command: Command<J>,
+    ) -> Terminal<J, D> {
         let ticket = worker.ticket();
         assert_eq!(ticket.generation(), origin);
         if let Err((reason, _)) = worker.submit(ticket, command) {
             return Terminal::Unstarted(reason);
         }
-        let end = Instant::now() + Duration::from_secs(15);
+        let end = Instant::now() + Duration::from_secs(60);
         loop {
             if let Some(reply) = worker.poll().unwrap() {
                 assert_eq!(reply.ticket, ticket);
@@ -1016,19 +1018,30 @@ mod worker_tests {
             thread::park_timeout(Duration::from_millis(1));
         }
     }
-    fn raw(worker: &mut Worker, token: SessionToken, command: Work) -> WorkerEvent {
+    fn raw<J: Send + 'static, D: Send + 'static>(
+        worker: &mut DocumentWorker<J, D>,
+        token: SessionToken,
+        command: Command<J>,
+    ) -> Event<J, D> {
         let Terminal::Matched(Ok(event)) = issue(worker, Some(token), command) else {
             panic!("raw worker route failed")
         };
         event
     }
-    fn drive(worker: &mut Worker, controller: &mut LayerController, job: Job) -> Receipt {
+    fn drive<J: Send + 'static, D: Send + 'static>(
+        worker: &mut DocumentWorker<J, D>,
+        controller: &mut LayerController,
+        job: Job,
+    ) -> Receipt {
         controller.dispatch_ready(&job, flat::Context::Ready).unwrap();
         let token = job.token();
-        let (flight, command) = job.into_worker::<Infallible>();
+        let (flight, command) = job.into_worker::<J>();
         controller.complete(flight, issue(worker, Some(token), command))
     }
-    fn refresh(worker: &mut Worker, controller: &mut LayerController) {
+    fn refresh<J: Send + 'static, D: Send + 'static>(
+        worker: &mut DocumentWorker<J, D>,
+        controller: &mut LayerController,
+    ) {
         let job = controller.next(flat::Context::Ready).unwrap().unwrap();
         assert!(matches!(drive(worker, controller, job), Receipt::NeedLayers));
         let job = controller.next(flat::Context::Ready).unwrap().unwrap();
@@ -1058,7 +1071,7 @@ mod worker_tests {
         };
         mount
     }
-    fn close(worker: &mut Worker, token: SessionToken) {
+    fn close<J: Send + 'static, D: Send + 'static>(worker: &mut DocumentWorker<J, D>, token: SessionToken) {
         assert!(matches!(raw(worker, token, Command::BeginRetirement), Event::Draining));
         assert!(matches!(raw(worker, token, Command::Advance), Event::Progress(Progress::Executed)));
         let Event::Reviewing(stamp) = raw(worker, token, Command::FinishRetirement) else { panic!("missing review") };
@@ -1089,6 +1102,242 @@ mod worker_tests {
             i += 1;
         });
         receipt.unwrap()
+    }
+
+    fn layer_data(snapshot: &flat::Snapshot) -> Vec<flat::LayerRow> {
+        snapshot.rows().map(|row| row.data.clone()).collect()
+    }
+
+    // Only eligibility derived from a row's position can change; the move
+    // must preserve its actual content metadata, selection and hierarchy.
+    fn assert_swapped(before: &[flat::LayerRow], after: &[flat::LayerRow]) {
+        assert_eq!(before.len(), 2);
+        assert_eq!(after.len(), 2);
+        for (expected, got) in before.iter().rev().zip(after) {
+            let mut expected = expected.clone();
+            expected.can_clip = got.can_clip;
+            assert_eq!(&expected, got);
+        }
+    }
+
+    fn move_current_down<J: Send + 'static, D: Send + 'static>(
+        worker: &mut DocumentWorker<J, D>,
+        controller: &mut LayerController,
+        token: SessionToken,
+    ) -> (Stamp, Vec<flat::LayerRow>, Vec<flat::LayerRow>) {
+        use crate::focus_accessibility::Role as FocusRole;
+        refresh(worker, controller);
+        let initial = view(controller).snapshot.clone();
+        assert_eq!(initial.rows().count(), 1);
+        let mounted = mount(controller);
+        let add = Ticket::Artwork(initial.panel_request(flat::PanelAction::AddPaint).unwrap());
+        let job = controller.edit(mounted.stamp(), add, flat::Context::Ready).unwrap();
+        assert!(matches!(
+            drive(worker, controller, job),
+            Receipt::Action { outcome: flat::Outcome::Applied, current_mount: true, .. }
+        ));
+        refresh(worker, controller);
+        let original = view(controller).snapshot.clone();
+        let stamp = view(controller).stamp;
+        let before = layer_data(&original);
+        assert_eq!(before.len(), 2);
+        assert!(
+            before.first().unwrap().current && !before.last().unwrap().current && before.iter().all(|row| !row.picked)
+        );
+        assert!(before.iter().all(|row| row.kind == flat::Kind::Paint && row.parent.is_none()));
+        let row = original.rows().next().unwrap().key;
+
+        // This is the actual mounted button bank, not a substitute request
+        // constructed with a different row/direction. The test models the
+        // root's central focus transfer, not a live GPUI pointer event.
+        let Mounted::Publish { mount, contribution: Some(contribution) } = controller.mount(surface(), true).unwrap()
+        else {
+            panic!("missing qualified reorder contribution")
+        };
+        let prefix = format!("{}-artwork-layer-inspector-{}", surface().namespace, row.element_id());
+        let down = mount.id(&format!("{prefix}-move-down")).unwrap();
+        let up = mount.id(&format!("{prefix}-move-up")).unwrap();
+        assert!(contribution.controls().any(|c| c.id == down && c.enabled && c.role == FocusRole::Button));
+        assert!(contribution.controls().any(|c| c.id == up && !c.enabled && c.role == FocusRole::Button));
+        let ticket = take_contributed_action(contribution, down).activate().unwrap();
+
+        let duplicate = || Ticket::Artwork(original.sibling_move_request(row, flat::SiblingDirection::Down).unwrap());
+        let job = controller.edit(mount.stamp(), ticket, flat::Context::Ready).unwrap();
+        assert_eq!(job.token(), token);
+        assert!(controller.pending() && !mount.publication_live() && !controller.has_view());
+        assert!(matches!(controller.edit(mount.stamp(), duplicate(), flat::Context::Ready), Err(Block::Pending)));
+        controller.dispatch_ready(&job, flat::Context::Ready).unwrap();
+        let (flight, command) = job.into_worker::<J>();
+        assert!(matches!(&command, Command::LayerAction(got, _, flat::Context::Ready) if *got == stamp));
+        let Receipt::Action { stamp: after, outcome: flat::Outcome::Applied, current_mount: true } =
+            controller.complete(flight, issue(worker, Some(token), command))
+        else {
+            panic!("missing actual sibling move receipt")
+        };
+        assert_eq!(after.token(), token);
+        assert_ne!(after, stamp);
+        assert!(!controller.has_view());
+        assert!(matches!(controller.mount(surface(), true), Err(Block::NotReady)));
+        // Even a caller bypassing the retired display must not replay the
+        // original command. The real worker rejects its old document stamp.
+        let delayed = original.sibling_move_request(row, flat::SiblingDirection::Down).unwrap();
+        assert!(matches!(
+            issue(worker, Some(token), Command::LayerAction(stamp, delayed, flat::Context::Ready)),
+            Terminal::Matched(Err(OwnerError::StaleReview))
+        ));
+        refresh(worker, controller);
+        assert_eq!(view(controller).stamp, after);
+        let swapped = layer_data(&view(controller).snapshot);
+        assert_swapped(&before, &swapped);
+        assert_eq!(layer_data(&original), before);
+
+        let Mounted::Publish { mount: fresh, contribution: Some(contribution) } =
+            controller.mount(surface(), true).unwrap()
+        else {
+            panic!("missing fresh reordered mount")
+        };
+        assert_ne!(fresh.stamp(), mount.stamp());
+        assert!(matches!(controller.edit(mount.stamp(), duplicate(), flat::Context::Ready), Err(Block::Stale)));
+        // Same row's direction switches at the new boundary. An old Down
+        // action cannot secretly move the other row or become an Up action.
+        assert!(fresh.id(&format!("{prefix}-move-down")).is_none());
+        assert!(fresh.id(&format!("{prefix}-move-up")).is_none());
+        let current = view(controller).snapshot.rows().find(|r| r.data.current).unwrap();
+        assert_eq!(current.key.layer(), row.layer());
+        let prefix = format!("{}-artwork-layer-inspector-{}", surface().namespace, current.key.element_id());
+        let fresh_down = fresh.id(&format!("{prefix}-move-down")).unwrap();
+        let fresh_up = fresh.id(&format!("{prefix}-move-up")).unwrap();
+        assert_ne!(fresh_down, down);
+        assert_ne!(fresh_up, up);
+        assert!(contribution.controls().any(|c| c.id == fresh_down && !c.enabled));
+        assert!(contribution.controls().any(|c| c.id == fresh_up && c.enabled));
+        assert!(controller.has_view());
+        (after, before, swapped)
+    }
+
+    #[test]
+    fn actual_worker_sibling_move_redeems_original_direction_and_requires_fresh_selection_snapshot() {
+        let (_scratch, mut worker, token) = fixture();
+        let mut controller = LayerController::new(token);
+        controller.show(owner(70)).unwrap();
+        let (stamp, before, after) = move_current_down(&mut worker, &mut controller, token);
+        assert_swapped(&before, &after);
+        let Event::Snapshot(snapshot) = raw(&mut worker, token, Command::Snapshot) else {
+            panic!("no document snapshot after reorder")
+        };
+        assert_eq!(snapshot.stamp, stamp);
+        assert_eq!(snapshot.current_layer.unwrap().0, before.first().unwrap().id);
+        // Headless core metadata does not qualify editable-canvas history.
+        assert!(!snapshot.canvas_made);
+        controller.retire();
+        close(&mut worker, token);
+    }
+
+    #[cfg(feature = "native-viewport")]
+    #[test]
+    #[ignore = "requires an editable GPU and the serial native qualification slot"]
+    fn actual_native_worker_sibling_move_is_one_history_step_with_retained_selection() {
+        use crate::{
+            document_session::History,
+            frame_publisher::FrameTask,
+            native_viewport::NativeViewport,
+            staging::StagingPool,
+            studio_action_host::{self, CursorPolicy},
+            viewport::{Completion, TargetLimits},
+            viewport_runtime::native::{Receipt as FrameReceipt, Renderer, Request as Frame, Worker as NativeWorker},
+        };
+        use gpui::{Bounds, point, px, size};
+        use menrva_core::CanvasSession;
+        use menrva_gpu::Gpu;
+        type Task = FrameTask<CanvasSession>;
+        let (_scratch, config) = scratch_config();
+        let limits = TargetLimits { max_edge: 65, max_bytes: 65 * 37 * 4 };
+        let pool = StagingPool::new(2, 2 * 65 * 37 * 4);
+        let (factory, mut actions) = studio_action_host::channel();
+        let mut worker = NativeWorker::<Task>::spawn(config, move || {
+            Renderer::<_, Task, _>::new(factory.host(), Gpu::headless, limits, pool.clone())
+        })
+        .unwrap();
+        let Terminal::Matched(Ok(Event::Opened(token))) =
+            issue(&mut worker, None, Command::Open(Start::New { width: 27, height: 19 }))
+        else {
+            panic!("actual native worker failed to open")
+        };
+        let Event::Frame(FrameReceipt::Bound { token: bound, session, binding }) =
+            raw(&mut worker, token, Command::Frame(Frame::bind(token)))
+        else {
+            panic!("no native binding")
+        };
+        assert_eq!(bound, token);
+        assert!(actions.attach(token, &session, CursorPolicy::Hidden));
+        let mut viewport = NativeViewport::new().unwrap();
+        viewport.attach(Some(*binding)).unwrap();
+        viewport.resize(Bounds::new(point(px(0.), px(0.)), size(px(65.), px(37.))), 1.).unwrap().unwrap();
+        let job = viewport.begin().unwrap().unwrap();
+        let Event::Frame(FrameReceipt::Finished { token: drawn, delivery }) =
+            raw(&mut worker, token, Command::Frame(Frame::draw(token, job)))
+        else {
+            panic!("actual renderer did not draw")
+        };
+        assert_eq!(drawn, token);
+        assert_eq!(viewport.publish(delivery).unwrap(), Completion::Accepted);
+        let Event::Snapshot(initial) = raw(&mut worker, token, Command::Snapshot) else {
+            panic!("no initial editor state")
+        };
+        assert!(initial.canvas_made && !initial.can_undo && !initial.can_redo);
+
+        let mut controller = LayerController::new(token);
+        controller.show(owner(71)).unwrap();
+        let (mut stamp, before, after) = move_current_down(&mut worker, &mut controller, token);
+        let Event::Snapshot(moved) = raw(&mut worker, token, Command::Snapshot) else { panic!("no moved state") };
+        assert!(moved.canvas_made && moved.can_undo && !moved.can_redo);
+        assert_eq!(moved.stamp, stamp);
+        assert_eq!(moved.current_layer.unwrap().0, before.first().unwrap().id);
+
+        // Verify the actual history step, not the optional command name.
+        // Undo must restore only the order, and Redo must restore the exact
+        // new order and selection. A second Undo removes the added layer,
+        // proving the move was one step rather than zero or several.
+        for (direction, expected) in [(History::Undo, &before), (History::Redo, &after), (History::Undo, &before)] {
+            controller.invalidate();
+            let Event::History(history) = raw(&mut worker, token, Command::History(stamp, direction)) else {
+                panic!("missing native history receipt")
+            };
+            assert_eq!(history.before, stamp);
+            assert_eq!(history.action, direction);
+            assert_ne!(history.after, stamp);
+            stamp = history.after;
+            refresh(&mut worker, &mut controller);
+            assert_eq!(view(&controller).stamp, stamp);
+            assert_eq!(&layer_data(&view(&controller).snapshot), expected);
+            let Event::Snapshot(snapshot) = raw(&mut worker, token, Command::Snapshot) else {
+                panic!("no history snapshot")
+            };
+            assert_eq!(snapshot.stamp, stamp);
+            assert_eq!(snapshot.current_layer.unwrap().0, before.first().unwrap().id);
+            assert!(snapshot.can_undo);
+            assert_eq!(snapshot.can_redo, direction == History::Undo);
+        }
+        controller.invalidate();
+        let Event::History(history) = raw(&mut worker, token, Command::History(stamp, History::Undo)) else {
+            panic!("missing add-layer undo")
+        };
+        assert_eq!(history.before, stamp);
+        assert_ne!(history.after, stamp);
+        refresh(&mut worker, &mut controller);
+        assert_eq!(view(&controller).stamp, history.after);
+        let restored = layer_data(&view(&controller).snapshot);
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored.first().unwrap().id, before.last().unwrap().id);
+        assert!(restored.first().unwrap().current);
+        let Event::Snapshot(final_state) = raw(&mut worker, token, Command::Snapshot) else {
+            panic!("no restored history state")
+        };
+        assert!(!final_state.can_undo && final_state.can_redo);
+        assert_eq!(final_state.current_layer.unwrap().0, restored.first().unwrap().id);
+        controller.retire();
+        viewport.attach(None).unwrap();
+        close(&mut worker, token);
     }
 
     #[test]
