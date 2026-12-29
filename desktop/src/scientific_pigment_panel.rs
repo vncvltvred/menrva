@@ -2449,6 +2449,7 @@ mod tests {
 
     #[test]
     fn native_spectral_pigment_subnormal_weighted_mixture_exact_coefficients_receipts_and_copy() {
+        use std::fmt::Write as _;
         let ctx = Context::default();
         crate::look::install_fonts_now(&ctx);
         let mut p = PigmentPanel::default();

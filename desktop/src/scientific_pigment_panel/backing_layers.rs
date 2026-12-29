@@ -565,7 +565,6 @@ fn plot(ui: &mut Ui, study: &Study) {
 mod tests {
     use super::*;
     use egui::{Context, Event, Modifiers, OutputCommand, PointerButton, Pos2, RawInput};
-    use std::fmt::Write as _;
     fn frame(
         ctx: &Context,
         p: &mut LayerPanel,
