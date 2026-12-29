@@ -778,6 +778,53 @@ impl Studio {
         cx.notify();
     }
 
+    fn footer(&self, status: Status, width: f32, window: &Window) -> AnyElement {
+        #[cfg(all(feature = "native-viewport", unix))]
+        let seconds = self.worker_seconds;
+        #[cfg(not(all(feature = "native-viewport", unix)))]
+        let seconds = None;
+        let compact = width < 660.0 * (f32::from(window.rem_size()) / 16.0).max(1.0);
+        let feedback = self.feedback.text();
+        let text = studio_shell::StatusText::new(status, seconds, feedback, self.message, compact);
+        let tokens = self.settings.theme.tokens();
+        let colours = menrva_gpui_experiment::studio_theme::native::workspace_colours(tokens);
+        // Keep the existing body partition. A tall line starts at the top of
+        // the scrollable region, and long details never wrap out of sight.
+        let mut line = div().flex().flex_shrink_0().min_h(px(FOOTER - 1.0)).items_center().gap_2().px_2();
+        if !text.leading.is_empty() {
+            line = line.child(div().flex_shrink_0().child(text.leading));
+        }
+        if let Some(feedback) = controls::feedback(self.feedback, colours) {
+            line = line.child(div().flex_shrink_0().child(feedback));
+        }
+        if !text.trailing.is_empty() {
+            line = line.child(div().flex_shrink_0().child(text.trailing));
+        }
+        // A new alert starts at its leading edge. Elapsed ticks alone never
+        // reset the user's scroll position.
+        let id = format!("studio-status-{}-{}-{:?}", status.label(), seconds.is_some(), self.feedback);
+        div()
+            .id(id)
+            .accessibility_id("studio-status")
+            .role(if matches!(status, Status::Fatal(_)) { Role::Alert } else { Role::Status })
+            .w_full()
+            .min_w_0()
+            .h(px(FOOTER))
+            .flex_shrink_0()
+            .flex()
+            .items_start()
+            .whitespace_nowrap()
+            .overflow_scroll()
+            .text_xs()
+            .text_color(rgb(tokens.text(TextRole::Secondary).hex()))
+            .border_t_1()
+            .border_color(rgb(tokens.edge(EdgeRole::Decorative).hex()))
+            .aria_label(status.label())
+            .aria_description(text.description)
+            .child(line)
+            .into_any_element()
+    }
+
     fn header(&mut self, width: f32, geometry: ControlGeometry, cx: &Context<Self>) -> AnyElement {
         // One horizontal list keeps every button reachable when the title
         // alone fills the window. Decorations and disabled tools still occupy
@@ -915,7 +962,7 @@ impl Studio {
                 Slot::Canvas => SlotContent::Available(self.viewport(cx)),
                 Slot::ToolsRail => match self.panel_view(Panel::Tools, cx) {
                     Some(view) => SlotContent::Available(view),
-                    None => SlotContent::Unavailable("Offline"),
+                    None => SlotContent::Unavailable("Not yet\nready"),
                 },
                 Slot::Dock(target) => SlotContent::Available(self.destination(target.panel, cx)),
             })
@@ -1017,34 +1064,7 @@ impl Render for Studio {
             }
             Scope::Workspace => {
                 let title = self.header(width, geometry, cx);
-                let mut footer = div()
-                    .id("studio-status")
-                    .role(if matches!(status, Status::Fatal(_)) { Role::Alert } else { Role::Status })
-                    .h(px(FOOTER))
-                    .flex_shrink_0()
-                    .px_3()
-                    .flex()
-                    .gap_3()
-                    .items_center()
-                    .text_xs()
-                    .text_color(rgb(self.settings.theme.tokens().text(TextRole::Secondary).hex()))
-                    .border_t_1()
-                    .border_color(rgb(self.settings.theme.tokens().edge(EdgeRole::Decorative).hex()))
-                    .aria_label(status.label())
-                    .aria_description(status.detail())
-                    .child(status.label());
-                #[cfg(all(feature = "native-viewport", unix))]
-                if let Some(seconds) = self.worker_seconds {
-                    let waiting = format!("Waiting for worker · {seconds}s");
-                    footer = footer.aria_description(format!("{} {waiting}", status.detail())).child(waiting);
-                }
-                let colours =
-                    menrva_gpui_experiment::studio_theme::native::workspace_colours(self.settings.theme.tokens());
-                if let Some(feedback) = controls::feedback(self.feedback, colours) {
-                    footer = footer.child(feedback);
-                } else if width >= 660. {
-                    footer = footer.child(self.message.unwrap_or(status.detail()));
-                }
+                let footer = self.footer(status, width, window);
                 let body = if self.nav.feature == Some(Panel::Settings) {
                     self.settings_view(settings_rows, cx)
                 } else if let Some(panel) = self.nav.feature {

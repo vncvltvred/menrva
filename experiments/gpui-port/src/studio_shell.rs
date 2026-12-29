@@ -228,6 +228,51 @@ impl Status {
     }
 }
 
+/// The native feedback element sits between these two runs. Keep all
+/// details in the semantic description, even when one line needs scrolling.
+pub struct StatusText {
+    pub leading: String,
+    pub trailing: String,
+    pub description: String,
+}
+
+impl StatusText {
+    pub fn new(
+        status: Status,
+        seconds: Option<u64>,
+        feedback: Option<&str>,
+        message: Option<&str>,
+        compact: bool,
+    ) -> Self {
+        let mut leading = Vec::new();
+        let mut trailing = Vec::new();
+        let mut details = vec![status.detail().to_owned()];
+        let urgent = matches!(status, Status::Fatal(_) | Status::Unavailable(_) | Status::Blocked(_));
+        if urgent {
+            leading.push(status.label().to_owned());
+        }
+        if let Some(seconds) = seconds {
+            let wait = format!("Waiting for worker · {seconds}s");
+            leading.push(if compact { format!("Worker · {seconds}s") } else { wait.clone() });
+            details.push(wait);
+        }
+        if let Some(feedback) = feedback {
+            details.push(feedback.to_owned());
+        }
+        if !urgent {
+            trailing.push(status.label());
+        }
+        if let Some(message) = message {
+            details.push(message.to_owned());
+            trailing.push(message);
+        }
+        if urgent || (!compact && feedback.is_none() && message.is_none()) {
+            trailing.push(status.detail());
+        }
+        Self { leading: leading.join(" · "), trailing: trailing.join(" · "), description: details.join(" ") }
+    }
+}
+
 /// Admission state for the one native input host. Never infer pen provenance from GPUI mouse events.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Admission {
@@ -426,6 +471,37 @@ mod tests {
         );
         nav.reset_transient();
         assert_eq!(workspace_intent(choice, workspace, Some(modal), nav.chooser, available), None);
+    }
+
+    #[test]
+    fn narrow_status_prioritizes_stop_wait_and_settings_without_dropping_details() {
+        use menrva_gpui_experiment::workspace_controls::PreferenceFeedback;
+        for feedback in [
+            PreferenceFeedback::Blocked,
+            PreferenceFeedback::NotSaved,
+            PreferenceFeedback::DurabilityUnconfirmed,
+            PreferenceFeedback::RestoredFallback,
+        ] {
+            let text = StatusText::new(
+                Status::Fatal("Renderer failed"),
+                Some(42),
+                feedback.text(),
+                Some("Import refused"),
+                true,
+            );
+            assert_eq!(text.leading, "Canvas stopped · Worker · 42s");
+            for detail in
+                ["Renderer failed", "Waiting for worker · 42s", feedback.text().unwrap_or_default(), "Import refused"]
+            {
+                assert!(!detail.is_empty() && text.description.contains(detail));
+            }
+            let connected = StatusText::new(Status::Connected, None, feedback.text(), None, true);
+            assert!(connected.leading.is_empty());
+            assert_eq!(connected.trailing, Status::Connected.label());
+        }
+        let wait = StatusText::new(Status::Closing, Some(12), None, None, true);
+        assert_eq!(wait.leading, "Worker · 12s");
+        assert_eq!(wait.trailing, "Closing artwork");
     }
 
     #[test]
