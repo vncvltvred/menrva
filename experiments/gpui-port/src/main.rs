@@ -19,7 +19,7 @@ use menrva_gpui_experiment::{
     native_focus::{self as focus, HostIntent, KeyPolicy, NativeFocus},
     panel_chrome::{PanelNotice, native::notice},
     platform_services::{Services, lifecycle::intercept_close},
-    studio_theme::{EdgeRole, SurfaceRole, TextRole},
+    studio_theme::{ChromeMetrics, EdgeRole, SurfaceRole, TextRole},
     studio_toolbar::ToolbarRow,
     workspace_controls::{
         Availability, Choice, ControlGeometry, ControlIntent, PreferenceFeedback, native as controls, placement_label,
@@ -50,6 +50,8 @@ pub struct Studio {
     header_scroll: focus::DirectListReveal,
     header_content: studio_shell::HeaderContent,
     inspector_scroll: focus::DirectListReveal,
+    #[cfg(all(feature = "native-viewport", unix))]
+    launch_scroll: focus::DirectListReveal,
     message: Option<&'static str>,
     services: Services,
     feedback: PreferenceFeedback,
@@ -118,6 +120,8 @@ impl Studio {
             header_scroll: focus::DirectListReveal::default(),
             header_content: studio_shell::HeaderContent::default(),
             inspector_scroll: focus::DirectListReveal::default(),
+            #[cfg(all(feature = "native-viewport", unix))]
+            launch_scroll: focus::DirectListReveal::default(),
             message: None,
             services: Services::new(window),
             feedback,
@@ -204,6 +208,8 @@ impl Studio {
         self.settings_scroll.unmount();
         self.header_scroll.unmount();
         self.inspector_scroll.unmount();
+        #[cfg(all(feature = "native-viewport", unix))]
+        self.launch_scroll.unmount();
     }
 
     fn deactivate(&mut self) {
@@ -404,7 +410,10 @@ impl Studio {
         cx: &Context<Self>,
     ) -> AnyElement {
         let Some(binding) = self.focus.binding(id) else { return div().into_any_element() };
+        let target = px(ChromeMetrics::STANDARD.target_min as f32);
         let mut base = div()
+            .min_w(target)
+            .min_h(target)
             .flex()
             .items_center()
             .flex_shrink_0()
@@ -589,7 +598,7 @@ impl Studio {
         Status::Disconnected
     }
 
-    fn viewport(&self, _cx: &Context<Self>) -> AnyElement {
+    fn viewport(&mut self, _cx: &Context<Self>) -> AnyElement {
         let status = self.status();
         let area = div().size_full().min_h_0().min_w_0().overflow_hidden().bg(rgb(self
             .settings
@@ -655,26 +664,38 @@ impl Studio {
         }
         #[cfg(all(feature = "native-viewport", unix))]
         if status == Status::Disconnected {
-            let mut home = area
+            let mut items = vec![(None, div().flex_shrink_0().text_xl().child("Start in Studio").into_any_element())];
+            for label in [
+                "New and Import create a session in a private folder you choose.",
+                "Compatible imports may omit private oil data and undo history.",
+                "Gallery is read only. Painting and saving are unavailable.",
+            ] {
+                items.push((None, div().flex_shrink_0().text_sm().child(label).into_any_element()));
+            }
+            for action in studio_shell::launch::Action::ALL {
+                let control = action.control(self.owner);
+                items.push((Some(control.id), self.button(control.id, control.label, None, None, _cx)));
+            }
+            if let Some(message) = self.message {
+                items.push((
+                    None,
+                    div().id("launch-feedback").role(Role::Status).flex_shrink_0().child(message).into_any_element(),
+                ));
+            }
+            let (roster, elements): (Vec<_>, Vec<_>) = items.into_iter().unzip();
+            let handle =
+                self.launch_scroll.mounted(&self.focus, &roster, [self.layout_generation, self.geometry_generation]);
+            return area
                 .id("studio-launch")
-                .overflow_y_scroll()
+                .overflow_scroll()
+                .track_scroll(&handle)
                 .flex()
                 .flex_col()
                 .items_center()
                 .gap_2()
                 .p_3()
-                .child(div().text_xl().child("Start in Studio"))
-                .child(div().text_sm().child("New and Import create a session in a private folder you choose."))
-                .child(div().text_sm().child("Compatible imports may omit private oil data and undo history."))
-                .child(div().text_sm().child("Gallery is read only. Painting and saving are unavailable."));
-            for action in studio_shell::launch::Action::ALL {
-                let control = action.control(self.owner);
-                home = home.child(self.button(control.id, control.label, None, None, _cx));
-            }
-            if let Some(message) = self.message {
-                home = home.child(div().id("launch-feedback").role(Role::Status).child(message));
-            }
-            return home.into_any_element();
+                .children(elements)
+                .into_any_element();
         }
         area.flex()
             .flex_col()
@@ -946,6 +967,10 @@ impl Render for Studio {
         if self.focus.scope() != Scope::Workspace {
             self.unmount_lists();
         } else {
+            #[cfg(all(feature = "native-viewport", unix))]
+            if self.nav.page() != Page::Work || status != Status::Disconnected {
+                self.launch_scroll.unmount();
+            }
             if self.nav.feature != Some(Panel::Settings) {
                 self.settings_scroll.unmount();
             }
