@@ -417,8 +417,8 @@ impl Studio {
             .py_1()
             .child(text.into());
         if binding.handle.is_some() {
-            let edge = self.settings.theme.tokens().edge(EdgeRole::Decorative).hex();
-            base = base.cursor_pointer().hover(move |style| style.bg(rgb(edge)));
+            let hover = self.settings.theme.tokens().hover_surface(selected == Some(true)).hex();
+            base = base.cursor_pointer().hover(move |style| style.bg(rgb(hover)));
         } else {
             base = base.text_color(rgb(self.settings.theme.tokens().text(TextRole::Disabled).hex()));
         }
