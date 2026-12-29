@@ -33,3 +33,5 @@ pub mod panel_chrome;
 pub mod shortcut_binding;
 
 pub mod frame_publisher;
+
+pub mod model_layers_panel;
