@@ -2,6 +2,8 @@
 pub mod admission;
 #[cfg(feature = "core-adapter")]
 pub mod artwork;
+#[cfg(feature = "core-adapter")]
+pub mod clipboard_worker;
 pub mod exit;
 #[cfg(feature = "core-adapter")]
 pub mod host_bridge;
