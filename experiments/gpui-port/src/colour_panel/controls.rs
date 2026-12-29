@@ -118,7 +118,8 @@ pub struct Inspector {
     pending: bool,
     status: Option<String>,
     group: Option<Group>,
-    library_page: usize,
+    // None follows the verified tool preset. Some(0) is an explicit visit to the first set.
+    library_page: Option<usize>,
     texture_page: usize,
     scroll: ScrollHandle,
 }
@@ -137,7 +138,7 @@ impl Inspector {
             pending: false,
             status: None,
             group: None,
-            library_page: 0,
+            library_page: None,
             texture_page: 0,
             scroll: ScrollHandle::new(),
         }
@@ -158,7 +159,7 @@ impl Inspector {
         }
         if std::mem::discriminant(&self.pane) != std::mem::discriminant(&pane) {
             self.group = None;
-            self.library_page = 0;
+            self.library_page = None;
             self.texture_page = 0;
         }
         self.pane = pane;
@@ -197,7 +198,7 @@ impl Inspector {
                 }
                 _ => self.status = Some("Paste one short Munsell notation.".into()),
             },
-            Action::LibraryPage(page) => self.library_page = *page,
+            Action::LibraryPage(page) => self.library_page = Some(*page),
             Action::Textures(page) => self.texture_page = *page,
             Action::Send(intent) => self.send(intent.clone()),
         }

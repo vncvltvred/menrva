@@ -1,12 +1,13 @@
 use super::*;
 use crate::brush_panel::{BrushPanel, OILS, TextureRole, WetBristle, WetPigment, WetSettings};
-use menrva_core::BrushSetInfo;
+use menrva_core::{BrushInfo, BrushSetInfo};
 use std::sync::Arc;
 
 /// Assemble off the paint path. Retain the library Arc until its owner changes.
 pub struct BrushReadout {
     panel: BrushPanel,
     sets: Arc<[BrushSetInfo]>,
+    selected: Option<(usize, usize)>,
     studio_name: Option<String>,
     shape: Vec<String>,
     grain: Vec<String>,
@@ -20,18 +21,48 @@ impl BrushReadout {
             (Vec::new(), Vec::new())
         };
         // Resolve once from the detached edition. Studio may still own A after the tool switches to C.
-        let studio_name = panel.studio.as_ref().and_then(|s| studio_brush_name(&sets, s.brush_id)).map(str::to_owned);
-        Self { panel: panel.clone(), sets, studio_name, shape, grain }
+        let selected = selected_preset(&sets, &panel.current);
+        let studio_name = panel.studio.as_ref().and_then(|s| unique_brush_name(&sets, s.brush_id)).map(str::to_owned);
+        Self { panel: panel.clone(), sets, selected, studio_name, shape, grain }
     }
 }
 
-fn studio_brush_name(sets: &[BrushSetInfo], id: u64) -> Option<&str> {
+fn unique_brush_name(sets: &[BrushSetInfo], id: u64) -> Option<&str> {
     if id == 0 {
         return None;
     }
     let mut matches = sets.iter().flat_map(|set| &set.brushes).filter(|brush| brush.id == id);
     let name = matches.next()?.name.as_str();
     (matches.next().is_none() && !name.trim().is_empty()).then_some(name)
+}
+
+// The tool and library are separate reads. Only mark an unambiguous match in this edition.
+// A set's remembered choice can belong to a different tool.
+fn selected_preset(sets: &[BrushSetInfo], current: &BrushInfo) -> Option<(usize, usize)> {
+    let page = usize::try_from(current.set).ok()?;
+    let row = usize::try_from(current.index).ok()?;
+    let set = sets.get(page)?;
+    if set.id == 0 || set.brushes.get(row)? != current {
+        return None;
+    }
+    unique_brush_name(sets, current.id)?;
+    Some((page, row))
+}
+
+fn shown_page(browsed: Option<usize>, selected: Option<(usize, usize)>, count: usize) -> Option<usize> {
+    browsed
+        .filter(|&p| p < count)
+        .or_else(|| selected.map(|(p, _)| p).filter(|&p| p < count))
+        .or_else(|| (count > 0).then_some(0))
+}
+
+fn tool_heading(current: &BrushInfo, selected_set: Option<&BrushSetInfo>) -> String {
+    let name = if current.name.trim().is_empty() { "Name unavailable" } else { &current.name };
+    let id = if current.id == 0 { String::new() } else { format!(" · ID {}", current.id) };
+    match selected_set {
+        Some(set) => format!("Selected tool brush · {name}{id}\nSet · {}", set.name),
+        None => format!("Tool brush · {name}{id}\nLibrary match unavailable"),
+    }
 }
 
 fn owner_heading(id: &'static str, text: String) -> Stateful<Div> {
@@ -63,8 +94,9 @@ impl Inspector {
 
     pub(super) fn brush(&self, v: &BrushReadout, cx: &Buttons<'_, '_, Self>) -> (Div, Div) {
         let p = &v.panel;
+        let selected_set = v.selected.and_then(|(page, _)| v.sets.get(page));
         let mut body = stack()
-            .child(owner_heading("brush-selected-tool", format!("Selected tool brush · {}", p.current.name)))
+            .child(owner_heading("brush-selected-tool", tool_heading(&p.current, selected_set)))
             .child(self.note(format!("{:?} · nominal diameter {:.1} canvas px", p.tool, p.diameter)))
             .child(self.note("Size uses a nonlinear scale. Actual stroke width can vary."));
         if p.oil.is_some() || p.wet.is_some() {
@@ -196,10 +228,9 @@ impl Inspector {
     }
 
     fn library(&self, v: &BrushReadout, cx: &Buttons<'_, '_, Self>) -> Div {
-        if v.sets.is_empty() {
-            return self.note("The brush library is unavailable.");
-        }
-        let page = self.library_page.min(v.sets.len() - 1);
+        let Some(page) = shown_page(self.library_page, v.selected, v.sets.len()) else {
+            return stack().child(owner_heading("brush-browsed-set", "The brush library is unavailable.".into()));
+        };
         let Some(set) = v.sets.get(page) else { return self.note("Brush set unavailable.") };
         let mut nav = row();
         if page > 0 {
@@ -208,13 +239,20 @@ impl Inspector {
         if page + 1 < v.sets.len() {
             nav = nav.child(self.button("library-next", "Next set", Action::LibraryPage(page + 1), cx));
         }
-        let mut list = stack().child(nav).child(self.note(set.name.clone()));
-        for brush in &set.brushes {
+        let title = format!("Browsing · {} · set {} of {}", set.name, page + 1, v.sets.len());
+        let mut list = stack().child(nav).child(owner_heading("brush-browsed-set", title));
+        for (index, brush) in set.brushes.iter().enumerate() {
             if brush.id == 0 {
-                list = list.child(self.note(format!("{} · inactive", brush.name)));
+                let text = format!("{} · inactive", brush.name);
+                list = list.child(
+                    self.note(text.clone())
+                        .id(format!("brush-inactive-{page}-{index}"))
+                        .role(Role::Label)
+                        .aria_label(text),
+                );
                 continue;
             }
-            let selected = brush.id == v.panel.current.id;
+            let selected = v.selected == Some((page, index));
             list = list.child(self.brush_choice(
                 format!("brush-{}", brush.id),
                 "Brush",
@@ -330,7 +368,7 @@ impl Inspector {
 
 #[cfg(test)]
 mod brush_identity_tests {
-    use super::{BrushSetInfo, studio_brush_name};
+    use super::{BrushSetInfo, selected_preset, shown_page, tool_heading, unique_brush_name};
     use menrva_core::BrushInfo;
 
     fn library(id: u64, name: &str) -> BrushSetInfo {
@@ -344,26 +382,67 @@ mod brush_identity_tests {
     }
 
     #[test]
+    fn opening_follows_the_tool_even_with_duplicate_names_and_other_remembered_choices() {
+        let current = BrushInfo { set: 1, index: 1, id: 27, name: "Ink".into() };
+        let mut second = library(22, "Ink");
+        second.name = "Drawing".into();
+        second.id = 9;
+        second.brushes = vec![BrushInfo { set: 1, index: 0, id: 22, name: "Ink".into() }, current.clone()];
+        let sets = [library(17, "Ink"), second];
+        let selected = selected_preset(&sets, &current);
+        assert_eq!(selected, Some((1, 1)));
+        assert_eq!(shown_page(None, selected, sets.len()), Some(1));
+        assert_eq!(shown_page(Some(0), selected, sets.len()), Some(0));
+        assert_eq!(shown_page(Some(2), selected, sets.len()), Some(1));
+        assert_eq!(selected_preset(&sets, &current), selected);
+        let heading = tool_heading(&current, selected.and_then(|(page, _)| sets.get(page)));
+        assert_eq!(heading, "Selected tool brush · Ink · ID 27\nSet · Drawing");
+    }
+
+    #[test]
+    fn conflicting_or_inactive_editions_cannot_claim_selection() {
+        let current = BrushInfo { set: 0, index: 0, id: 17, name: "A".into() };
+        let mut inactive = library(17, "A");
+        inactive.id = 0;
+        for sets in [
+            vec![],
+            vec![inactive],
+            vec![library(27, "A")],
+            vec![library(17, "Renamed")],
+            vec![library(17, "A"), library(17, "B")],
+            vec![library(27, "B"), library(17, "A")],
+        ] {
+            assert_eq!(selected_preset(&sets, &current), None);
+        }
+        let missing = BrushInfo { id: 0, ..current.clone() };
+        assert_eq!(selected_preset(&[library(0, "A")], &missing), None);
+        assert_eq!(tool_heading(&missing, None), "Tool brush · A\nLibrary match unavailable");
+        assert_eq!(tool_heading(&current, None), "Tool brush · A · ID 17\nLibrary match unavailable");
+        assert_eq!(shown_page(None, None, 0), None);
+        assert_eq!(shown_page(None, None, 2), Some(0));
+    }
+
+    #[test]
     fn studio_follows_its_own_id_across_selection_rename_and_reorder() {
         let mut brushes = library(17, "A");
-        assert_eq!(studio_brush_name(&[brushes.clone()], 17), Some("A"));
+        assert_eq!(unique_brush_name(&[brushes.clone()], 17), Some("A"));
         brushes.brushes.insert(0, BrushInfo { set: 0, index: 0, id: 27, name: "C".into() });
         if let Some(a) = brushes.brushes.get_mut(1) {
             a.name = "Renamed A".into();
             a.index = 1;
         }
         let sets = [brushes];
-        assert_eq!(studio_brush_name(&sets, 17), Some("Renamed A"));
-        assert_eq!(studio_brush_name(&sets, 27), Some("C"));
+        assert_eq!(unique_brush_name(&sets, 17), Some("Renamed A"));
+        assert_eq!(unique_brush_name(&sets, 27), Some("C"));
     }
 
     #[test]
     fn missing_inactive_blank_or_ambiguous_studio_names_stay_unavailable() {
-        assert_eq!(studio_brush_name(&[], 17), None);
-        assert_eq!(studio_brush_name(&[library(0, "Unused")], 0), None);
-        assert_eq!(studio_brush_name(&[library(27, "C")], 17), None);
-        assert_eq!(studio_brush_name(&[library(17, "  ")], 17), None);
-        assert_eq!(studio_brush_name(&[library(17, "A"), library(17, "B")], 17), None);
+        assert_eq!(unique_brush_name(&[], 17), None);
+        assert_eq!(unique_brush_name(&[library(0, "Unused")], 0), None);
+        assert_eq!(unique_brush_name(&[library(27, "C")], 17), None);
+        assert_eq!(unique_brush_name(&[library(17, "  ")], 17), None);
+        assert_eq!(unique_brush_name(&[library(17, "A"), library(17, "B")], 17), None);
     }
 }
 
@@ -372,7 +451,9 @@ mod brush_identity_tests {
 fn owner_headings_are_named_inert_labels_across_renames() {
     use gpui::accesskit::{Action as AccessibleAction, Node};
     for (id, name) in [
-        ("brush-selected-tool", "Selected tool brush · C"),
+        ("brush-selected-tool", "Selected tool brush · C · ID 27\nSet · Drawing"),
+        ("brush-selected-tool", "Tool brush · A\nLibrary match unavailable"),
+        ("brush-browsed-set", "Browsing · Ink · set 1 of 2"),
         ("brush-studio-owner", "Studio brush · A · ID 17"),
         ("brush-studio-owner", "Studio brush · Renamed A · ID 17"),
         ("brush-studio-owner", "Studio brush · Name unavailable · ID 17"),
