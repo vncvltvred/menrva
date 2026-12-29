@@ -699,7 +699,7 @@ pub mod launch {
         pub fn control(self, owner: OwnerEpoch) -> Control {
             let (control, label) = match self {
                 Self::New => (80, "New 1024 × 768…"),
-                Self::Open => (81, "Open .procraft…"),
+                Self::Open => (81, "Import a .procraft copy…"),
                 Self::Browse => (82, "Browse Gallery · read only…"),
             };
             button(FocusId { owner, control }, Scope::Workspace, label, control as u32)
@@ -758,6 +758,16 @@ pub mod launch {
             num::NonZeroU64,
             os::unix::fs::{DirBuilderExt, symlink},
         };
+
+        #[test]
+        fn import_and_gallery_have_distinct_accessible_labels() {
+            let owner = OwnerEpoch(NonZeroU64::MIN);
+            let import = Action::Open.control(owner);
+            let gallery = Action::Browse.control(owner);
+            assert_ne!(import.id, gallery.id);
+            assert_eq!(import.label, "Import a .procraft copy…");
+            assert_eq!(gallery.label, "Browse Gallery · read only…");
+        }
 
         #[test]
         fn launch_requires_the_current_workspace_and_no_session() {

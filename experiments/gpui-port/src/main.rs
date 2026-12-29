@@ -630,8 +630,9 @@ impl Studio {
                 .gap_2()
                 .p_3()
                 .child(div().text_xl().child("Start in Studio"))
-                .child(div().text_sm().child("New and Open create a session in a private folder you choose."))
-                .child(div().text_sm().child("Documents are unsaved. Painting and saving are unavailable."));
+                .child(div().text_sm().child("New and Import create a session in a private folder you choose."))
+                .child(div().text_sm().child("Compatible imports may omit private oil data and undo history."))
+                .child(div().text_sm().child("Gallery is read only. Painting and saving are unavailable."));
             for action in studio_shell::launch::Action::ALL {
                 let control = action.control(self.owner);
                 home = home.child(self.button(control.id, control.label, None, None, _cx));
