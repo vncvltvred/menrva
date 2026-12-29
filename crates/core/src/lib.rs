@@ -1093,8 +1093,10 @@ pub(crate) struct State {
     library: Vec<brush_library::LibrarySet>,
     pub(crate) libraries: brush_libraries::Libraries,
     shipped: Arc<Vec<BrushSet>>,
-    /// When the library is empty (never, but never panic).
-    fallback: Brush,
+    /// When the library is empty (never, but never panic). A single cold
+    /// fallback for the session; boxed so constructing and moving State
+    /// does not carry another brush by value on small platform stacks.
+    fallback: Box<Brush>,
     /// The brush each tool uses: (set, brush) in the library.
     paint_brush: (usize, usize),
     erase_brush: (usize, usize),
@@ -1450,7 +1452,9 @@ pub(crate) struct State {
     liquify_kept: Option<liquify_steps::Kept>,
     liquify_set_aside: bool,
     /// The brush studio is open on this (set, brush), and the brush as it opened.
-    studio: Option<((usize, usize), Brush)>,
+    /// Own the snapshot only while a studio is open; even an empty inline
+    /// brush slot costs a brush's worth of space as State moves on the stack.
+    studio: Option<((usize, usize), Box<Brush>)>,
     /// It shows a dual brush's second, not its first.
     studio_second: bool,
     /// The adjustment is painted on (Pencil); cloning, from where, and by how far once it starts.
@@ -1827,7 +1831,7 @@ impl State {
 
     fn brush(&self, tool: ToolKind) -> &Brush {
         let (set, index) = self.brush_ref(tool);
-        self.library.get(set).and_then(|s| s.brushes.get(index)).unwrap_or(&self.fallback)
+        self.library.get(set).and_then(|s| s.brushes.get(index)).unwrap_or(self.fallback.as_ref())
     }
 
     /// The brush a stroke of `tool` on `layer` uses, its style, and its diameter at the size
@@ -4176,7 +4180,7 @@ impl CanvasSession {
             library: shelf,
             libraries: brush_libraries::Libraries::default(),
             shipped,
-            fallback: Brush::round_pen(),
+            fallback: Box::new(Brush::round_pen()),
             paint_brush,
             erase_brush,
             smudge_brush,

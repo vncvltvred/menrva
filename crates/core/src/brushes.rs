@@ -1488,7 +1488,11 @@ impl CanvasSession {
             if st.gpu.is_none() {
                 return Err(Error::PreviewUnavailable);
             }
-            (st.brush_display_name(*at).unwrap_or_else(|| current.name.clone()), original.clone(), current.clone())
+            (
+                st.brush_display_name(*at).unwrap_or_else(|| current.name.clone()),
+                original.as_ref().clone(),
+                current.clone(),
+            )
         };
         let a = stroke_lab::trace(original.clone(), scenario, diameter, stroke_lab::SEED)?;
         let b = stroke_lab::trace(current.clone(), scenario, diameter, stroke_lab::SEED)?;

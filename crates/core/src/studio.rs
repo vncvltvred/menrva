@@ -553,7 +553,7 @@ impl CanvasSession {
             {
                 brush.reset_point = Some(ResetPoint::of(brush, now()));
             }
-            st.studio = Some((at, st.brush(st.tool).clone()));
+            st.studio = Some((at, Box::new(st.brush(st.tool).clone())));
             st.studio_second = false;
         }
         self.shared.desk_seen(st);
@@ -580,7 +580,7 @@ impl CanvasSession {
         if brush.reset_point.is_none() {
             brush.reset_point = Some(ResetPoint::of(brush, now()));
         }
-        st.studio = Some((at, brush.clone()));
+        st.studio = Some((at, Box::new(brush.clone())));
         st.studio_second = false;
         self.shared.desk_seen(st);
         st.brush_info(at)
@@ -1233,7 +1233,7 @@ impl CanvasSession {
         }
         let Some((_, before)) = st.studio.take() else { return false };
         st.studio_second = false;
-        keep_studio_thumbnail(target, before);
+        keep_studio_thumbnail(target, *before);
         let changed = st.uncombine_brush(at);
         self.shared.desk_seen(st);
         changed
@@ -1249,11 +1249,11 @@ impl CanvasSession {
         let Some(((set, index), before)) = closed else { return };
         let Some(brush) = st.library.get_mut(set).and_then(|s| s.brushes.get_mut(index)) else { return };
         if keep {
-            keep_studio_thumbnail(brush, before);
+            keep_studio_thumbnail(brush, *before);
         } else {
             // a reset point made meanwhile stays
             let reset = brush.reset_point.take();
-            *brush = Brush { reset_point: reset, ..before };
+            *brush = Brush { reset_point: reset, ..*before };
         }
     }
 }
