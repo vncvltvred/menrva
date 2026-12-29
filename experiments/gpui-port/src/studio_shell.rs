@@ -360,6 +360,10 @@ impl Gate {
     pub fn can_detach(&self) -> bool {
         self.pending.is_none() && !self.resuming
     }
+
+    pub fn can_restore(&self) -> bool {
+        self.closing && self.can_detach() && self.failure.is_none()
+    }
 }
 
 #[cfg(test)]
@@ -551,6 +555,24 @@ mod tests {
         assert!(!gate.can_paint());
         publisher.set_geometry(Some(bounds()?)).map_err(|_| "fresh")?;
         assert!(publisher.begin().map_err(|_| "resume")?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn a_fatal_view_can_finish_close_review_but_cannot_restore_pixels() -> Check {
+        let mut gate = Gate::default();
+        assert!(!gate.can_restore());
+        gate.measured(Ok(Some(bounds()?)));
+        assert!(gate.painted());
+        assert!(gate.invalidate());
+        assert!(!gate.start_close() && !gate.can_restore());
+        assert!(gate.resumed() && gate.can_restore());
+        gate.stop("Device lost");
+        assert!(gate.can_detach() && !gate.can_restore());
+        gate.resume_editing();
+        assert_eq!(gate.status(), Status::Fatal("Device lost"));
+        assert!(gate.start_close() && !gate.can_restore());
+        assert!(!gate.can_paint());
         Ok(())
     }
 

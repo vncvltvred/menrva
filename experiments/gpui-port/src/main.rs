@@ -2453,6 +2453,16 @@ pub mod native {
                 if let Some(link) = &mut connection {
                     link.prompt = None;
                     link.permission = None;
+                    // No live consumer remains. Revoke the renderer witness
+                    // before retaining the owner for a separate decision.
+                    // In particular, do not manufacture a frame completion.
+                    if link.session.is_some() {
+                        link.dirty = false;
+                        link.bounds = None;
+                        if let Err(error) = link.view.attach(None) {
+                            eprintln!("Menrva GPUI lost viewport detach failed: {error:?}");
+                        }
+                    }
                 }
                 self.services.cancel();
                 self.lost = Some(Box::new(Lost {
@@ -3404,6 +3414,36 @@ pub mod native {
                 Ok(())
             }
 
+            // Revalidate both before asking the worker to restore and
+            // after its reply. A weak session may outlive a fatal viewport.
+            fn restoring<'s>(
+                s: &'s mut Studio,
+                stamp: Stamp,
+                session: &Weak<CanvasSession>,
+            ) -> ResultOf<Option<&'s mut Connection>> {
+                let link = s
+                    .canvas
+                    .as_mut()
+                    .filter(|l| {
+                        l.token == stamp.token()
+                            && l.retired
+                            && l.gate.closing()
+                            && l.gate.can_detach()
+                            && l.review.is_some_and(|(review, _)| review == stamp)
+                            && l.permission.is_none()
+                            && l.prompt.is_none()
+                            && l.session.as_ref().is_some_and(|old| old.ptr_eq(session))
+                    })
+                    .ok_or(Protocol("Expired viewport restore"))?;
+                if !link.gate.can_restore() {
+                    // The old presentation was detached at precommit. Keep
+                    // it detached and let the next review start from scratch.
+                    link.retired = false;
+                    return Ok(None);
+                }
+                Ok(Some(link))
+            }
+
             async fn resume(&mut self, port: &RefCell<Port>, stamp: Stamp) -> ResultOf<SessionToken> {
                 let previous = stamp.token();
                 let Event::Resumed { next, source } = self.issue(Some(previous), Work::Resume(stamp)).await? else {
@@ -3412,7 +3452,9 @@ pub mod native {
                 if previous == next || self.worker.ticket().generation() != Some(next) {
                     return Err(Protocol("Invalid resume token"));
                 }
-                if let Some(retired) = self.retired.take() {
+                if let Some(retired) = self.retired.take()
+                    && self.update(|s, _, _| Self::restoring(s, stamp, &source).map(|link| link.is_some()))??
+                {
                     let restored = self.issue(Some(next), Work::Frame(retired.restore(next))).await?;
                     let Event::Frame(Receipt::Bound { token, session, binding }) = restored else {
                         return Err(Protocol("Viewport restore failed"));
@@ -3421,19 +3463,9 @@ pub mod native {
                         return Err(Protocol("Foreign viewport restore"));
                     }
                     self.update(move |s, _, _| {
-                        let link = s
-                            .canvas
-                            .as_mut()
-                            .filter(|l| {
-                                l.token == previous
-                                    && l.retired
-                                    && l.gate.closing()
-                                    && l.gate.can_detach()
-                                    && l.review.is_some_and(|(review, _)| review == stamp)
-                                    && l.permission.is_none()
-                                    && l.session.as_ref().is_some_and(|old| old.ptr_eq(&session))
-                            })
-                            .ok_or(Protocol("Expired viewport restore"))?;
+                        let Some(link) = Self::restoring(s, stamp, &session)? else {
+                            return Ok(());
+                        };
                         link.view.attach(Some(*binding)).map_err(|_| Protocol("Cannot restore the viewport"))?;
                         link.retired = false;
                         Ok::<_, Fault>(())
