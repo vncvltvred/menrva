@@ -1222,6 +1222,50 @@ mod settings_tests {
 
     #[cfg(unix)]
     #[test]
+    fn save_theme_follows_its_identity_when_the_previous_index_changes_meaning()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::registry::DirectRevealState;
+        use std::{fs, os::unix::fs::DirBuilderExt};
+        let folder = std::env::temp_dir().canonicalize()?.join(format!(
+            "gpui-reveal-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&folder)?;
+        let (mut model, mut shell, _) = Workspace::restore(Some(load(&folder)));
+        shell.layout = Layout::LayersComposite;
+        let owner = OwnerEpoch(NonZeroU64::MIN);
+        let wide = model.plan(shell, STAMP, 1600., 900.).ok_or("wide")?;
+        assert!(model.apply(Edit::Theme(Theme::NeutralLight), &wide));
+        let rows = model.rows(owner, &wide);
+        let theme = rows.iter().find(|r| r.edit == Edit::Save(Field::Theme)).ok_or("save theme")?.control.id;
+        let roster = |rows: &[Row]| rows.iter().map(|r| Some(r.control.id)).collect::<Vec<_>>();
+        let mut state = DirectRevealState::default();
+        let first = state.update(&roster(&rows), Some(theme), [2, 3]).item.ok_or("wide focus")?;
+        let narrow = model.plan(shell, ResizeStamp { geometry: 4, ..STAMP }, 700., 900.).ok_or("narrow")?;
+        let rows = model.rows(owner, &narrow);
+        let changed = state.update(&roster(&rows), Some(theme), [2, 4]);
+        assert!(changed.replace_handle);
+        assert_eq!(rows.get(changed.item.ok_or("narrow focus")?).map(|r| r.control.id), Some(theme));
+        assert!(rows.get(first).is_none());
+        let target =
+            wide.slots().iter().find_map(|s| if let Slot::Dock(t) = s.slot { Some(t) } else { None }).ok_or("dock")?;
+        assert!(model.apply(Edit::Resize(target, Step::Shrink), &wide));
+        let resized =
+            model.plan(shell, ResizeStamp { layout: 3, geometry: 5, ..STAMP }, 1600., 900.).ok_or("resized")?;
+        let rows = model.rows(owner, &resized);
+        assert_ne!(rows.get(first).ok_or("stale slot")?.control.id, theme);
+        let next = state.update(&roster(&rows), Some(theme), [3, 5]);
+        assert!(next.replace_handle);
+        assert_eq!(rows.get(next.item.ok_or("resized focus")?).map(|r| r.control.id), Some(theme));
+        assert_eq!(state.update(&roster(&rows), Some(theme), [3, 5]).item, None);
+        assert!(state.unmount());
+        fs::remove_dir(folder)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn explicit_fields_survive_reload_and_malformed_files_are_not_repaired() -> Result<(), Box<dyn std::error::Error>> {
         use std::{fs, os::unix::fs::DirBuilderExt};
         let folder = std::env::temp_dir().canonicalize()?.join(format!(

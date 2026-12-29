@@ -38,7 +38,7 @@ pub struct Studio {
     nav: Navigation,
     settings: Workspace,
     save: Option<gpui::Task<()>>,
-    settings_scroll: ScrollHandle,
+    settings_scroll: focus::DirectListReveal,
     layout_generation: u64,
     geometry_generation: u64,
     focus: NativeFocus,
@@ -104,7 +104,7 @@ impl Studio {
             nav: Navigation::new(layout),
             settings,
             save: None,
-            settings_scroll: ScrollHandle::new(),
+            settings_scroll: focus::DirectListReveal::default(),
             layout_generation: 1,
             geometry_generation: 1,
             focus: NativeFocus::new(window, cx),
@@ -197,6 +197,7 @@ impl Studio {
     }
 
     fn deactivate(&mut self) {
+        self.settings_scroll.unmount();
         #[cfg(feature = "native-viewport")]
         self.search.interrupt();
         #[cfg(feature = "native-viewport")]
@@ -291,13 +292,6 @@ impl Studio {
             HostIntent::FocusChanged(id) => {
                 if let Some(owner) = modal {
                     focus::reveal_workspace_focus(&self.focus, owner, &mut self.nav.chooser, &self.scroll);
-                } else if self.nav.feature == Some(Panel::Settings) {
-                    if let Some(plan) = self.dock_plan(window)
-                        && let Some(index) =
-                            self.settings.rows(self.owner, &plan).iter().position(|r| Some(r.control.id) == id)
-                    {
-                        self.settings_scroll.scroll_to_item(index);
-                    }
                 } else if let Some(index) = self.tools.iter().position(|t| Some(tool_id(self.owner, t.action)) == id) {
                     self.tool_scroll.scroll_to_item(index);
                 }
@@ -719,7 +713,12 @@ impl Studio {
         cx.notify();
     }
 
-    fn settings_view(&self, plan: &DockPlan, cx: &Context<Self>) -> AnyElement {
+    fn settings_view(&mut self, rows: Vec<settings::Row>, cx: &Context<Self>) -> AnyElement {
+        // Direct GPUI children include disabled rows. Resolve focus against
+        // this render's exact list, never an index queued by the key event.
+        let roster: Vec<_> = rows.iter().map(|r| Some(r.control.id)).collect();
+        let handle =
+            self.settings_scroll.mounted(&self.focus, &roster, [self.layout_generation, self.geometry_generation]);
         let label = if self.save.is_some() {
             "Saving preferences…"
         } else if self.settings.can_save() {
@@ -739,8 +738,8 @@ impl Studio {
             .gap_2()
             .p_3()
             .overflow_y_scroll()
-            .track_scroll(&self.settings_scroll);
-        for row in self.settings.rows(self.owner, plan) {
+            .track_scroll(&handle);
+        for row in rows {
             let text = if row.selected == Some(true) {
                 format!("{} · Current", row.control.label)
             } else {
@@ -787,6 +786,7 @@ impl Render for Studio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(all(feature = "native-viewport", unix))]
         if self.selecting.is_some() {
+            self.settings_scroll.unmount();
             return div()
                 .id("studio-picker")
                 .size_full()
@@ -812,9 +812,9 @@ impl Render for Studio {
         let mut entries = self
             .nav
             .controls(self.owner, self.focus.scope(), plan, live, &self.tools, |panel| self.availability(panel));
-        if self.nav.feature == Some(Panel::Settings) {
-            entries.extend(self.settings.rows(self.owner, &dock).into_iter().map(|r| r.control));
-        }
+        let settings_rows =
+            if self.nav.feature == Some(Panel::Settings) { self.settings.rows(self.owner, &dock) } else { Vec::new() };
+        entries.extend(settings_rows.iter().map(|r| r.control.clone()));
         #[cfg(all(feature = "native-viewport", unix))]
         if status == Status::Disconnected && self.nav.feature.is_none() {
             entries.extend(studio_shell::launch::Action::ALL.map(|action| action.control(self.owner)));
@@ -834,6 +834,9 @@ impl Render for Studio {
         if !installed {
             self.deactivate();
             return div().id("focus-error").role(Role::Alert).child("Studio focus unavailable").into_any_element();
+        }
+        if self.focus.scope() != Scope::Workspace || self.nav.feature != Some(Panel::Settings) {
+            self.settings_scroll.unmount();
         }
         self.focus.sync_after_render(Self::access, window, cx);
         if before != self.focus.focused()
@@ -945,7 +948,7 @@ impl Render for Studio {
                     footer = footer.child(self.message.unwrap_or(status.detail()));
                 }
                 let body = if self.nav.feature == Some(Panel::Settings) {
-                    self.settings_view(&dock, cx)
+                    self.settings_view(settings_rows, cx)
                 } else if let Some(panel) = self.nav.feature {
                     div().flex_1().min_h_0().child(self.destination(panel, cx)).into_any_element()
                 } else {
