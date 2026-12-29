@@ -6613,6 +6613,7 @@ impl Canvas {
         self.trace = None;
         // made again as the canvas is next shown zoomed out
         self.copies.let_go();
+        self.kept_view.let_go();
     }
 
     /// Lets go of what its strokes' work grew past `most` bytes a buffer (the lists of tiles the
@@ -22619,11 +22620,11 @@ impl Uploads {
     /// for, or else a new one.
     fn take(&self, device: &wgpu::Device, size: u64) -> wgpu::Buffer {
         let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
-        kept.retain(|(_, state)| state.load(Ordering::Acquire) != UPLOAD_FAILED);
         let fits = |kept: &[(wgpu::Buffer, Arc<AtomicU8>)]| {
             kept.iter().position(|(b, state)| b.size() >= size && state.load(Ordering::Acquire) == UPLOAD_READY)
         };
         let _ = crate::poll(device, wgpu::PollType::Poll);
+        kept.retain(|(_, state)| state.load(Ordering::Acquire) != UPLOAD_FAILED);
         let mut found = fits(&kept);
         // (where nothing is to be waited for, another is made while it can be kept with the rest)
         let another = crate::sent::waits_none()
@@ -22632,6 +22633,7 @@ impl Uploads {
             // one on its way back: waited for rather than another as big made
             self.waits.fetch_add(1, Ordering::Relaxed);
             let _ = crate::poll(device, wgpu::PollType::wait_indefinitely());
+            kept.retain(|(_, state)| state.load(Ordering::Acquire) != UPLOAD_FAILED);
             found = fits(&kept);
         }
         if let Some(i) = found {
@@ -22646,6 +22648,7 @@ impl Uploads {
     fn take_beside(&self, device: &wgpu::Device, size: u64) -> wgpu::Buffer {
         let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
         let _ = crate::poll(device, wgpu::PollType::Poll);
+        kept.retain(|(_, state)| state.load(Ordering::Acquire) != UPLOAD_FAILED);
         let ready = kept
             .iter()
             .enumerate()
@@ -27178,6 +27181,27 @@ mod tests {
         let now = least(&|| region_texels(STROKE_FORMAT, colour, &region));
         println!("4M pixels of a fill's region: {was:?} pixel by pixel, {now:?} now");
         assert!(now * 2 < was, "{now:?} against {was:?}");
+    }
+
+    #[test]
+    fn a_growing_fill_retires_failed_maps_and_keeps_pending_ones() {
+        let Ok(gpu) = Gpu::headless() else { return eprintln!("skipped: no GPU") };
+        let uploads = Uploads::default();
+        for state in [UPLOAD_FAILED, UPLOAD_WAITING, UPLOAD_READY] {
+            let buffer = Uploads::made(&gpu.device, 4096);
+            if state != UPLOAD_READY {
+                buffer.unmap();
+            }
+            uploads.kept.lock().unwrap().push((buffer, Arc::new(AtomicU8::new(state))));
+        }
+        let ready = uploads.take_beside(&gpu.device, 1024);
+        assert_eq!(ready.size(), 4096);
+        ready.unmap();
+        let kept = uploads.kept.lock().unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].1.load(Ordering::Acquire), UPLOAD_WAITING);
+        assert_eq!(uploads.waits.load(Ordering::Relaxed), 0);
+        assert_eq!(gpu.errors(), 0);
     }
 
     /// #644: a growing fill's upload, one every frame, never waits for the GPU with the canvas held:

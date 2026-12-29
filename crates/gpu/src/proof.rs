@@ -46,8 +46,22 @@ impl Mark {
     /// Whether `bytes`, the buffer from its start, hold the mark.
     pub(crate) fn found(self, bytes: &[u8]) -> bool {
         let at = usize::try_from(self.at).unwrap_or(usize::MAX);
-        let [a, b] = self.words.map(u32::to_le_bytes);
-        bytes.get(at..).and_then(|rest| rest.get(..MARK_BYTES as usize)).is_some_and(|m| m == [a, b].concat())
+        let expected = self.words.map(u32::to_le_bytes);
+        bytes.get(at..).is_some_and(|rest| rest.starts_with(expected.as_flattened()))
+    }
+}
+
+#[test]
+fn readback_mark_requires_both_words_at_the_exact_offset() {
+    let mark = Mark { at: 2, words: [0x0403_0201, 0x0807_0605] };
+    let bytes = [99, 99, 1, 2, 3, 4, 5, 6, 7, 8, 99];
+    assert!(mark.found(&bytes));
+    assert!(!mark.found(&bytes[..9]));
+    assert!(!Mark { at: u64::MAX, ..mark }.found(&bytes));
+    for i in 2..10 {
+        let mut wrong = bytes;
+        wrong[i] ^= 1;
+        assert!(!mark.found(&wrong));
     }
 }
 

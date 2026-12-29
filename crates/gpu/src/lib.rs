@@ -1298,6 +1298,7 @@ impl Gpu {
         if let Some(i) = best {
             return kept.swap_remove(i);
         }
+        drop(kept);
         self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("readback"),
             size,
@@ -1323,13 +1324,19 @@ impl Gpu {
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            self.readbacks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(buffer);
+            // Another warmer or a completed readback can fill the pool while we allocate.
+            let mut kept = self.readbacks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if kept.len() >= count && kept.iter().filter(|b| b.size() >= size).take(count).count() == count {
+                break;
+            }
+            kept.push(buffer);
         }
     }
 
     /// Lets go of the readback buffers kept for next time (see [`Gpu::readback_buffer`]).
     pub fn let_go_of_kept_buffers(&self) {
-        self.readbacks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        let retired = std::mem::take(&mut *self.readbacks.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        drop(retired);
     }
 
     /// Whether the device has been lost: nothing it held can be read back.
