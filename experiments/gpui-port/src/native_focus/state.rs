@@ -13,6 +13,15 @@ pub struct ActivationTicket {
     sequence: u64,
 }
 
+/// Continuation of one already-admitted local native event while its host
+/// FocusChanged notification runs. Not a command/activation receipt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LocalGuard {
+    id: FocusId,
+    stamp: EventStamp,
+    sequence: u64,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Route {
     Consume,
@@ -64,6 +73,7 @@ pub struct Registry<H> {
     suspended: bool,
     sequence: u64,
     ticket: Option<ActivationTicket>,
+    local: Option<LocalGuard>,
     initial_focus: Option<(OwnerEpoch, FocusId)>,
     // Track admitted logical presses to keep physical repeats/releases within
     // the same owner. GPUI's key is not a hardware scan code; the text and
@@ -81,6 +91,7 @@ impl<H> Default for Registry<H> {
             suspended: false,
             sequence: 0,
             ticket: None,
+            local: None,
             initial_focus: None,
             pressed: BTreeMap::new(),
         }
@@ -106,6 +117,19 @@ impl<H: Clone + Eq> Registry<H> {
 
     pub fn current(&self, stamp: EventStamp) -> bool {
         self.active && !self.suspended && self.stamp() == stamp
+    }
+
+    /// Immediately capture this event's local continuation, including IME
+    /// events whose logical key is empty or not kept in the bounded press map.
+    pub fn local_guard(&self, stamp: EventStamp, id: FocusId) -> Option<LocalGuard> {
+        self.local.filter(|guard| guard.id == id && guard.stamp == stamp && self.current_local(*guard))
+    }
+
+    /// A root local handler can run only while the exact admitted event and
+    /// its owner survive the intervening host callback. A cancellation may
+    /// keep both the FocusId and EventStamp unchanged.
+    pub fn current_local(&self, guard: LocalGuard) -> bool {
+        self.local == Some(guard) && self.current(guard.stamp) && self.focused() == Some(guard.id)
     }
 
     pub fn binding(&self, id: FocusId) -> Option<Binding<H>> {
@@ -171,6 +195,7 @@ impl<H: Clone + Eq> Registry<H> {
         self.controls = controls.into_iter().map(|c| (c.id, c)).collect();
         self.suspended = false;
         self.ticket = None;
+        self.local = None;
         if previous_target != self.focused() || previous_handle.as_ref() != self.focused_handle() {
             self.pressed.clear();
         }
@@ -193,6 +218,7 @@ impl<H: Clone + Eq> Registry<H> {
 
     pub fn cancel(&mut self) {
         self.ticket = None;
+        self.local = None;
         self.pressed.clear();
         self.model.cancel_activation();
     }
@@ -238,6 +264,7 @@ impl<H: Clone + Eq> Registry<H> {
         if before != self.focused() || origin == Origin::Pointer {
             self.pressed.clear();
             self.ticket = None;
+            self.local = None;
         }
         self.route(decision)
     }
@@ -288,6 +315,7 @@ impl<H: Clone + Eq> Registry<H> {
             return Route::Consume;
         }
         self.ticket = None;
+        self.local = None;
         let before = self.focused();
         if !event.held {
             self.pressed.remove(logical_key);
@@ -336,6 +364,7 @@ impl<H: Clone + Eq> Registry<H> {
             return Route::Consume;
         }
         self.ticket = None;
+        self.local = None;
         let pressed = self.pressed.remove(logical_key);
         let decision = self.model.key_up(key, modifiers);
         if key == Key::Other
@@ -343,7 +372,7 @@ impl<H: Clone + Eq> Registry<H> {
             && let Some((owner, PressRoute::Local)) = pressed
             && self.focused() == Some(owner)
         {
-            return Route::Owner(owner);
+            return self.route(Decision::Owner(owner));
         }
         self.route(decision)
     }
@@ -351,7 +380,12 @@ impl<H: Clone + Eq> Registry<H> {
     fn route(&mut self, decision: Decision) -> Route {
         match decision {
             Decision::Handled => Route::Consume,
-            Decision::Owner(id) => Route::Owner(id),
+            Decision::Owner(id) => {
+                let Some(sequence) = self.sequence.checked_add(1) else { return Route::Consume };
+                self.sequence = sequence;
+                self.local = Some(LocalGuard { id, stamp: self.stamp(), sequence });
+                Route::Owner(id)
+            }
             Decision::Focus(id) => Route::Focus(id),
             Decision::Dismiss(owner) => Route::Dismiss(owner),
             Decision::Shortcut(scope) => Route::Shortcut(scope),
@@ -649,5 +683,49 @@ mod tests {
         assert_eq!(registry.open_modal(stamp, MODAL, Some(APPLY)), Route::Focus(Some(APPLY)));
         assert_eq!(registry.key_down(registry.stamp(), Some(&102), "z", event, true), Route::Consume);
         assert_eq!(registry.key_down(registry.stamp(), Some(&202), "z", event, true), Route::Consume);
+    }
+
+    #[test]
+    fn host_lifecycle_cancellation_between_focus_and_activation_revokes_the_original_ticket() -> Result<(), &'static str>
+    {
+        let mut registry = registry();
+        assert_eq!(registry.request_focus(registry.stamp(), CANVAS, Origin::Pointer), Route::Focus(Some(CANVAS)));
+        let stamp = registry.stamp();
+        let Route::Activate(ticket) = registry.pointer_or_assistive(stamp, FIRST, Origin::Assistive) else {
+            return Err("expected activation ticket");
+        };
+        assert_eq!(registry.focused(), Some(FIRST));
+        // A FocusChanged host callback can retire the current publication
+        // without changing the displayed ID or advancing the native frame.
+        registry.cancel();
+        assert_eq!(registry.stamp(), stamp);
+        assert_eq!(registry.focused(), Some(FIRST));
+        assert_eq!(registry.redeem(ticket), None);
+        Ok(())
+    }
+
+    #[test]
+    fn host_focus_notification_cannot_forward_cancelled_or_replaced_local_event() -> Result<(), &'static str> {
+        let mut registry = registry();
+        assert_eq!(registry.open_modal(registry.stamp(), MODAL, Some(SEARCH)), Route::Focus(Some(SEARCH)));
+        let stamp = registry.stamp();
+        let target = registry.focused_handle().copied();
+        assert_eq!(registry.key_down(stamp, target.as_ref(), "x", down(Key::Other), true), Route::Owner(SEARCH));
+        let old = registry.local_guard(stamp, SEARCH).ok_or("local event not admitted")?;
+        assert!(registry.current_local(old));
+        registry.cancel(); // host callback, same FocusId and event stamp
+        assert!(registry.current(stamp));
+        assert_eq!(registry.focused(), Some(SEARCH));
+        assert!(!registry.current_local(old));
+        // Native IME events may have no logical key: keep the per-event
+        // guard, not an artificial pressed-key entry for an empty string.
+        let ime = KeyDown { composing: true, ..down(Key::Other) };
+        assert_eq!(registry.key_down(stamp, target.as_ref(), "", ime, true), Route::Owner(SEARCH));
+        let current = registry.local_guard(stamp, SEARCH).ok_or("IME event not admitted")?;
+        assert!(registry.current_local(current));
+        assert!(!registry.current_local(old));
+        assert_eq!(registry.open_modal(stamp, INNER, Some(CONFIRM)), Route::Focus(Some(CONFIRM)));
+        assert!(!registry.current_local(current));
+        Ok(())
     }
 }

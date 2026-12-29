@@ -254,17 +254,29 @@ fn deliver<T: 'static>(
     window: &mut Window,
     cx: &mut Context<T>,
 ) {
+    let event_stamp = access(view).stamp();
     access(view).sync_focus(window, cx);
-    let intent = match route {
-        Route::Activate(ticket) => access(view).redeem(ticket).map(HostIntent::Activate),
-        Route::Dismiss(owner) => Some(HostIntent::Dismiss(owner)),
-        Route::Shortcut(scope) => Some(HostIntent::Shortcut(scope)),
-        Route::Consume | Route::Owner(_) | Route::Focus(_) => None,
-    };
     let focused = access(view).focused();
     if previous != focused {
         dispatch(view, HostIntent::FocusChanged(focused), window, cx);
     }
+    // FocusChanged is a real host callback. It can retire a panel, cancel
+    // a press, change scope or reset the entire native owner. Do not turn
+    // the one-shot ticket into a bare FocusId before that lifecycle step.
+    let current = access(view).registry.current(event_stamp) && access(view).focused() == focused;
+    let intent = if current {
+        match route {
+            Route::Activate(ticket) => access(view).redeem(ticket).map(HostIntent::Activate),
+            Route::Dismiss(owner) => Some(HostIntent::Dismiss(owner)),
+            // A focus transfer may change document/command readiness after
+            // the host classified this shortcut. Require a fresh press rather
+            // than reusing the pre-transition policy on a new owner.
+            Route::Shortcut(scope) if previous == focused => Some(HostIntent::Shortcut(scope)),
+            Route::Consume | Route::Owner(_) | Route::Focus(_) | Route::Shortcut(_) => None,
+        }
+    } else {
+        None
+    };
     if let Some(intent) = intent {
         dispatch(view, intent, window, cx);
     }
@@ -290,13 +302,27 @@ pub fn capture_keys<T: 'static, E: gpui::InteractiveElement>(
         let was_visible = before.and_then(|id| access(view).binding(id)).is_some_and(|b| b.focus_visible);
         let route = access(view).key_down(stamp, event, input_policy, window, cx);
         if let Route::Owner(id) = route {
+            let Some(guard) = access(view).registry.local_guard(stamp, id) else {
+                stop(window, cx);
+                return;
+            };
             if access(view).binding(id).is_some_and(|b| b.focus_visible != was_visible) {
                 cx.notify();
             }
             if before != Some(id) {
                 down_dispatch(view, HostIntent::FocusChanged(Some(id)), window, cx);
             }
-            if local_key(view, id, event, window, cx) {
+            // FocusChanged may synchronously replace or cancel the local
+            // event, even when its semantic ID/frame is unchanged. Preserve
+            // legitimate native text/IME events without a logical key name.
+            if !access(view).registry.current_local(guard) {
+                stop(window, cx);
+                access(view).sync_focus(window, cx);
+                cx.notify();
+                return;
+            }
+            let handled = local_key(view, id, event, window, cx);
+            if handled || !access(view).registry.current_local(guard) {
                 stop(window, cx);
                 let focused = access(view).focused();
                 if focused != Some(id) {
