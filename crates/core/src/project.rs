@@ -695,6 +695,12 @@ struct ApartFromTool {
 }
 
 impl Saved {
+    // A failed attempt may have retargeted the layer cache (self.dir).
+    // Only a successful publication changes the owner of the pre-tool snapshot.
+    fn published_at(&self, dir: &Path) -> bool {
+        self.changed.as_ref().is_some_and(|(at, _, _)| at == dir)
+    }
+
     fn kept_at(&self, dir: &Path) -> Option<u64> {
         match &self.autosave_baseline {
             Some(AutosaveBaseline::Kept(at, edits)) if at == dir => Some(*edits),
@@ -1498,8 +1504,7 @@ impl CanvasSession {
             self.shared.nudge.saver_generation(saved.autosave);
             // Never seed a pre-tool durable receipt from an artwork that has no publication.
             // The pre-tool copy, if made while the first complete save waits, remains separate.
-            let same_dir = saved.changed.as_ref().is_some_and(|(at, _, _)| at == Path::new(&dir));
-            if !same_dir {
+            if !saved.published_at(Path::new(&dir)) {
                 saved.apart = None;
             } else if saved.apart.is_none() && self.edits() == kept {
                 saved.apart = self.shared.lock().apart_from_tool();
@@ -1703,7 +1708,10 @@ impl CanvasSession {
     fn save_before_tool(&self, saved: &mut Saved, dir: &str) -> Result<bool, MobileError> {
         let dir = Path::new(dir);
         let now = self.shared.lock().apart_from_tool();
-        let Some(now) = now.filter(|now| saved.apart.as_ref() != Some(now)) else { return Ok(false) };
+        let Some(now) = now else { return Ok(false) };
+        if saved.published_at(dir) && saved.apart.as_ref() == Some(&now) {
+            return Ok(false);
+        }
         let known = saved.known(dir);
         let mut ahead = LayersAhead::new(dir, saved);
         self.read_layers_ahead(&mut ahead, dir, &known)?;
@@ -7926,9 +7934,16 @@ mod first_save_retry_tests {
         for _ in 0..3 {
             frame();
         }
+        let other = store.new_folder(None);
         {
             let mut saved = s.shared.saving.lock().unwrap_or_else(PoisonError::into_inner);
             assert!(s.save_before_tool(&mut saved, &path).expect("first partial save"));
+            assert!(!s.save_before_tool(&mut saved, &path).unwrap(), "same target is already current");
+            assert!(s.save_before_tool(&mut saved, &other).unwrap(), "a different target still needs the snapshot");
+            assert!(Path::new(&other).join("artwork.json").is_file());
+            assert!(saved.kept_at(Path::new(&other)).is_none());
+            assert!(!s.save_before_tool(&mut saved, &other).unwrap());
+            assert!(s.save_before_tool(&mut saved, &path).unwrap(), "the last receipt now belongs to the other path");
             assert!(saved.kept_at(&dir).is_none());
         }
         assert!(dir.join("artwork.json").is_file());
