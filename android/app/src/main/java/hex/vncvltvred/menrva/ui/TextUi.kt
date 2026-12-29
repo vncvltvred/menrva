@@ -43,6 +43,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.CornerRadius
@@ -70,6 +71,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontFamily
@@ -155,12 +157,18 @@ fun BoxScope.TextEditor(vm: CanvasViewModel) {
     // how tall the window is, and how much of its foot the keyboard with the bar on it (or the
     // style sheet) covers: text under them is brought up into sight, also as lines are typed
     var tall by remember { mutableIntStateOf(0) }
+    var wide by remember { mutableIntStateOf(0) }
     var covered by remember { mutableIntStateOf(0) }
     val underBar = with(androidx.compose.ui.platform.LocalDensity.current) { Pc.BarHeight.toPx() }
     LaunchedEffect(tall, covered, info.text) {
         if (covered > 0 && tall > 0) vm.keepTextInSight(underBar, (tall - covered).toFloat())
     }
-    Box(Modifier.fillMaxSize().onSizeChanged { tall = it.height }.textTouches(touches, fingerDensity(), SIDE_REACH_DP))
+    Box(
+        Modifier.fillMaxSize().onSizeChanged {
+            tall = it.height
+            wide = it.width
+        }.textTouches(touches, fingerDensity(), SIDE_REACH_DP),
+    )
     TextBox(vm, info)
     // undo and redo are the app's, not the field's (a width change goes back a step at a time);
     // Ctrl+Y redoes too, as on the canvas
@@ -186,8 +194,15 @@ fun BoxScope.TextEditor(vm: CanvasViewModel) {
     val configuration = androidx.compose.ui.platform.LocalConfiguration.current
     val reachDp = with(androidx.compose.ui.platform.LocalDensity.current) { reach.toDp() }
     Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().onSizeChanged { covered = it.height }.padding(bottom = reachDp)) {
-        if (vm.textStyleOpen) TextStyleSheet(vm, info)
-        else if (textActionBarVisible(reach, configuration.keyboard, configuration.hardKeyboardHidden)) TextBar(vm)
+        if (vm.textStyleOpen) {
+            val room = with(androidx.compose.ui.platform.LocalDensity.current) {
+                if (tall > 0) (tall - reach).coerceAtLeast(1).toDp() else configuration.screenHeightDp.dp
+            }
+            val width = with(androidx.compose.ui.platform.LocalDensity.current) {
+                if (wide > 0) wide.toDp() else configuration.screenWidthDp.dp
+            }
+            TextStyleSheet(vm, info, width, room)
+        } else if (textActionBarVisible(reach, configuration.keyboard, configuration.hardKeyboardHidden)) TextBar(vm)
     }
 }
 
@@ -374,46 +389,55 @@ private fun TextBar(vm: CanvasViewModel) {
 
 /**
  * The style sheet in the keyboard's place: a bar (the keyboard back, cut, copy and paste, import
- * a font, Cancel, Done); then Typeface (fonts and styles, each name in its own face) or Design
- * (size, spacing, opacity, and the attributes), switched at the bottom.
+ * a font, Cancel, Done); then Typeface, Design, and Attributes. Compact by default; expanded
+ * on demand, with the editing session preserved.
  */
 @Composable
-private fun TextStyleSheet(vm: CanvasViewModel, info: TextInfo) {
+private fun TextStyleSheet(vm: CanvasViewModel, info: TextInfo, width: Dp, room: Dp) {
     var page by remember { mutableIntStateOf(0) }
-    val sheetWide = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp.dp >= WIDE_SHEET
+    var expanded by remember { mutableStateOf(false) }
+    val sheetWide = width >= WIDE_SHEET
+    val sheetHeight = textInspectorHeight(width.value, room.value, expanded).dp
     val importFont = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) vm.importFonts(uris)
     }
-    // wide, the cards end 33 above the bottom
+    // Compact by default; the expansion control never hides in the scrolling action strip.
     Column(
-        Modifier.fillMaxWidth().height(if (sheetWide) 521.dp else 561.dp).background(SheetFill)
+        Modifier.fillMaxWidth().height(sheetHeight).background(SheetFill)
             // a touch on the sheet between its controls stays in it: it doesn't end the editing
             .pointerInput(Unit) { awaitEachGesture { awaitFirstDown().consume() } },
     ) {
-        Row(Modifier.fillMaxWidth().height(62.dp).background(SheetBar).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().height(52.dp).background(SheetBar).padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             SheetIcon(PcIcons.Keyboard, tr("Keyboard"), Modifier.size(44.dp).clip(CircleShape).background(KeyboardDisc), 40.dp) { vm.textStyleOpen = false }
-            Spacer(Modifier.width(13.dp))
-            Row(Modifier.height(40.dp).clip(RoundedCornerShape(12.dp)).background(SheetCapsule)) {
-                SheetIcon(PcIcons.TextCut, tr("Cut"), Modifier.size(41.dp, 40.dp), 40.dp) { vm.copyText(cut = true) }
-                Spacer(Modifier.width(7.dp))
-                SheetIcon(PcIcons.TextCopy, tr("Copy"), Modifier.size(41.dp, 40.dp), 40.dp) { vm.copyText(cut = false) }
-                Spacer(Modifier.width(7.dp))
-                SheetIcon(PcIcons.TextPaste, tr("Paste"), Modifier.size(41.dp, 40.dp), 40.dp) { vm.pasteText() }
+            Row(
+                Modifier.weight(1f).kineticHorizontalScroll(rememberScrollState()).padding(horizontal = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(Modifier.height(40.dp).clip(RoundedCornerShape(12.dp)).background(SheetCapsule)) {
+                    SheetIcon(PcIcons.TextCut, tr("Cut"), Modifier.size(41.dp, 40.dp), 40.dp) { vm.copyText(cut = true) }
+                    Spacer(Modifier.width(7.dp))
+                    SheetIcon(PcIcons.TextCopy, tr("Copy"), Modifier.size(41.dp, 40.dp), 40.dp) { vm.copyText(cut = false) }
+                    Spacer(Modifier.width(7.dp))
+                    SheetIcon(PcIcons.TextPaste, tr("Paste"), Modifier.size(41.dp, 40.dp), 40.dp) { vm.pasteText() }
+                }
+                Spacer(Modifier.width(8.dp))
+                Row(Modifier.height(43.dp).clip(CircleShape).background(SheetCapsule), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        tr("Import"), color = CapsuleInk, fontSize = 15.sp,
+                        modifier = Modifier.clickable { importFont.launch(arrayOf("font/ttf", "font/otf", "font/sfnt", "font/collection", "application/font-sfnt", "application/x-font-ttf", "application/x-font-otf", "application/octet-stream")) }.padding(horizontal = 14.dp),
+                    )
+                }
             }
-            Spacer(Modifier.weight(1f))
-            Row(Modifier.height(43.dp).clip(CircleShape).background(SheetCapsule), verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    tr("Import"), color = CapsuleInk, fontSize = 15.sp,
-                    modifier = Modifier.clickable { importFont.launch(arrayOf("font/ttf", "font/otf", "font/sfnt", "font/collection", "application/font-sfnt", "application/x-font-ttf", "application/x-font-otf", "application/octet-stream")) }.padding(horizontal = 14.dp),
-                )
-                Text(tr("Cancel"), color = CapsuleInk, fontSize = 15.sp, modifier = Modifier.clickable { vm.cancelTextStyle() }.padding(horizontal = 14.dp))
-            }
-            Spacer(Modifier.width(13.dp))
+            SheetIcon(PcIcons.Cross, tr("Cancel"), Modifier.size(44.dp), 24.dp) { vm.cancelTextStyle() }
+            SheetIcon(
+                PcIcons.ChevronDown, if (expanded) tr("Collapse") else tr("Expand"),
+                Modifier.size(44.dp).rotate(if (expanded) 0f else 180f), 24.dp,
+            ) { expanded = !expanded }
             Box(Modifier.size(44.dp, 45.dp).clip(CircleShape).background(DoneBlue).clickable { vm.endText(true) }, contentAlignment = Alignment.Center) {
                 Icon(PcIcons.DoneTick, contentDescription = tr("Done"), tint = Color.White, modifier = Modifier.requiredSize(40.dp))
             }
         }
-        // wide (landscape), the four cards side by side; narrow, Typeface or Design, switched below
+        // Wide: all cards. Narrow: dedicated Typeface, Design and Attributes pages.
         BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
             val wide = maxWidth >= WIDE_SHEET
             Row(Modifier.fillMaxSize().padding(horizontal = 10.dp)) {
@@ -429,26 +453,26 @@ private fun TextStyleSheet(vm: CanvasViewModel, info: TextInfo) {
                     FontCard(vm, info, Modifier.weight(424.5f))
                     Spacer(Modifier.width(2.dp))
                     StyleCard(vm, info, Modifier.weight(297.5f))
+                } else if (page == 1) {
+                    DesignCard(vm, info, Modifier.fillMaxWidth())
                 } else {
-                    DesignCard(vm, info, Modifier.weight(584f))
-                    Spacer(Modifier.width(5.dp))
-                    AttributesCard(vm, info, Modifier.weight(135f), wide = false)
+                    AttributesCard(vm, info, Modifier.fillMaxWidth(), wide = maxWidth >= 340.dp)
                 }
             }
         }
-        if (sheetWide) Spacer(Modifier.height(33.dp))
-        // Typeface | Design, when the cards don't all fit
-        if (!sheetWide) Box(Modifier.fillMaxWidth().height(81.dp).background(SheetFill)) {
+        if (sheetWide) Spacer(Modifier.height(8.dp))
+        // The three flexible tabs never require a fixed phone-width segment.
+        if (!sheetWide) Box(Modifier.fillMaxWidth().height(45.dp).background(SheetFill)) {
             Row(
-                Modifier.align(Alignment.TopCenter).padding(top = 11.dp).height(34.dp).clip(CircleShape).background(SegmentTrack).padding(2.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                Modifier.align(Alignment.Center).padding(horizontal = 8.dp).fillMaxWidth().height(34.dp).clip(CircleShape).background(SegmentTrack).padding(2.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                for ((i, label) in listOf(tr("Typeface"), tr("Design")).withIndex()) {
+                for ((i, label) in listOf(tr("Typeface"), tr("Design"), tr("Attributes")).withIndex()) {
                     Box(
-                        Modifier.width(156.dp).height(30.dp).clip(CircleShape).background(if (i == page) Pc.Accent else Color.Transparent).clickable { page = i },
+                        Modifier.weight(1f).height(30.dp).clip(CircleShape).background(if (i == page) Pc.Accent else Color.Transparent).clickable { page = i },
                         contentAlignment = Alignment.Center,
                     ) {
-                        Text(label, color = if (i == page) Color.White else CapsuleInk, fontSize = 13.sp)
+                        Text(label, color = if (i == page) Color.White else CapsuleInk, fontSize = 13.sp, maxLines = 1)
                     }
                 }
             }

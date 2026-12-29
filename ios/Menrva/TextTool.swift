@@ -39,12 +39,18 @@ private let sideReach: CGFloat = 20
 /// How near a finger takes a handle of the letters chosen, or the caret: half its target.
 private let handleReach: CGFloat = 22
 private let cardCorner: CGFloat = 22
-/// Below this width the sheet shows its cards in two pages.
+/// Below this width the sheet shows its cards in three dedicated pages.
 private let wideSheet: CGFloat = 900
 
-/// How tall the style sheet is in a window `width` wide.
-private func sheetTall(_ width: CGFloat) -> CGFloat {
-    width >= wideSheet ? 521 : 561
+/// Mirrors the Full Android inspector: compact by default, with a bounded expanded mode.
+private func sheetTall(_ screen: CGSize, expanded: Bool) -> CGFloat {
+    let width = screen.width
+    let height = screen.height
+    guard width.isFinite, height.isFinite, width > 0, height > 0 else { return 0 }
+    let ceiling: CGFloat = width >= wideSheet ? 521 : 561
+    let room = max(0, height - min(96, height * 0.28))
+    let desired = expanded ? min(ceiling, height * 0.78) : min(340, height * 0.46)
+    return min(max(desired, min(190, room)), room)
 }
 
 /// The size slider runs 1 to 2000 pixels, finer at the small end.
@@ -706,6 +712,7 @@ struct TextEditing: View {
 
     /// How many fingers came down, for what they do outside the box.
     @State private var fingers = FingerCounter()
+    @State private var sheetExpanded = false
     /// What a touch took, as the core decided; how far it has gone.
     @State private var press = TextPress.outside
     @State private var touching = false
@@ -819,7 +826,7 @@ struct TextEditing: View {
 
     /// Text the keyboard or the style sheet covers is brought up over it.
     private func keepInSight(_ tool: TextTool) {
-        let under = max(tool.covered / Interface.shared.scale, tool.styleOpen ? sheetTall(screen.width) : 0)
+        let under = max(tool.covered / Interface.shared.scale, tool.styleOpen ? sheetTall(screen, expanded: sheetExpanded) : 0)
         if under > 0 {
             tool.keepInSight(bottom: screen.height - under)
         }
@@ -856,12 +863,17 @@ struct TextEditing: View {
                     .opacity(0.01)
                     .allowsHitTesting(false)
                 if tool.styleOpen {
-                    TextStyleSheet(tool: tool, info: info, screen: screen)
+                    TextStyleSheet(tool: tool, info: info, screen: screen, expanded: $sheetExpanded)
                 }
             }
             // (also as lines are typed)
             .onChange(of: tool.covered, initial: true) { _, _ in keepInSight(tool) }
-            .onChange(of: tool.styleOpen) { _, _ in keepInSight(tool) }
+            .onChange(of: tool.styleOpen) { _, open in
+                if !open { sheetExpanded = false }
+                keepInSight(tool)
+            }
+            .onChange(of: sheetExpanded) { _, _ in keepInSight(tool) }
+            .onChange(of: screen) { _, _ in keepInSight(tool) }
             .onChange(of: info.text) { _, _ in keepInSight(tool) }
         }
     }
@@ -1035,12 +1047,13 @@ private struct TextBox: View {
 }
 
 /// The style sheet in the keyboard's place: a bar (the keyboard back, cut, copy and paste, import a
-/// font, Cancel, Done); then Typeface (fonts and styles, each name in its own face) or Design (size,
-/// spacing, opacity, and the attributes), switched at the bottom.
+/// font, Cancel, Done); then Typeface, Design and Attributes. Compact by default, with an
+/// expansion control that leaves the current text edit intact.
 private struct TextStyleSheet: View {
     let tool: TextTool
     let info: TextInfo
     let screen: CGSize
+    @Binding var expanded: Bool
 
     @State private var page = 0
     @State private var fontAsked = false
@@ -1053,7 +1066,7 @@ private struct TextStyleSheet: View {
     }
 
     private var bar: some View {
-        HStack(spacing: 13) {
+        HStack(spacing: 4) {
             PcIconView(PcIcons.keyboard, size: 40, color: capsuleInk)
                 .frame(width: 44, height: 44)
                 .background(Circle().fill(keyboardDisc))
@@ -1062,27 +1075,43 @@ private struct TextStyleSheet: View {
                     tool.closeStyle()
                     tool.keyboard = true
                 }
-            HStack(spacing: 7) {
-                sheetIcon(PcIcons.textCut, size: 40) { tool.copy(cut: true) }
-                sheetIcon(PcIcons.textCopy, size: 40) { tool.copy(cut: false) }
-                sheetIcon(PcIcons.textPaste, size: 40) { tool.paste() }
+                .accessibilityLabel(Text(verbatim: tr("Keyboard")))
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    HStack(spacing: 7) {
+                        sheetIcon(PcIcons.textCut, size: 40) { tool.copy(cut: true) }
+                        sheetIcon(PcIcons.textCopy, size: 40) { tool.copy(cut: false) }
+                        sheetIcon(PcIcons.textPaste, size: 40) { tool.paste() }
+                    }
+                    .background(RoundedRectangle(cornerRadius: 12, style: .circular).fill(sheetCapsule))
+                    HStack(spacing: 0) {
+                        word(tr("Import")) { fontAsked = true }
+                    }
+                    .frame(height: 43)
+                    .background(Capsule().fill(sheetCapsule))
+                }
+                .padding(.horizontal, 2)
             }
-            .background(RoundedRectangle(cornerRadius: 12, style: .circular).fill(sheetCapsule))
-            Spacer(minLength: 0)
-            HStack(spacing: 0) {
-                word(tr("Import")) { fontAsked = true }
-                word(tr("Cancel")) { tool.cancelStyle() }
-            }
-            .frame(height: 43)
-            .background(Capsule().fill(sheetCapsule))
+            PcIconView(PcIcons.cross, size: 24, color: capsuleInk)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+                .onTapGesture { tool.cancelStyle() }
+                .accessibilityLabel(Text(verbatim: tr("Cancel")))
+            PcIconView(PcIcons.chevronDown, size: 24, color: capsuleInk)
+                .rotationEffect(.degrees(expanded ? 0 : 180))
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+                .onTapGesture { expanded.toggle() }
+                .accessibilityLabel(Text(verbatim: expanded ? tr("Collapse") : tr("Expand")))
             PcIconView(PcIcons.doneTick, size: 40, color: .white)
                 .frame(width: 44, height: 45)
                 .background(Capsule().fill(doneBlue))
                 .contentShape(Capsule())
                 .onTapGesture { tool.end(keep: true) }
+                .accessibilityLabel(Text(verbatim: tr("Done")))
         }
         .padding(.horizontal, 8)
-        .frame(height: 62)
+        .frame(height: 52)
         .background(sheetBar)
     }
 
@@ -1096,14 +1125,17 @@ private struct TextStyleSheet: View {
             .onTapGesture(perform: tap)
     }
 
-    /// Typeface | Design, when the cards don't all fit.
+    /// Three flexible tabs when the four cards cannot fit side by side.
     private var switcher: some View {
-        HStack(spacing: 12) {
-            ForEach(0 ..< 2, id: \.self) { i in
-                Text(verbatim: i == 0 ? tr("Typeface") : tr("Design"))
+        HStack(spacing: 2) {
+            let labels = [tr("Typeface"), tr("Design"), tr("Attributes")]
+            ForEach(labels.indices, id: \.self) { i in
+                Text(verbatim: labels[i])
                     .font(.system(size: 13))
                     .foregroundStyle(i == page ? Color.white : capsuleInk)
-                    .frame(width: 156, height: 30)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 30)
                     .background(Capsule().fill(i == page ? Pc.accent : Color.clear))
                     .contentShape(Capsule())
                     .onTapGesture { page = i }
@@ -1112,9 +1144,9 @@ private struct TextStyleSheet: View {
         .padding(2)
         .frame(height: 34)
         .background(Capsule().fill(segmentTrack))
-        .padding(.top, 11)
+        .padding(.horizontal, 8)
         .frame(maxWidth: .infinity)
-        .frame(height: 81, alignment: .top)
+        .frame(height: 45)
     }
 
     private func rows(_ count: Int, _ cell: @escaping (Int) -> Cell) -> some View {
@@ -1160,27 +1192,29 @@ private struct TextStyleSheet: View {
         // the letters chosen's, but the leading the whole text's
         let look = tool.shownLook(info)
         return SheetCard(title: tr("Design"), shape: RoundedRectangle(cornerRadius: cardCorner, style: .circular)) {
-            VStack(spacing: 0) {
-                DesignRow(label: tr("Size"), value: sizeToSlider(look.size), shown: String(format: "%.1fpt", pt(look.size)), fromMiddle: false) { v in
-                    tool.restyle(.size(size: sliderToSize(v)))
+            ScrollView(.vertical, showsIndicators: true) {
+                VStack(spacing: 0) {
+                    DesignRow(label: tr("Size"), value: sizeToSlider(look.size), shown: String(format: "%.1fpt", pt(look.size)), fromMiddle: false) { v in
+                        tool.restyle(.size(size: sliderToSize(v)))
+                    }
+                    DesignRow(label: tr("Kerning"), value: look.kerning / 2 + 0.5, shown: String(format: "%.1f%%", look.kerning * 100)) { v in
+                        tool.restyle(.kerning(value: v * 2 - 1))
+                    }
+                    DesignRow(label: tr("Tracking"), value: look.tracking / 2 + 0.5, shown: String(format: "%.1f%%", look.tracking * 100)) { v in
+                        tool.restyle(.tracking(value: v * 2 - 1))
+                    }
+                    DesignRow(label: tr("Leading"), value: info.leading / 2 + 0.5, shown: "\(wholeNumber(pt(info.leading * info.size)))pt") { v in
+                        tool.change { $0.leading = v * 2 - 1 }
+                    }
+                    DesignRow(label: tr("Baseline"), value: look.baseline / 2 + 0.5, shown: "\(wholeNumber(pt(look.baseline * look.size)))pt") { v in
+                        tool.restyle(.baseline(value: v * 2 - 1))
+                    }
+                    DesignRow(label: tr("Opacity"), value: look.opacity, shown: String(format: "%.1f%%", look.opacity * 100), fromMiddle: false) { v in
+                        tool.restyle(.opacity(value: v))
+                    }
                 }
-                DesignRow(label: tr("Kerning"), value: look.kerning / 2 + 0.5, shown: String(format: "%.1f%%", look.kerning * 100)) { v in
-                    tool.restyle(.kerning(value: v * 2 - 1))
-                }
-                DesignRow(label: tr("Tracking"), value: look.tracking / 2 + 0.5, shown: String(format: "%.1f%%", look.tracking * 100)) { v in
-                    tool.restyle(.tracking(value: v * 2 - 1))
-                }
-                DesignRow(label: tr("Leading"), value: info.leading / 2 + 0.5, shown: "\(wholeNumber(pt(info.leading * info.size)))pt") { v in
-                    tool.change { $0.leading = v * 2 - 1 }
-                }
-                DesignRow(label: tr("Baseline"), value: look.baseline / 2 + 0.5, shown: "\(wholeNumber(pt(look.baseline * look.size)))pt") { v in
-                    tool.restyle(.baseline(value: v * 2 - 1))
-                }
-                DesignRow(label: tr("Opacity"), value: look.opacity, shown: String(format: "%.1f%%", look.opacity * 100), fromMiddle: false) { v in
-                    tool.restyle(.opacity(value: v))
-                }
+                .padding(.horizontal, 4)
             }
-            .padding(.horizontal, 4)
         }
     }
 
@@ -1202,37 +1236,39 @@ private struct TextStyleSheet: View {
         // underline and outline the letters chosen's (on for all of them unless all have it already)
         let look = tool.shownLook(info)
         return SheetCard(title: tr("Attributes"), shape: RoundedRectangle(cornerRadius: cardCorner, style: .circular)) {
-            VStack(spacing: wide ? 20 : 4) {
-                ForEach(Array(stride(from: 0, to: aligns.count, by: perRow)), id: \.self) { first in
-                    HStack(spacing: 4) {
-                        ForEach(first ..< first + perRow, id: \.self) { i in
-                            attribute(aligns[i].1, on: info.align == aligns[i].0, size: 32, tall: gridTall) {
-                                tool.change { $0.align = aligns[i].0 }
+            ScrollView(.vertical, showsIndicators: true) {
+                VStack(spacing: wide ? 20 : 4) {
+                    ForEach(Array(stride(from: 0, to: aligns.count, by: perRow)), id: \.self) { first in
+                        HStack(spacing: 4) {
+                            ForEach(first ..< first + perRow, id: \.self) { i in
+                                attribute(aligns[i].1, on: info.align == aligns[i].0, size: 32, tall: gridTall) {
+                                    tool.change { $0.align = aligns[i].0 }
+                                }
                             }
                         }
                     }
+                    let looks = HStackOrStack(wide: wide) {
+                        attribute(PcIcons.textUnderline, on: look.underline, size: 38, tall: 36) { tool.restyle(.underline(on: !look.underline)) }
+                        attribute(PcIcons.textOutline, on: look.outline, size: 38, tall: 36) { tool.restyle(.outline(on: !look.outline)) }
+                        attribute(PcIcons.textVertical, on: info.vertical, size: 41, tall: 36) { tool.change { $0.vertical.toggle() } }
+                    }
+                    looks
+                    HStack(spacing: 0) {
+                        // two serif capitals all but touching
+                        Text(verbatim: tr("TT"))
+                            .font(.system(size: 26.5, design: .serif))
+                            .tracking(-0.5)
+                            .foregroundStyle(sheetInk)
+                        Spacer(minLength: 0)
+                        PcSwitch(on: info.allCaps)
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture { tool.change { $0.allCaps.toggle() } }
+                    .padding(.top, wide ? 4 : 0)
                 }
-                let looks = HStackOrStack(wide: wide) {
-                    attribute(PcIcons.textUnderline, on: look.underline, size: 38, tall: 36) { tool.restyle(.underline(on: !look.underline)) }
-                    attribute(PcIcons.textOutline, on: look.outline, size: 38, tall: 36) { tool.restyle(.outline(on: !look.outline)) }
-                    attribute(PcIcons.textVertical, on: info.vertical, size: 41, tall: 36) { tool.change { $0.vertical.toggle() } }
-                }
-                looks
-                HStack(spacing: 0) {
-                    // two serif capitals all but touching
-                    Text(verbatim: tr("TT"))
-                        .font(.system(size: 26.5, design: .serif))
-                        .tracking(-0.5)
-                        .foregroundStyle(sheetInk)
-                    Spacer(minLength: 0)
-                    PcSwitch(on: info.allCaps)
-                }
-                .contentShape(Rectangle())
-                .onTapGesture { tool.change { $0.allCaps.toggle() } }
-                .padding(.top, wide ? 4 : 0)
+                .padding(.horizontal, wide ? 10 : 6.5)
+                .padding(.top, wide ? 6 : 7)
             }
-            .padding(.horizontal, wide ? 10 : 6.5)
-            .padding(.top, wide ? 6 : 7)
         }
     }
 
@@ -1240,7 +1276,7 @@ private struct TextStyleSheet: View {
         let wide = screen.width >= wideSheet
         VStack(spacing: 0) {
             bar
-            // wide (landscape), the four cards side by side; narrow, Typeface or Design, switched below
+            // Wide: all four cards together. Narrow: three dedicated pages.
             GeometryReader { place in
                 let room = place.size.width - 20
                 HStack(spacing: 0) {
@@ -1258,21 +1294,21 @@ private struct TextStyleSheet: View {
                         fontCard.frame(width: (room - 2) * 424.5 / 722)
                         Spacer().frame(width: 2)
                         styleCard.frame(width: (room - 2) * 297.5 / 722)
+                    } else if page == 1 {
+                        designCard.frame(width: max(0, room))
                     } else {
-                        designCard.frame(width: (room - 5) * 584 / 719)
-                        Spacer().frame(width: 5)
-                        attributesCard(wide: false).frame(width: (room - 5) * 135 / 719)
+                        attributesCard(wide: room >= 320).frame(width: max(0, room))
                     }
                 }
                 .padding(.horizontal, 10)
             }
             if wide {
-                Spacer().frame(height: 33)
+                Spacer().frame(height: 8)
             } else {
                 switcher
             }
         }
-        .frame(height: sheetTall(screen.width))
+        .frame(height: sheetTall(screen, expanded: expanded))
         .background(sheetFill)
         // a touch on the sheet between its controls stays in it: it doesn't end the editing
         .contentShape(Rectangle())
