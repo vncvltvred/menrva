@@ -540,6 +540,38 @@ struct BlendBinding {
     event: EventStamp,
 }
 
+/// One native render's exact current focused property address. Creating
+/// this receipt never claims an action or a document ticket.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PropertyMeasureRequest {
+    stamp: PanelStamp,
+    event: EventStamp,
+    focus: FocusId,
+    layout_geometry: [u64; 2],
+    target: property::MeasureTarget,
+}
+
+impl PropertyMeasureRequest {
+    pub fn stamp(self) -> PanelStamp {
+        self.stamp
+    }
+    pub fn event_stamp(self) -> EventStamp {
+        self.event
+    }
+    pub fn focus_id(self) -> FocusId {
+        self.focus
+    }
+    pub fn layout_geometry(self) -> [u64; 2] {
+        self.layout_geometry
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeasuredProperty {
+    pub request: PropertyMeasureRequest,
+    pub geometry: property::MeasuredPropertyGeometry,
+}
+
 impl LayerMount {
     pub fn stamp(&self) -> PanelStamp {
         self.stamp
@@ -581,17 +613,71 @@ impl LayerMount {
         current_scope: Scope,
         matches: impl Fn(FocusId, bool) -> bool,
     ) -> Option<Vec<Option<FocusId>>> {
-        let binding = binding?;
-        if binding.panel != Panel::Layers
-            || binding.stamp != self.stamp
-            || binding.scope != Scope::Workspace
-            || current_scope != binding.scope
-            || current_event != binding.event
-        {
+        if !self.current_property_binding(binding?, current_event, current_scope) {
             return None;
         }
         self.blend_children(matches)
     }
+
+    fn current_property_binding(&self, binding: BlendBinding, event: EventStamp, scope: Scope) -> bool {
+        binding.panel == Panel::Layers
+            && binding.stamp == self.stamp
+            && binding.scope == Scope::Workspace
+            && scope == binding.scope
+            && event == binding.event
+    }
+
+    fn measure_target(&self, focus: FocusId) -> Option<property::MeasureTarget> {
+        if !self.visible || !self.interactive || self.gate.domain != Domain::Artwork || self.gate.check().is_err() {
+            return None;
+        }
+        let plan = self.properties.as_ref()?;
+        if plan.opacity_disabled.is_none() {
+            if self.opacity_id() == Some(focus) {
+                return Some(property::MeasureTarget::OpacityTrack);
+            }
+            for (ordinal, (delta, suffix, _)) in property::OPACITY_STEPS.into_iter().enumerate() {
+                if plan.step_disabled(delta).is_none()
+                    && self.id(&format!("{}-opacity-{suffix}", plan.id)) == Some(focus)
+                {
+                    return Some(property::MeasureTarget::OpacityStep(ordinal));
+                }
+            }
+        }
+        if self.blend_expanded {
+            for (ordinal, choice) in plan.blend_choices.iter().enumerate() {
+                if choice.disabled.is_none() && self.id(&format!("{}-blend-{}", plan.id, choice.id)) == Some(focus) {
+                    return Some(property::MeasureTarget::BlendChoice {
+                        ordinal,
+                        mode: choice.id,
+                        count: plan.blend_choices.len(),
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    fn measure_request(
+        &self,
+        binding: Option<BlendBinding>,
+        event: EventStamp,
+        scope: Scope,
+        focus: FocusId,
+        layout_geometry: [u64; 2],
+    ) -> Option<PropertyMeasureRequest> {
+        if !self.current_property_binding(binding?, event, scope) {
+            return None;
+        }
+        Some(PropertyMeasureRequest {
+            stamp: self.stamp,
+            event,
+            focus,
+            layout_geometry,
+            target: self.measure_target(focus)?,
+        })
+    }
+
     pub fn rename_id(&self) -> Option<FocusId> {
         self.rename.map(|(id, _)| id)
     }
@@ -943,6 +1029,54 @@ pub mod native {
         })
     }
 
+    /// Select only the exact currently bound enabled opacity or blend
+    /// control. A semantic focus is required here; the root revalidates
+    /// the actual native rendered/focused handle when consuming geometry.
+    pub fn property_measure_request(
+        mount: &LayerMount,
+        bound: Option<&BoundPanel<FocusHandle>>,
+        focus: &NativeFocus,
+        layout_geometry: [u64; 2],
+    ) -> Option<PropertyMeasureRequest> {
+        let bound = bound?;
+        let id = bound.focused_id(focus.stamp(), focus.scope(), focus.focused()).ok()??;
+        let request = mount.measure_request(
+            Some(BlendBinding {
+                panel: bound.panel(),
+                stamp: bound.stamp(),
+                scope: bound.scope(),
+                event: bound.event_stamp(),
+            }),
+            focus.stamp(),
+            focus.scope(),
+            id,
+            layout_geometry,
+        )?;
+        let registered = bound.binding(id)?;
+        let current = focus.binding(id)?;
+        let role = match request.target {
+            property::MeasureTarget::OpacityTrack => Role::Composite,
+            _ => Role::Button,
+        };
+        (registered.stamp == focus.stamp()
+            && current.stamp == registered.stamp
+            && current.control == registered.control
+            && current.handle == registered.handle
+            && registered.control.role == role
+            && registered.control.visible
+            && registered.control.enabled
+            && registered.handle.is_some())
+        .then_some(request)
+    }
+
+    /// Root supplies a separate current outer scroll handle and a
+    /// read-only sink capturing its own per-render/handle lifecycle token.
+    pub struct PropertyMeasureRoute<'a> {
+        pub request: PropertyMeasureRequest,
+        pub outer_scroll: &'a ScrollHandle,
+        pub record: Rc<dyn Fn(MeasuredProperty)>,
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn properties<T: 'static>(
         mount: &Rc<LayerMount>,
@@ -973,6 +1107,37 @@ pub mod native {
         deliver: Deliver<T>,
         cx: &Context<T>,
     ) -> Option<Stateful<Div>> {
+        properties_with_measurement(
+            mount,
+            bound,
+            tokens,
+            rename_editor,
+            blend_scroll,
+            None,
+            access,
+            dispatch,
+            validate,
+            deliver,
+            cx,
+        )
+    }
+
+    /// The same actual renderer and action route, optionally recording a
+    /// single read-only measured descendant for the root's outer scroll.
+    #[allow(clippy::too_many_arguments)]
+    pub fn properties_with_measurement<T: 'static>(
+        mount: &Rc<LayerMount>,
+        bound: &BoundPanel<FocusHandle>,
+        tokens: view::Tokens,
+        rename_editor: Option<AnyElement>,
+        blend_scroll: Option<&ScrollHandle>,
+        measure: Option<PropertyMeasureRoute<'_>>,
+        access: Access<T>,
+        dispatch: Dispatch<T>,
+        validate: ValidateLocal<T>,
+        deliver: Deliver<T>,
+        cx: &Context<T>,
+    ) -> Option<Stateful<Div>> {
         if !mount.interactive
             || mount.gate.current.get() != Some(mount.stamp.publication)
             || bound.panel() != Panel::Layers
@@ -981,6 +1146,24 @@ pub mod native {
             return None;
         }
         let plan = mount.properties.as_ref()?;
+        let measure = measure.and_then(|route| {
+            let request = route.request;
+            if request.stamp != mount.stamp()
+                || request.event != bound.event_stamp()
+                || bound.scope() != Scope::Workspace
+                || bound.handle(request.focus).is_none()
+                || mount.measure_target(request.focus) != Some(request.target)
+                || (matches!(request.target, property::MeasureTarget::BlendChoice { .. }) && blend_scroll.is_none())
+            {
+                return None;
+            }
+            let record = route.record;
+            Some(property::native::MeasureRoute {
+                target: request.target,
+                outer: route.outer_scroll.clone(),
+                record: Rc::new(move |geometry| record(MeasuredProperty { request, geometry })),
+            })
+        });
         let decorate = decoration(mount, Some(bound), tokens, access, &dispatch, cx);
         let rename_editor = if mount.rename_id().is_some() {
             // This is the original registered local launcher, not a raw
@@ -1055,12 +1238,13 @@ pub mod native {
                 }
             });
         });
-        Some(property::native::render_mounted_with_blend_scroll(
+        Some(property::native::render_mounted_with_measurement(
             plan,
             tokens,
             rename_editor,
             mount.blend_expanded,
             blend_scroll,
+            measure.as_ref(),
             &property::native::Mounted { decorate: &decorate, local },
         ))
     }
@@ -1353,6 +1537,78 @@ mod tests {
         next.retire();
         assert!(!permit.is_live());
         assert!(matches!(RenameMount::prepare(permit, NonZeroU64::new(3).unwrap(), 20), Err(Error::Stale)));
+    }
+
+    #[test]
+    fn measured_property_request_keeps_exact_current_focus_and_bounds_generation_only() {
+        use crate::focus_accessibility::FocusModel;
+        let source = flat_source();
+        source.0.lock().unwrap().modes = vec![
+            flat::BlendChoice { id: 17, label: "Screen".into() },
+            flat::BlendChoice { id: 3, label: "Normal".into() },
+            flat::BlendChoice { id: 29, label: "Multiply".into() },
+        ];
+        let mut inspector = flat::Inspector::new(&source).unwrap();
+        inspector.refresh(flat::Context::Ready).unwrap();
+        let snapshot = inspector.shared_snapshot().unwrap();
+        let owner = owner(79);
+        let mut ids = LayerFocusIds::new(owner, Domain::Artwork);
+        let prepared = ids
+            .artwork(
+                stamp(owner, 1),
+                surface(300.0, true, true),
+                &snapshot,
+                Some(property::artwork_detached("layers", &snapshot).unwrap()),
+            )
+            .unwrap();
+        let mount = prepared.mount;
+        let plan = mount.properties.as_ref().unwrap();
+        let mut focus = FocusModel::default();
+        let controls = prepared.contribution.as_ref().unwrap().controls().cloned().collect::<Vec<_>>();
+        focus.replace_controls(1, controls.clone()).unwrap();
+        let binding =
+            BlendBinding { panel: Panel::Layers, stamp: mount.stamp(), scope: focus.scope(), event: focus.stamp() };
+        let track = mount.opacity_id().unwrap();
+        let step = mount.id(&format!("{}-opacity-increase", plan.id)).unwrap();
+        let blend = mount.id(&format!("{}-blend-29", plan.id)).unwrap();
+        let disabled = mount.id(&format!("{}-blend-3", plan.id)).unwrap();
+        for (id, target) in [
+            (track, property::MeasureTarget::OpacityTrack),
+            (step, property::MeasureTarget::OpacityStep(1)),
+            (blend, property::MeasureTarget::BlendChoice { ordinal: 2, mode: 29, count: 3 }),
+        ] {
+            let request = mount.measure_request(Some(binding), focus.stamp(), focus.scope(), id, [4, 8]).unwrap();
+            assert_eq!(request.target, target);
+            assert_eq!(request.stamp(), mount.stamp());
+            assert_eq!(request.event_stamp(), focus.stamp());
+            assert_eq!(request.focus_id(), id);
+            assert_eq!(request.layout_geometry(), [4, 8]);
+        }
+        assert_eq!(mount.measure_request(Some(binding), focus.stamp(), focus.scope(), disabled, [4, 8]), None);
+        let unrelated = controls.iter().find(|control| control.role == Role::Toggle).unwrap().id;
+        assert_eq!(mount.measure_request(Some(binding), focus.stamp(), focus.scope(), unrelated, [4, 8]), None);
+        assert_eq!(mount.measure_request(None, focus.stamp(), focus.scope(), track, [4, 8]), None);
+        assert_eq!(
+            mount.measure_request(
+                Some(BlendBinding { stamp: stamp(owner, 2), ..binding }),
+                focus.stamp(),
+                focus.scope(),
+                track,
+                [4, 8],
+            ),
+            None
+        );
+        focus.replace_controls(2, controls).unwrap();
+        assert_eq!(mount.measure_request(Some(binding), focus.stamp(), focus.scope(), track, [4, 8]), None);
+        let next = BlendBinding { event: focus.stamp(), ..binding };
+        focus.open_modal(OwnerEpoch(NonZeroU64::new(999).unwrap()), None);
+        assert_eq!(mount.measure_request(Some(next), focus.stamp(), focus.scope(), track, [4, 8]), None);
+        // None of those receipts consumes the original worker ticket.
+        let action = take_action(prepared.contribution.unwrap(), blend);
+        let Ticket::Artwork(request) = action.activate().unwrap() else { panic!("wrong domain") };
+        assert_eq!(inspector.execute(request, flat::Context::Ready), flat::Outcome::Applied);
+        assert_eq!(mount.measure_target(track), None);
+        assert_eq!(*source.1.lock().unwrap(), [flat::CoreCall::Blend(1, 29)]);
     }
 
     #[test]

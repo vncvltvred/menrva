@@ -157,6 +157,111 @@ impl TrackBounds {
     }
 }
 
+/// Presentation-only address of one currently admitted property child.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MeasureTarget {
+    OpacityTrack,
+    OpacityStep(usize),
+    BlendChoice { ordinal: usize, mode: u32, count: usize },
+}
+
+/// Actual measured native scroll geometry in window logical pixels. This
+/// is a receipt, not a scroll command.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollGeometry {
+    pub bounds: TrackBounds,
+    pub offset: [f32; 2],
+    pub max_offset: [f32; 2],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeasuredPropertyGeometry {
+    pub target: TrackBounds,
+    pub viewport: TrackBounds,
+    pub outer: ScrollGeometry,
+    pub inner: Option<ScrollGeometry>,
+}
+
+fn positive_rect(rect: TrackBounds) -> Option<TrackBounds> {
+    let right = rect.left + rect.width;
+    let bottom = rect.top + rect.height;
+    ([rect.left, rect.top, rect.width, rect.height, right, bottom].into_iter().all(f32::is_finite)
+        && right > rect.left
+        && bottom > rect.top)
+        .then_some(rect)
+}
+
+fn intersect_rect(a: TrackBounds, b: TrackBounds) -> Option<TrackBounds> {
+    let (a, b) = (positive_rect(a)?, positive_rect(b)?);
+    let left = a.left.max(b.left);
+    let top = a.top.max(b.top);
+    positive_rect(TrackBounds {
+        left,
+        top,
+        width: (a.left + a.width).min(b.left + b.width) - left,
+        height: (a.top + a.height).min(b.top + b.height) - top,
+    })
+}
+
+impl ScrollGeometry {
+    fn valid(self) -> bool {
+        positive_rect(self.bounds).is_some()
+            && self.offset.into_iter().zip(self.max_offset).all(|(offset, max)| {
+                offset.is_finite() && max.is_finite() && max >= 0.0 && offset >= -max && offset <= 0.0
+            })
+    }
+}
+
+fn clipped_inner_child(child: TrackBounds, inner: ScrollGeometry, snapped_delta: [f32; 2]) -> Option<TrackBounds> {
+    if !inner.valid() {
+        return None;
+    }
+    let mut child = positive_rect(child)?;
+    child.left += snapped_delta[0];
+    child.top += snapped_delta[1];
+    // Clip only the inner viewport. The outer target must remain
+    // measurable even when it is completely outside the outer viewport.
+    intersect_rect(child, inner.bounds)
+}
+
+fn measured_property(
+    target: TrackBounds,
+    outer: ScrollGeometry,
+    content_mask: TrackBounds,
+    inner: Option<ScrollGeometry>,
+) -> Option<MeasuredPropertyGeometry> {
+    if !outer.valid() || inner.is_some_and(|geometry| !geometry.valid()) {
+        return None;
+    }
+    Some(MeasuredPropertyGeometry {
+        target: positive_rect(target)?,
+        viewport: intersect_rect(outer.bounds, content_mask)?,
+        outer,
+        inner,
+    })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BodySlot {
+    Other,
+    OpacityTrack,
+    BlendChoices,
+}
+
+fn measured_body_index(slots: &[BodySlot], actual_count: usize, target: MeasureTarget) -> Option<usize> {
+    if slots.len() != actual_count {
+        return None;
+    }
+    let slot = match target {
+        MeasureTarget::OpacityTrack => BodySlot::OpacityTrack,
+        MeasureTarget::BlendChoice { .. } => BodySlot::BlendChoices,
+        MeasureTarget::OpacityStep(_) => return None,
+    };
+    let mut indices = slots.iter().enumerate().filter(|(_, candidate)| **candidate == slot);
+    let index = indices.next()?.0;
+    indices.next().is_none().then_some(index)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
     Artwork {
@@ -750,6 +855,108 @@ pub mod native {
         pub decorate: &'a crate::layer_inspector_view::native::Decoration<'a>,
         pub local: LocalOpacity,
     }
+    #[derive(Clone)]
+    pub(crate) struct MeasureRoute {
+        pub target: MeasureTarget,
+        pub outer: ScrollHandle,
+        pub record: Rc<dyn Fn(MeasuredPropertyGeometry)>,
+    }
+
+    fn scroll_geometry(handle: &ScrollHandle) -> ScrollGeometry {
+        let offset = handle.offset();
+        let max = handle.max_offset();
+        ScrollGeometry {
+            bounds: read_bounds(handle.bounds()),
+            offset: [offset.x.as_f32(), offset.y.as_f32()],
+            max_offset: [max.x.as_f32(), max.y.as_f32()],
+        }
+    }
+
+    fn record_measurement(route: &MeasureRoute, target: TrackBounds, inner: Option<ScrollGeometry>, window: &Window) {
+        // The actual outer property scroller has one editor child.
+        // Its tracked handle has already clamped this frame's offset.
+        if route.outer.children_count() != 1 {
+            return;
+        }
+        if let Some(measured) =
+            measured_property(target, scroll_geometry(&route.outer), read_bounds(window.content_mask().bounds), inner)
+        {
+            (route.record)(measured);
+        }
+    }
+
+    type BodySlots = Rc<RefCell<Vec<BodySlot>>>;
+
+    fn body_child(
+        body: Stateful<Div>,
+        child: impl IntoElement,
+        slots: Option<&BodySlots>,
+        role: BodySlot,
+    ) -> Stateful<Div> {
+        if let Some(slots) = slots {
+            slots.borrow_mut().push(role);
+        }
+        body.child(child)
+    }
+
+    fn measure_body(
+        mut body: Div,
+        route: Option<&MeasureRoute>,
+        inner: Option<&ScrollHandle>,
+    ) -> (Div, Option<BodySlots>) {
+        let Some(route) = route.filter(|route| !matches!(route.target, MeasureTarget::OpacityStep(_))) else {
+            return (body, None);
+        };
+        let slots = Rc::new(RefCell::new(Vec::new()));
+        let capture = Rc::clone(&slots);
+        let route = route.clone();
+        let inner = inner.cloned();
+        // Non-scroll body listener: all of its actual children have
+        // prepainted, including the tracked inner scroll if expanded.
+        body = body.on_children_prepainted(move |bounds, window, _| {
+            let Some(index) = measured_body_index(&capture.borrow(), bounds.len(), route.target) else { return };
+            let Some(body_child) = bounds.get(index).copied() else { return };
+            match route.target {
+                MeasureTarget::OpacityTrack => record_measurement(&route, read_bounds(body_child), None, window),
+                MeasureTarget::BlendChoice { ordinal, count, .. } => {
+                    let Some(inner) = inner.as_ref() else { return };
+                    if inner.children_count() != count || inner.bounds() != body_child {
+                        return;
+                    }
+                    let Some(child) = inner.bounds_for_item(ordinal) else { return };
+                    let geometry = scroll_geometry(inner);
+                    // GPUI layout_bounds includes the snapped ancestor
+                    // offset, but tracked child_bounds precede the inner
+                    // scroll offset. Match the window's pixel snapping for
+                    // the complete displaced offset, not a guessed delta.
+                    let base = window.element_offset();
+                    let delta = window.pixel_snap_point(base + inner.offset()) - window.pixel_snap_point(base);
+                    let Some(rect) =
+                        clipped_inner_child(read_bounds(child), geometry, [delta.x.as_f32(), delta.y.as_f32()])
+                    else {
+                        return;
+                    };
+                    record_measurement(&route, rect, Some(geometry), window);
+                }
+                MeasureTarget::OpacityStep(_) => {}
+            }
+        });
+        (body, Some(slots))
+    }
+
+    fn measure_steps(steps: Div, route: Option<&MeasureRoute>) -> Div {
+        let Some(route) = route else { return steps };
+        let MeasureTarget::OpacityStep(index) = route.target else { return steps };
+        let route = route.clone();
+        steps.on_children_prepainted(move |bounds, window, _| {
+            if bounds.len() == OPACITY_STEPS.len()
+                && let Some(child) = bounds.get(index).copied()
+            {
+                record_measurement(&route, read_bounds(child), None, window);
+            }
+        })
+    }
+
     const OPACITY_HELP: &str = "Choose a whole percent on the track or use arrows for whole-percent steps from the nearest whole percent. Home and End set limits.";
 
     fn opacity_accessible_value(
@@ -1021,7 +1228,7 @@ pub mod native {
         blend_expanded: bool,
         dispatch: Dispatch,
     ) -> Stateful<Div> {
-        render_inner(plan, tokens, rename_editor, blend_expanded, Some(&dispatch), None, None)
+        render_inner(plan, tokens, rename_editor, blend_expanded, Some(&dispatch), None, (None, None))
     }
     /// Render the same property controls through the shell's contributed
     /// focus handles, without duplicate button callbacks or local keys.
@@ -1046,7 +1253,19 @@ pub mod native {
         blend_scroll: Option<&ScrollHandle>,
         mounted: &Mounted<'_>,
     ) -> Stateful<Div> {
-        render_inner(plan, tokens, rename_editor, blend_expanded, None, Some(mounted), blend_scroll)
+        render_mounted_with_measurement(plan, tokens, rename_editor, blend_expanded, blend_scroll, None, mounted)
+    }
+
+    pub(crate) fn render_mounted_with_measurement(
+        plan: &PropertyPlan,
+        tokens: Tokens,
+        rename_editor: Option<AnyElement>,
+        blend_expanded: bool,
+        blend_scroll: Option<&ScrollHandle>,
+        measure: Option<&MeasureRoute>,
+        mounted: &Mounted<'_>,
+    ) -> Stateful<Div> {
+        render_inner(plan, tokens, rename_editor, blend_expanded, None, Some(mounted), (blend_scroll, measure))
     }
 
     fn render_inner(
@@ -1056,9 +1275,12 @@ pub mod native {
         blend_expanded: bool,
         dispatch: Option<&Dispatch>,
         mounted: Option<&Mounted<'_>>,
-        blend_scroll: Option<&ScrollHandle>,
+        geometry: (Option<&ScrollHandle>, Option<&MeasureRoute>),
     ) -> Stateful<Div> {
-        let mut body = div()
+        let (blend_scroll, measure) = geometry;
+        let (base, slots) = measure_body(div(), measure, blend_scroll);
+        let slots = slots.as_ref();
+        let mut body = base
             .id(plan.id.clone())
             .accessibility_id(plan.id.clone())
             .role(Role::Group)
@@ -1070,32 +1292,49 @@ pub mod native {
             .gap_2()
             .p_2()
             .bg(rgb(tokens.surface))
-            .text_color(rgb(tokens.ink))
-            .child(div().text_sm().child(plan.name.clone()));
+            .text_color(rgb(tokens.ink));
+        body = body_child(body, div().text_sm().child(plan.name.clone()), slots, BodySlot::Other);
         match (plan.rename_disabled, rename_editor) {
-            (None, Some(editor)) => body = body.child(editor),
+            (None, Some(editor)) => body = body_child(body, editor, slots, BodySlot::Other),
             (Some(reason), _) => {
-                body = body.child(
+                body = body_child(
+                    body,
                     div()
                         .text_xs()
                         .text_color(rgb(tokens.muted))
                         .child(format!("Rename unavailable: {}", reason.reason())),
+                    slots,
+                    BodySlot::Other,
                 )
             }
             _ => {
-                body = body
-                    .child(div().text_xs().text_color(rgb(tokens.muted)).child("Rename requires the bound text editor"))
+                body = body_child(
+                    body,
+                    div().text_xs().text_color(rgb(tokens.muted)).child("Rename requires the bound text editor"),
+                    slots,
+                    BodySlot::Other,
+                )
             }
         }
         let current = opacity_readout(plan.opacity)
             .map_or_else(|| "Opacity unavailable".to_owned(), |value| format!("Opacity {}", value.label));
-        body = body.child(div().text_sm().child(current));
-        body = body.child(opacity_track(plan, tokens, dispatch, mounted));
+        body = body_child(body, div().text_sm().child(current), slots, BodySlot::Other);
+        body = body_child(body, opacity_track(plan, tokens, dispatch, mounted), slots, BodySlot::OpacityTrack);
         if let Some(reason) = plan.opacity_disabled {
-            body = body.child(div().text_xs().text_color(rgb(tokens.muted)).child(reason.reason()));
+            body = body_child(
+                body,
+                div().text_xs().text_color(rgb(tokens.muted)).child(reason.reason()),
+                slots,
+                BodySlot::Other,
+            );
         } else {
-            body = body.child(div().text_xs().text_color(rgb(tokens.muted)).child("Whole-percent steps"));
-            let mut steps = div().flex().flex_wrap().gap_1();
+            body = body_child(
+                body,
+                div().text_xs().text_color(rgb(tokens.muted)).child("Whole-percent steps"),
+                slots,
+                BodySlot::Other,
+            );
+            let mut steps = measure_steps(div().flex().flex_wrap().gap_1(), measure);
             for (delta, suffix, title) in OPACITY_STEPS {
                 let handle = plan.handle.clone();
                 let disabled = plan.step_disabled(delta);
@@ -1109,9 +1348,14 @@ pub mod native {
                     (dispatch, mounted),
                 ));
             }
-            body = body.child(steps);
+            body = body_child(body, steps, slots, BodySlot::Other);
         }
-        body = body.child(div().text_sm().child(format!("Blend: {}", plan.blend.as_deref().unwrap_or("Unknown"))));
+        body = body_child(
+            body,
+            div().text_sm().child(format!("Blend: {}", plan.blend.as_deref().unwrap_or("Unknown"))),
+            slots,
+            BodySlot::Other,
+        );
         // Host owns disclosure state and real focus lifecycle.
         if blend_expanded {
             let mut choices = div()
@@ -1141,7 +1385,7 @@ pub mod native {
                     (dispatch, mounted),
                 ));
             }
-            body = body.child(choices);
+            body = body_child(body, choices, slots, BodySlot::BlendChoices);
         }
         body
     }
@@ -1181,6 +1425,50 @@ mod tests {
             label: None,
         }
     }
+
+    #[test]
+    fn measured_descendant_keeps_outer_target_and_clips_only_actual_inner_viewport() {
+        let rect = |left, top, width, height| TrackBounds { left, top, width, height };
+        let outer =
+            ScrollGeometry { bounds: rect(10.0, 20.0, 300.0, 100.0), offset: [0.0, -24.0], max_offset: [0.0, 400.0] };
+        let inner =
+            ScrollGeometry { bounds: rect(20.0, 200.0, 220.0, 60.0), offset: [0.0, -18.25], max_offset: [0.0, 800.0] };
+        // These are already measured window coordinates and the snapped
+        // ancestor-to-inner offset delta, not a row-height assumption.
+        let target = clipped_inner_child(rect(21.0, 199.0, 200.0, 44.0), inner, [0.0, -18.4]).unwrap();
+        assert_eq!(target.left, 21.0);
+        assert_eq!(target.top, 200.0);
+        assert_eq!(target.width, 200.0);
+        assert!((target.height - 24.6).abs() < 0.0001);
+        let measured = measured_property(target, outer, rect(10.0, 30.0, 300.0, 80.0), Some(inner)).unwrap();
+        assert_eq!(measured.target, target); // entirely beyond outer viewport, still reachable
+        assert_eq!(measured.viewport, rect(10.0, 30.0, 300.0, 80.0));
+        assert_eq!(measured.outer, outer);
+        assert_eq!(measured.inner, Some(inner));
+        assert!(clipped_inner_child(rect(21.0, 300.0, 200.0, 20.0), inner, [0.0, -18.4]).is_none());
+        assert!(clipped_inner_child(rect(21.0, 202.0, 200.0, 44.0), inner, [0.0, f32::NAN]).is_none());
+        assert!(measured_property(rect(1.0, 2.0, 0.0, 1.0), outer, outer.bounds, None).is_none());
+        assert!(measured_property(rect(f32::MAX, 2.0, 1.0, 1.0), outer, outer.bounds, None).is_none());
+        assert!(measured_property(target, outer, rect(1000.0, 1000.0, 1.0, 1.0), None).is_none());
+        let stale_offset = ScrollGeometry { offset: [0.0, -900.0], ..outer };
+        assert!(measured_property(target, stale_offset, outer.bounds, None).is_none());
+    }
+
+    #[test]
+    fn measured_body_routing_counts_actual_children_and_never_guesses_missing_positions() {
+        use BodySlot::{BlendChoices, OpacityTrack, Other};
+        let enabled = [Other, Other, Other, OpacityTrack, Other, Other, Other, BlendChoices];
+        let disabled = [Other, Other, Other, OpacityTrack, Other, Other, BlendChoices];
+        let blend = MeasureTarget::BlendChoice { ordinal: 2, mode: 33, count: 3 };
+        assert_eq!(measured_body_index(&enabled, enabled.len(), blend), Some(7));
+        assert_eq!(measured_body_index(&disabled, disabled.len(), blend), Some(6));
+        assert_eq!(measured_body_index(&enabled, enabled.len(), MeasureTarget::OpacityTrack), Some(3));
+        assert_eq!(measured_body_index(&enabled, enabled.len() - 1, blend), None);
+        assert_eq!(measured_body_index(&enabled[..7], 7, blend), None);
+        assert_eq!(measured_body_index(&[OpacityTrack, OpacityTrack], 2, MeasureTarget::OpacityTrack), None);
+        assert_eq!(measured_body_index(&enabled, enabled.len(), MeasureTarget::OpacityStep(0)), None);
+    }
+
     fn modes() -> Vec<flat::BlendChoice> {
         vec![
             flat::BlendChoice { id: 7, label: "Normal".into() },
