@@ -10,8 +10,8 @@ use egui::{Align2, Color32, Rect, Sense, Ui, UiBuilder, Vec2, pos2, vec2};
 use menrva_core::{HueControl, Palettes, SLIDER_HUES, hue_at, hue_position};
 
 use crate::colours::{
-    self, EMPTY_SLOT, HarmonyKind, Mode, Pickers, SWATCH_EDGE, hex_pad, hex_row, hsv_to_rgb,
-    hue_slider, of_hex, paint_fixed_row, rgb_of, set, slider_row, srgb, take_rgb, to_hex,
+    self, EMPTY_SLOT, HarmonyKind, Mode, Pickers, SWATCH_EDGE, hex_pad, hex_row, hsv_to_rgb, hue_slider, of_hex,
+    paint_fixed_row, rgb_of, set, slider_row, srgb, take_rgb, to_hex,
 };
 use crate::look::{Look, Weight, argb, pc, text};
 use crate::panel::{self, PANEL_TITLE};

@@ -132,7 +132,9 @@ pub enum Act {
     GestureControls,
     CanvasInfo,
     /// Turn only the viewport, never the artwork's pixels.
-    RotateView { clockwise: bool },
+    RotateView {
+        clockwise: bool,
+    },
     ResetViewRotation,
     Study(menrva_core::ViewStudy),
     StudyGrey,
@@ -4729,11 +4731,8 @@ mod tests {
     #[test]
     fn canvas_rotation_actions_are_reachable_and_not_offered_on_models() {
         let prefs = Prefs::default();
-        let rotation = [
-            Act::RotateView { clockwise: true },
-            Act::RotateView { clockwise: false },
-            Act::ResetViewRotation,
-        ];
+        let rotation =
+            [Act::RotateView { clockwise: true }, Act::RotateView { clockwise: false }, Act::ResetViewRotation];
         let showing = Showing::default();
         let menu = groups(1, &showing, &prefs);
         let commands = command_rows(&showing, &prefs);

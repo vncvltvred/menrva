@@ -910,8 +910,7 @@ impl Gpu {
 
     /// Whether an Android recovery choice or `WGPU_BACKEND` names the only backends to try.
     pub fn backends_named() -> bool {
-        android_backend_override().is_some()
-            || wgpu::Backends::from_env().is_some_and(|b| !b.is_empty())
+        android_backend_override().is_some() || wgpu::Backends::from_env().is_some_and(|b| !b.is_empty())
     }
 
     /// The GPUs `backends` sees, as each says what it is, from an instance of their own: no device
