@@ -4,15 +4,15 @@
 #![cfg(all(unix, feature = "native-viewport"))]
 
 use menrva_core::{
-    ArtworkStore, CanvasSession, PenSample, PointerKind,
+    ArtworkStore, CanvasSession, PenSample, PointerKind, ThumbnailImage,
     material_status::MaterialOwnerKind,
     oil_curing::{Environment, Formulation, Medium, OilFamily},
-    saved_artwork_has_oil_store,
+    read_upright, saved_artwork_has_oil_store,
     spectral_palette::Palette,
     wet_material::{CureSettings, WetSettings},
     wet_optics::CapturedCell,
 };
-use menrva_engine::profile::Profile;
+use menrva_engine::{native, profile::Profile};
 use menrva_gpu::{Gpu, wgpu};
 use menrva_gpui_experiment::{
     dispatch::{Progress, SessionToken},
@@ -194,6 +194,74 @@ fn store_bytes(files: &BTreeMap<PathBuf, Vec<u8>>, layer: u64) -> Check<&[u8]> {
     Ok(bytes)
 }
 
+// Native layer PNGs are premultiplied RGBA8 and may omit clear bottom/right
+// pixels (shipping project::layer_file_bytes). Restore only that documented
+// transparent padding; never resize or unpremultiply the source witness.
+fn top_left_layer_pixels(packed: &[u8], width: u32, height: u32) -> Check<Vec<u8>> {
+    if width == 0 || height == 0 || width > SIDE || height > SIDE {
+        return Err("Invalid saved native layer extent".into());
+    }
+    let row = width as usize * 4;
+    if packed.len() != row * height as usize {
+        return Err("Invalid saved native layer byte count".into());
+    }
+    let canvas_row = SIDE as usize * 4;
+    let mut full = vec![0; canvas_row * SIDE as usize];
+    for (to, from) in full.chunks_exact_mut(canvas_row).zip(packed.chunks_exact(row)) {
+        to.get_mut(..row)
+            .ok_or("Native row exceeds canvas")?
+            .copy_from_slice(from);
+    }
+    Ok(full)
+}
+
+#[test]
+fn native_pixel_witness_pads_only_clear_right_and_bottom() -> Check {
+    let packed = [1, 2, 3, 4, 10, 20, 30, 40, 5, 6, 7, 8, 50, 60, 70, 80];
+    let full = top_left_layer_pixels(&packed, 2, 2)?;
+    let stride = SIDE as usize * 4;
+    assert_eq!(full.len(), stride * SIDE as usize);
+    assert_eq!(full.get(..8), packed.get(..8));
+    assert_eq!(full.get(stride..stride + 8), packed.get(8..));
+    assert!(full.get(8..stride).ok_or("Right padding")?.iter().all(|b| *b == 0));
+    assert!(full.get(stride + 8..).ok_or("Bottom padding")?.iter().all(|b| *b == 0));
+    assert!(top_left_layer_pixels(&packed, SIDE + 1, 1).is_err());
+    assert!(top_left_layer_pixels(&packed, 0, 2).is_err());
+    assert!(top_left_layer_pixels(&packed, 2, 3).is_err());
+    Ok(())
+}
+
+fn layer_pixel_witness(files: &BTreeMap<PathBuf, Vec<u8>>, layer: u64) -> Check<Vec<u8>> {
+    let path = PathBuf::from("layers").join(format!("{layer}.png"));
+    let bytes = files.get(&path).ok_or("No saved native layer PNG")?;
+    let image = read_upright(bytes).map_err(detail)?;
+    let rgba = image.as_rgba8().ok_or("Native saved PNG must be RGBA8")?;
+    let full = top_left_layer_pixels(rgba.as_raw(), rgba.width(), rgba.height())?;
+    assert!(
+        full.chunks_exact(4).any(|p| p.get(3).is_some_and(|a| *a > 0)),
+        "The independent native source layer must contain actual nonblank paint"
+    );
+    assert!(
+        full.chunks_exact(4).any(|p| p.get(3) == Some(&0)),
+        "The synthetic painted source must also contain actual transparent space"
+    );
+    Ok(full)
+}
+
+fn composite_witness(session: &CanvasSession) -> Check<ThumbnailImage> {
+    // Whole actual premultiplied composite, not a screen/ICC-calibrated image.
+    // This square 96x96 source fits the exact requested SIDE without scaling.
+    let picture = session.canvas_thumbnail(SIDE).ok_or("No actual composite readback")?;
+    assert_eq!((picture.width, picture.height), (SIDE, SIDE));
+    assert_eq!(picture.rgba.len(), SIDE as usize * SIDE as usize * 4);
+    let first = picture.rgba.get(..4).ok_or("No actual first pixel")?;
+    assert!(
+        picture.rgba.chunks_exact(4).any(|p| p != first),
+        "A uniformly blank composite cannot qualify paint fidelity"
+    );
+    Ok(picture)
+}
+
 fn retire(doc: &mut DocumentSession, token: SessionToken) -> Check<Stamp> {
     doc.begin_retirement(token).map_err(detail)?;
     assert_eq!(doc.advance(token).map_err(detail)?, Progress::Executed);
@@ -282,6 +350,7 @@ fn native_aged_material_history_survives_gallery_reopen_but_not_compatible_copy(
     drop(source);
     let persisted = retained_files(Path::new(&dir))?;
     let expected_store = store_bytes(&persisted, aged.layer())?;
+    let expected_pixels = layer_pixel_witness(&persisted, aged.layer())?;
 
     // The reviewed native route retains Gallery binding. This is not package import.
     let mut doc =
@@ -315,6 +384,14 @@ fn native_aged_material_history_survives_gallery_reopen_but_not_compatible_copy(
     let state = doc.snapshot(token).map_err(detail)?;
     assert_eq!(state.stamp, redone.after);
     assert!(state.dirty && state.private_material);
+    let before_copy = {
+        let s = doc
+            .frame_source(token)
+            .map_err(detail)?
+            .upgrade()
+            .ok_or("Native composite source")?;
+        composite_witness(&s)?
+    };
 
     // Copy authorization is independent of native save/close authority.
     let copy = scratch.0.join("compatible.procraft");
@@ -337,7 +414,25 @@ fn native_aged_material_history_survives_gallery_reopen_but_not_compatible_copy(
     assert_eq!(receipt.path, copy);
     assert!(doc.snapshot(token).map_err(detail)?.dirty);
     let package_bytes = fs::read(&copy).map_err(detail)?;
-    assert!(!package_bytes.is_empty());
+    // The shipping native package decoder exposes the actual premultiplied
+    // paint payload; choose its actual sole paint layer, not the old ID
+    // (compatible export re-seeds document layer IDs).
+    let decoded = native::read(&package_bytes).map_err(detail)?;
+    let mut paints = decoded.document.colour_layer_ids();
+    let package_layer = paints.next().ok_or("Missing compatible paint layer")?;
+    assert!(
+        paints.next().is_none(),
+        "The single-paint-layer fixture must remain single"
+    );
+    assert_eq!(package_layer, decoded.document.current());
+    let mut matches = decoded.pixels.iter().filter(|(layer, _)| *layer == package_layer);
+    let (_, pixels) = matches.next().ok_or("Missing compatible paint pixels")?;
+    assert!(matches.next().is_none());
+    assert_eq!(
+        pixels.as_slice(),
+        expected_pixels.as_slice(),
+        "Exact visible premultiplied layer bytes"
+    );
 
     // Save As through native owner; compare complete persisted private store,
     // including all seven plane payloads, palette, chronological book and digests.
@@ -353,6 +448,7 @@ fn native_aged_material_history_survives_gallery_reopen_but_not_compatible_copy(
     assert_ne!(directory, dir);
     let saved = retained_files(Path::new(&directory))?;
     assert_eq!(store_bytes(&saved, aged.layer())?, expected_store);
+    assert_eq!(layer_pixel_witness(&saved, aged.layer())?, expected_pixels);
     assert_eq!(retained_files(Path::new(&dir))?, persisted);
     let state = doc.snapshot(token).map_err(detail)?;
     assert_eq!(state.stamp, stamp);
@@ -371,6 +467,7 @@ fn native_aged_material_history_survives_gallery_reopen_but_not_compatible_copy(
     let state = doc.snapshot(imported).map_err(detail)?;
     assert!(state.dirty && !state.private_material && state.directory.is_none());
     assert_eq!((state.width, state.height), (SIDE, SIDE));
+    assert_eq!(state.current_layer.as_ref().map(|(id, _)| *id), Some(package_layer.0));
     renderer_bind(&doc, imported, &gpu)?;
     {
         let s = doc
@@ -381,6 +478,11 @@ fn native_aged_material_history_survives_gallery_reopen_but_not_compatible_copy(
         assert_eq!(s.profile(), "sRGB IEC61966-2.1");
         assert_eq!(s.material_custody_status().kind, MaterialOwnerKind::Ordinary);
         assert!(s.capture_wet_optical_cell(aged.at()).is_err());
+        assert_eq!(
+            composite_witness(&s)?,
+            before_copy,
+            "Exact compatible composite after actual rebind"
+        );
     }
     assert!(!doc.snapshot(imported).map_err(detail)?.can_undo);
     let reviewed = retire(&mut doc, imported)?;
