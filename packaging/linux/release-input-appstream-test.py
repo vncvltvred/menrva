@@ -20,7 +20,7 @@ VARIANTS = release.APPSTREAM
 DESKTOP = (LINUX / "procraft.desktop").read_bytes()
 
 
-def archive(directory, version, arch, entries):
+def archive(directory, version, arch, entries, *, overrides=None):
     directory.mkdir()
     root = f"menrva-{version}-linux-{arch}"
     path = directory / (root + ".tar.gz")
@@ -38,6 +38,7 @@ def archive(directory, version, arch, entries):
                 elf[:6] = b"\x7fELF\x02\x01"
                 elf[18:20] = release.ARCH[arch].to_bytes(2, "little")
                 data = bytes(elf)
+            data = (overrides or {}).get(name, data)
             member = tarfile.TarInfo(root + "/" + name)
             member.size = len(data)
             tar.addfile(member, io.BytesIO(data))
@@ -166,6 +167,17 @@ for name in (args[8], args[10]):
             assert_admission(path, sums, "1.2.3", target, source, True)
             assert_admission(path, sums, "1.2.3", target, None, True)
             positives += 2
+            for name in ("share/doc/procraft/NOTICE", "share/mime/packages/procraft.xml",
+                         "share/icons/hicolor/64x64/apps/menrva.png", "share/doc/procraft/papirus/README.md"):
+                path, sums = archive(root / f"{target}-zero-{name.rsplit('/', 1)[-1]}",
+                                     "1.2.3", target, current, overrides={name: b""})
+                assert_admission(path, sums, "1.2.3", target, source, False, "empty required")
+                assert_admission(path, sums, "1.2.3", target, None, False, "empty required")
+                refusals += 2
+            path, sums = archive(root / f"{target}-optional-empty", "1.2.3", target,
+                                 current + [("share/optional-empty.txt", b"")])
+            assert_admission(path, sums, "1.2.3", target, source, True)
+            positives += 1
             for label, entries, reason in (
                 ("swapped", [(modern, current_bytes[legacy]), (legacy, current_bytes[modern])], "differs"),
                 ("raw", [(modern, original_component), (legacy, current_bytes[legacy])], "differs"),

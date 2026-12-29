@@ -97,6 +97,8 @@ def inspect(archive,version,arch,*,selected_source=None):
                 if rel in APPSTREAM and not m.isreg():
                     raise ValueError("non-regular archive AppStream metadata")
                 if m.isdir():continue
+                if rel in required and m.size == 0:
+                    raise ValueError(f"empty required release payload: {rel}")
                 found.add(rel);total+=m.size
                 if total>1024**3:raise ValueError("archive budget exceeded")
                 if rel in APPSTREAM:
