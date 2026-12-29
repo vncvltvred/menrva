@@ -321,8 +321,23 @@ impl<W: Copy + Eq> WorkspacePointerBridge<W> {
         self.owner.handle(target).map_err(BridgeError::from)
     }
 
+    // A current live snapshot may become ready after the rendered Work
+    // frame (e.g. worker drainage), but cannot make a modal or hidden
+    // frame into a live hit target.
+    fn rendered_work_matches(&self, snapshot: Snapshot) -> bool {
+        self.current_frame.is_some_and(|frame| {
+            frame.context == snapshot.context
+                && frame.preferences == snapshot.preferences
+                && frame.admission.window_active
+                && frame.admission.work_visible
+                && frame.admission.unmodal
+        })
+    }
+
     pub fn pointer_enabled(&self, window: W, snapshot: Snapshot) -> bool {
-        window == self.window && !self.blocks_canvas() && snapshot.admission.ready() && snapshot.route.is_some()
+        self.step_enabled(window, snapshot)
+            && snapshot.route.is_some()
+            && self.current_frame.is_some_and(|frame| frame.route == snapshot.route)
     }
 
     /// Semantic increments are independent of the physical pointer route.
@@ -331,9 +346,7 @@ impl<W: Copy + Eq> WorkspacePointerBridge<W> {
         window == self.window
             && !self.blocks_canvas()
             && snapshot.admission.ready()
-            && self
-                .current_frame
-                .is_some_and(|frame| frame.context == snapshot.context && frame.preferences == snapshot.preferences)
+            && self.rendered_work_matches(snapshot)
     }
 
     /// Called once in the root's capture phase. A fresh press belongs to that
@@ -502,6 +515,9 @@ impl<W: Copy + Eq> WorkspacePointerBridge<W> {
         }
         if self.blocks_canvas() {
             return Effect::refused(BridgeError::Retiring);
+        }
+        if !self.step_enabled(window, snapshot) {
+            return Effect::refused(PointerError::NotAdmitted);
         }
         let receipt = match self.owner.step(
             handle,
@@ -929,6 +945,45 @@ mod tests {
         assert!(bridge.blocks_canvas());
         assert!(!bridge.invalidate(99).consumed);
         assert!(bridge.blocks_canvas());
+        Ok(())
+    }
+
+    #[test]
+    fn old_fractional_geometry_route_or_non_work_frame_never_admit_new_splitter() -> Check {
+        use crate::workspace_splitter::SizePreference;
+        let (mut bridge, state, _) = framed()?;
+        // Floor-to-logical-point plans may retain their integer width when
+        // actual window bounds or display scale changes. The host's fresh
+        // geometry stamp is still mandatory before admitting a handle.
+        let mut moved = state;
+        moved.context.stamp.geometry += 1;
+        assert!(!bridge.pointer_enabled(WINDOW, moved));
+        assert!(!bridge.step_enabled(WINDOW, moved));
+        assert!(bridge.capture_down(WINDOW, Some(moved), Origin::Gpui, press).dispatch.is_none());
+        let mut size_changed = state;
+        size_changed.preferences.set(SizePreference { target: TARGET, extent: 300 });
+        assert!(!bridge.pointer_enabled(WINDOW, size_changed));
+        let mut native = state;
+        native.route = Some(PointerRoute::IdentifiedNativeMouse(NonZeroU64::MIN));
+        assert!(!bridge.pointer_enabled(WINDOW, native));
+        let origin = Origin::IdentifiedNativeMouse(NonZeroU64::MIN);
+        assert!(bridge.capture_down(WINDOW, Some(native), origin, press).dispatch.is_none());
+        // Semantic admission deliberately does not depend on mouse identity.
+        assert!(bridge.step_enabled(WINDOW, native));
+        for (generation, admission) in [
+            (2, WorkspaceAdmission { unmodal: false, ..state.admission }),
+            (3, WorkspaceAdmission { work_visible: false, ..state.admission }),
+            (4, WorkspaceAdmission { window_active: false, ..state.admission }),
+        ] {
+            checked(bridge.frame(WINDOW, generation, Snapshot { admission, ..state }).plan)?;
+            let (handle, _) = checked(bridge.handle(WINDOW, TARGET))?;
+            assert!(!bridge.pointer_enabled(WINDOW, state));
+            assert!(!bridge.step_enabled(WINDOW, state));
+            assert!(bridge.step(WINDOW, handle, state, true, Step::Grow).terminal.is_none());
+        }
+        checked(bridge.frame(WINDOW, 5, native).plan)?;
+        assert!(bridge.pointer_enabled(WINDOW, native));
+        assert!(bridge.capture_down(WINDOW, Some(native), origin, press).dispatch.is_some());
         Ok(())
     }
 
