@@ -1,6 +1,8 @@
 //! 3D painting's view of a model: its triangles drawn textured (each part's albedo over its base
 //! colour) and lit, seen by a camera orbiting it, into a target with a depth buffer of its own.
 
+use std::sync::{Arc, OnceLock};
+
 use menrva_engine::geom::{IRect, apart};
 use menrva_engine::mesh::Mesh;
 
@@ -288,6 +290,19 @@ pub struct ProjectedCarry {
     pub drew: bool,
 }
 
+/// A checked projection's same ordered changed rectangles, owned once
+/// by a pending producer and, where they equal the cumulative footprint,
+/// by the exact retained landing. The existing Vec API remains available.
+pub struct SharedProjectedCarry {
+    pub parts: Arc<Vec<IRect>>,
+    pub drew: bool,
+}
+
+fn share_regions(parts: Vec<IRect>) -> Arc<Vec<IRect>> {
+    static EMPTY: OnceLock<Arc<Vec<IRect>>> = OnceLock::new();
+    if parts.is_empty() { EMPTY.get_or_init(|| Arc::new(Vec::new())).clone() } else { Arc::new(parts) }
+}
+
 /// Where a stroke is carried on, not to all of the texture: `parts` of it (none meeting another),
 /// the rest left as it is, or cleared if it is carried `afresh`.
 #[derive(Clone, Copy)]
@@ -535,6 +550,15 @@ struct PartGpu {
     /// The albedo with its smaller levels, once given, so a far or slanting surface shows it
     /// filtered rather than speckled.
     mips: Option<Levels>,
+}
+
+/// One immutable accumulated bitset at one exact landing. Cumulative
+/// rectangles are only materialized when consumed, or are the very
+/// same already-produced changed rectangles at a fresh/full landing.
+struct CarriedLanding {
+    landing: Landing,
+    squares: Vec<u32>,
+    regions: OnceLock<Arc<Vec<IRect>>>,
 }
 
 /// One immutable destination subresource in an albedo chain, and at most
@@ -789,7 +813,11 @@ pub struct MeshView {
     on_screen: Option<SeenVertices>,
     /// How the stroke being carried on was last carried, and the squares it has reached so far (a
     /// bit each: see [`carry_tiles`]).
-    carried: Option<(Landing, Vec<u32>)>,
+    carried: Option<CarriedLanding>,
+    #[cfg(test)]
+    former_cumulative_region_recompute: bool,
+    #[cfg(test)]
+    cumulative_region_builds: std::cell::Cell<usize>,
     #[cfg(test)]
     former_tile_rects: bool,
     #[cfg(test)]
@@ -1505,6 +1533,10 @@ impl MeshView {
             former_unproved_projection_geometry: false,
             on_screen: None,
             carried: None,
+            #[cfg(test)]
+            former_cumulative_region_recompute: false,
+            #[cfg(test)]
+            cumulative_region_builds: std::cell::Cell::new(0),
             #[cfg(test)]
             former_tile_rects: false,
             #[cfg(test)]
@@ -2952,6 +2984,21 @@ impl MeshView {
         carry: &StrokeCarry<'_>,
         target: &wgpu::TextureView,
     ) -> Option<ProjectedCarry> {
+        let shared = self.carry_stroke_checked_shared(gpu, encoder, carry, target)?;
+        let parts = Arc::try_unwrap(shared.parts).unwrap_or_else(|p| (*p).clone());
+        Some(ProjectedCarry { parts, drew: shared.drew })
+    }
+
+    /// The exact same checked encoder, retaining shared ownership of
+    /// changed and cumulative region receipts without changing the
+    /// existing Vec-returning API.
+    pub fn carry_stroke_checked_shared(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        carry: &StrokeCarry<'_>,
+        target: &wgpu::TextureView,
+    ) -> Option<SharedProjectedCarry> {
         let size = (carry.size.0.max(1), carry.size.1.max(1));
         let carried = carry.was.map_or(Carried::Stroke, Carried::Laid);
         let part = carry.part;
@@ -2962,27 +3009,46 @@ impl MeshView {
                 self.carry_whole_checked(gpu, encoder, part, carry.stroke, carry.bounds, size, target, carried)?;
             let mut squares = self.no_squares();
             self.mark_squares(&mut squares, reach);
-            self.carried = Some((landing, squares));
-            let parts = if reach.is_empty() { Vec::new() } else { vec![reach] };
-            return Some(ProjectedCarry { parts, drew: true });
+            // The whole reference returns the conservative geometry
+            // rectangle; its cumulative region still comes from the
+            // tile-rounded bitset, not from that different rectangle.
+            self.carried = Some(CarriedLanding { landing, squares, regions: OnceLock::new() });
+            let parts = share_regions(if reach.is_empty() { Vec::new() } else { vec![reach] });
+            return Some(SharedProjectedCarry { parts, drew: true });
         }
-        let (again, all, afresh) = match (carry.fresh, before) {
-            (Some(fresh), Some((was, reached))) if was == landing => {
+        #[cfg(test)]
+        let former = self.former_cumulative_region_recompute;
+        #[cfg(not(test))]
+        let former = false;
+        let (again, all, afresh, retained) = match (carry.fresh, before) {
+            (Some(fresh), Some(CarriedLanding { landing: was, squares: reached, regions })) if was == landing => {
                 let again = self.squares_under(&landing, fresh);
-                let all = reached.iter().zip(&again).map(|(a, b)| a | b).collect();
-                (again, all, false)
+                let all: Vec<_> = reached.iter().zip(&again).map(|(a, b)| a | b).collect();
+                // Only identical cumulative bits at the same exact
+                // landing can reuse an already materialized footprint.
+                let retained = (!former && all == reached).then_some(regions);
+                (again, all, false, retained)
             }
             // a stroke's first time; or the model has turned under it, say: all of it as it lands
             // now, and gone from where it did
             (_, before) => {
                 let mut all = self.squares_under(&landing, carry.bounds);
-                if let Some((_, reached)) = before.filter(|(was, _)| was.part == part) {
-                    all.iter_mut().zip(&reached).for_each(|(a, b)| *a |= b);
+                if let Some(old) = before.filter(|old| old.landing.part == part) {
+                    all.iter_mut().zip(&old.squares).for_each(|(a, b)| *a |= b);
                 }
-                (all.clone(), all, true)
+                (all.clone(), all, true, None)
             }
         };
-        let parts = self.square_parts(&again);
+        let same = !former && again == all;
+        let parts = if same {
+            retained
+                .as_ref()
+                .and_then(OnceLock::get)
+                .cloned()
+                .unwrap_or_else(|| share_regions(self.square_parts(&again)))
+        } else {
+            share_regions(self.square_parts(&again))
+        };
         let drew = afresh || !parts.is_empty();
         if drew {
             let only = Only { parts: &parts, afresh };
@@ -2990,8 +3056,12 @@ impl MeshView {
                 return None;
             }
         }
-        self.carried = Some((landing, all));
-        Some(ProjectedCarry { parts, drew })
+        let regions = retained.unwrap_or_default();
+        if same && regions.get().is_none() {
+            let _ = regions.set(parts.clone());
+        }
+        self.carried = Some(CarriedLanding { landing, squares: all, regions });
+        Some(SharedProjectedCarry { parts, drew })
     }
 
     fn stroke_landing(&mut self, part: usize, size: (u32, u32)) -> Landing {
@@ -3006,7 +3076,7 @@ impl MeshView {
     /// any linked material consumes its Color coverage.
     pub fn carried_matches_landing(&mut self, part: usize, size: (u32, u32)) -> bool {
         let landing = self.stroke_landing(part, size);
-        self.carried.as_ref().is_some_and(|(was, _)| *was == landing)
+        self.carried.as_ref().is_some_and(|was| was.landing == landing)
     }
 
     /// A failed external producer must retire the tentative reached
@@ -3018,7 +3088,24 @@ impl MeshView {
     /// The parts of its texture the stroke being carried on has reached so far, none meeting
     /// another (see [`MeshView::carry_stroke`]).
     pub fn carried_parts(&self) -> Vec<IRect> {
-        self.carried.as_ref().map_or_else(Vec::new, |(_, squares)| self.square_parts(squares))
+        (*self.carried_parts_shared()).clone()
+    }
+
+    /// Reuse the exact cumulative footprint for multiple consumers of the
+    /// same accepted producer. The caller proves the producer before using
+    /// these rectangles; invalidating carried state also retires its cache.
+    pub fn carried_parts_shared(&self) -> Arc<Vec<IRect>> {
+        let Some(carried) = self.carried.as_ref() else { return share_regions(Vec::new()) };
+        let build = || {
+            #[cfg(test)]
+            self.cumulative_region_builds.set(self.cumulative_region_builds.get() + 1);
+            share_regions(self.square_parts(&carried.squares))
+        };
+        #[cfg(test)]
+        if self.former_cumulative_region_recompute {
+            return build();
+        }
+        carried.regions.get_or_init(build).clone()
     }
 
     /// Carries strokes on whole each time and makes an albedo's levels all again (`on`), as before
@@ -7905,6 +7992,203 @@ mod tests {
         assert_eq!(paired(&mut view), revealed);
         assert_eq!(view.projection_range_work.snapshot_refills, 3);
         assert_eq!(view.projection_range_work.former_flatten_calls * 2, view.projection_range_work.calls);
+        assert_eq!(gpu.errors(), 0);
+    }
+
+    #[test]
+    fn native_accumulated_region_receipt_reuses_only_exact_landing_and_bits() {
+        use crate::{Canvas, StrokeStyle, StrokeTool};
+        use menrva_engine::document::Document;
+        use menrva_engine::geom::Vec2;
+        use menrva_engine::stroke::Stamp;
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE ACCUMULATED REGION RECEIPT");
+        };
+        const SIDE: u32 = 128;
+        const SCREEN: u32 = 200;
+        let mesh = menrva_engine::mesh::read_obj(
+            "v -2 -1 0\nv -0.3 -1 0\nv -0.3 1 0\nv -2 1 0\n\
+             v 0.3 -1 0\nv 2 -1 0\nv 2 1 0\nv 0.3 1 0\n\
+             vt 0.05 0.2\nvt 0.36 0.2\nvt 0.36 0.8\nvt 0.05 0.8\n\
+             vt 0.64 0.2\nvt 0.95 0.2\nvt 0.95 0.8\nvt 0.64 0.8\n\
+             usemtl A\nf 1/1 2/2 3/3 4/4\nf 5/5 6/6 7/7 8/8\n",
+            None,
+        )
+        .unwrap();
+        assert_eq!(mesh.parts.len(), 1);
+        let run = |former: bool, whole: bool| {
+            let mut view = MeshView::with_samples(&gpu, &mesh, SIDE, ALBEDO, 1);
+            view.orbit = Orbit { target: [0.0; 3], rotation: UNTURNED, distance: 6.0, fov: 0.9 };
+            view.former_cumulative_region_recompute = former;
+            view.carry_whole_each_time(whole);
+            let mut screen_doc = Document::new(SCREEN, SCREEN);
+            let mut screen = Canvas::new(&gpu, &screen_doc).unwrap();
+            screen.begin_stroke(screen_doc.current(), StrokeStyle::new(StrokeTool::Paint, [0.7, 0.1, 0.3], 1.0));
+            let target = |amount| {
+                let mut doc = Document::new(SIDE, SIDE);
+                doc.background_visible = false;
+                let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+                canvas.begin_drawn_stroke(doc.current(), StrokeStyle::new(StrokeTool::Paint, [amount; 3], 1.0));
+                (doc, canvas)
+            };
+            let (mut color_doc, mut color) = target(0.7);
+            let (mut rough_doc, mut rough) = target(0.2);
+            let (mut metal_doc, mut metal) = target(0.8);
+            let raw = |c: &Canvas| {
+                if c.stroke_format() == wgpu::TextureFormat::Rgba8Unorm {
+                    read_texture(&gpu, c.stroke_view().texture(), SIDE, SIDE).unwrap()
+                } else {
+                    c.stroke_floats(&gpu)
+                        .unwrap()
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|v| v.to_bits().to_le_bytes())
+                        .collect()
+                }
+            };
+            let mut bounds = IRect::EMPTY;
+            let mut prior: Option<Arc<Vec<IRect>>> = None;
+            let mut receipts = Vec::new();
+            for phase in 0..5 {
+                let point = match phase {
+                    0 => Some(Vec2::new(64.0, 100.0)),
+                    1 => Some(Vec2::new(136.0, 100.0)),
+                    4 => Some(Vec2::new(132.0, 113.0)),
+                    _ => None,
+                };
+                let fresh = if let Some(point) = point {
+                    screen.add_stamps(&[Stamp::round(point, 6.0, 1.0)]);
+                    screen.render(&gpu, &mut screen_doc, None);
+                    IRect::around(point, 8.0)
+                } else {
+                    IRect::EMPTY
+                };
+                bounds = bounds.union(fresh);
+                if phase == 3 {
+                    view.orbit.rotation = Orbit::rotation_of(0.12, 0.06);
+                }
+                let mut carry = StrokeCarry {
+                    part: 0,
+                    stroke: screen.stroke_view(),
+                    was: None,
+                    size: (SCREEN, SCREEN),
+                    bounds,
+                    fresh: (phase != 0).then_some(fresh),
+                };
+                let mut e = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("actual cumulative receipt"),
+                });
+                let mut projection =
+                    view.carry_stroke_checked_shared(&gpu, &mut e, &carry, color.stroke_target()).unwrap();
+                if phase == 4 {
+                    // The actual current producer was encoded but refused.
+                    // Neither its prospective changed nor cumulative
+                    // rectangles can authorize a consumer.
+                    gpu.refuse_work(true);
+                    let refused = gpu.submit_proved(e);
+                    gpu.refuse_work(false);
+                    assert!(refused.is_err());
+                    view.invalidate_carried_stroke();
+                    assert!(view.carried_parts_shared().is_empty());
+                    carry.fresh = None;
+                    let mut e = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("exact cumulative full retry"),
+                    });
+                    projection = view.carry_stroke_checked_shared(&gpu, &mut e, &carry, color.stroke_target()).unwrap();
+                    gpu.submit_proved(e).unwrap();
+                } else if projection.drew {
+                    gpu.submit_proved(e).unwrap();
+                }
+                let before = view.cumulative_region_builds.get();
+                let all = view.carried_parts_shared();
+                let repeated_a = view.carried_parts_shared();
+                let repeated_b = view.carried_parts_shared();
+                assert_eq!(all, repeated_a);
+                assert_eq!(all, repeated_b);
+                let builds = view.cumulative_region_builds.get() - before;
+                assert!(!all.is_empty());
+                if former {
+                    assert_eq!(builds, 3);
+                } else {
+                    assert!(Arc::ptr_eq(&all, &repeated_a) && Arc::ptr_eq(&all, &repeated_b));
+                    if whole {
+                        assert_eq!(builds, 1, "whole reference cumulative region is not the raw reach rectangle");
+                        assert!(!Arc::ptr_eq(&all, &projection.parts));
+                    } else {
+                        match phase {
+                            0 | 3 | 4 => {
+                                assert_eq!(
+                                    builds, 0,
+                                    "fresh accepted identical changed and cumulative bits share directly"
+                                );
+                                assert!(Arc::ptr_eq(&all, &projection.parts));
+                            }
+                            1 => {
+                                assert_eq!(builds, 1, "new disjoint cumulative footprint materialized lazily once");
+                                assert_ne!(all, projection.parts);
+                            }
+                            2 => {
+                                assert_eq!(builds, 0);
+                                assert!(Arc::ptr_eq(&all, prior.as_ref().unwrap()));
+                                assert!(!projection.drew && projection.parts.is_empty());
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                }
+                color.stroke_drawn_in(&projection.parts);
+                receipts.push((projection.parts.as_ref().clone(), all.as_ref().clone(), raw(&color)));
+                prior = Some(all);
+            }
+            let all = view.carried_parts_shared();
+            let mut e = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("actual linked cumulative material"),
+            });
+            for (slot, (c, amount)) in [(&rough, 0.2), (&metal, 0.8)].into_iter().enumerate() {
+                let look = MaterialLook { amount, source: None, tile: 84.0, follows_camera: false };
+                assert!(view.carry_material_checked(
+                    &gpu,
+                    &mut e,
+                    0,
+                    slot,
+                    color.stroke_view(),
+                    &look,
+                    c.stroke_target(),
+                    &all,
+                    true
+                ));
+            }
+            gpu.submit_proved(e).unwrap();
+            let reach = all.iter().copied().fold(IRect::EMPTY, IRect::union);
+            let footprint = view.footprint(&gpu, color.stroke_view(), reach).unwrap();
+            assert!(!footprint.is_empty());
+            let finish = |c: &mut Canvas, doc: &mut Document| {
+                c.stroke_drawn_in(&all);
+                c.end_stroke_within(footprint.clone());
+                c.render(&gpu, doc, None);
+                let after = c.read_layer(&gpu, doc.current()).unwrap();
+                assert!(after.chunks_exact(4).any(|p| p[3] > 0));
+                c.undo();
+                c.render(&gpu, doc, None);
+                assert!(c.read_layer(&gpu, doc.current()).unwrap().iter().all(|&v| v == 0));
+                c.redo();
+                c.render(&gpu, doc, None);
+                assert_eq!(c.read_layer(&gpu, doc.current()).unwrap(), after);
+                after
+            };
+            let cp = finish(&mut color, &mut color_doc);
+            let rp = finish(&mut rough, &mut rough_doc);
+            let mp = finish(&mut metal, &mut metal_doc);
+            assert_ne!(rp, mp);
+            (receipts, footprint, cp, rp, mp)
+        };
+        for whole in [false, true] {
+            assert_eq!(
+                run(true, whole),
+                run(false, whole),
+                "exact changed and cumulative regions, actual Color/material/history"
+            );
+        }
         assert_eq!(gpu.errors(), 0);
     }
 

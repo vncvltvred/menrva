@@ -1252,7 +1252,7 @@ struct MaterialPreview {
     dirty: IRect,
     next: usize,
     recovering: bool,
-    pending: Option<(Vec<IRect>, menrva_gpu::PendingProduction)>,
+    pending: Option<(Arc<Vec<IRect>>, menrva_gpu::PendingProduction)>,
 }
 
 enum MaterialPreviewStatus {
@@ -1397,7 +1397,11 @@ fn carry_material_preview(
             follows_camera: material.follows_camera,
         };
         let whole = preview.recovering || target.spreads_changes(&set.doc);
-        let parts = if whole { view.carried_parts() } else { vec![preview.dirty.union(target.waiting_to_composite())] };
+        let parts = if whole {
+            view.carried_parts_shared()
+        } else {
+            Arc::new(vec![preview.dirty.union(target.waiting_to_composite())])
+        };
         let mut encoder =
             gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("3D material preview") }); // i18n: literal
         if !view.carry_material_checked(
@@ -1430,7 +1434,7 @@ fn carry_material_preview(
                 // Recovery redraws and clears the whole current role.
                 // Include old preview dirt even if the new reach shrank.
                 let shown = if preview.recovering {
-                    vec![IRect::from_size(view.texture_size(), view.texture_size())]
+                    Arc::new(vec![IRect::from_size(view.texture_size(), view.texture_size())])
                 } else {
                     parts
                 };
@@ -1486,7 +1490,7 @@ fn prove_final_materials(gpu: &Gpu, scene: &mut Scene, color: &Canvas, layer: La
             return None;
         }
     }
-    let parts = view.carried_parts();
+    let parts = view.carried_parts_shared();
     if parts.is_empty() {
         // Empty reach yields the existing empty footprint and no step;
         // there is no material output to prove or retain.
@@ -1772,12 +1776,12 @@ impl PictureOwner {
 struct PendingColorCarry {
     owner: (u64, u64, usize, usize),
     at: u64,
-    parts: Vec<IRect>,
+    parts: Arc<Vec<IRect>>,
     proof: menrva_gpu::PendingProduction,
 }
 
 enum ColorCarryStatus {
-    Ready { parts: Vec<IRect>, again: bool },
+    Ready { parts: Arc<Vec<IRect>>, again: bool },
     Waiting,
     Refused { retry: bool, terminal: bool },
 }
@@ -6013,12 +6017,13 @@ impl State {
             None
         };
         let (Some((screen_doc, screen)), Some(view)) = (scene.screen.as_mut(), scene.view.as_mut()) else { return };
-        let together = |parts: Vec<IRect>| parts.iter().fold(IRect::EMPTY, |all, part| all.union(*part));
+        let together = |parts: &[IRect]| parts.iter().fold(IRect::EMPTY, |all, part| all.union(*part));
         // as the pen lifts, where the stroke really reached in the texture (the colour, roughness
         // and metalness the same): each canvas's undo step keeps only that, not all the texels
         // whose triangles lie under it on the screen (every one of them, where faces share a
         // texture)
-        let reach = together(view.carried_parts());
+        let cumulative = view.carried_parts_shared();
+        let reach = together(&cumulative);
         let within = if scene.ending { view.footprint(gpu, canvas.stroke_view(), reach) } else { None };
         // each canvas's step made as the pen lifts, to be undone and redone together
         let made = |c: &mut Canvas, doc: &mut Document| {
@@ -6056,9 +6061,9 @@ impl State {
                 // composited now
                 let whole = scene.ending || target.spreads_changes(&set.doc);
                 let parts = if whole {
-                    view.carried_parts()
+                    cumulative.clone()
                 } else {
-                    vec![together(parts.clone()).union(target.waiting_to_composite())]
+                    Arc::new(vec![together(&parts).union(target.waiting_to_composite())])
                 };
                 if !prepared {
                     // Exact former preview/final route for native
@@ -6582,7 +6587,7 @@ fn prepare_color_carry(gpu: &Gpu, scene: &mut Scene, canvas: &mut Canvas, size: 
         gpu.queue.submit([e.finish()]);
         gpu.refuse_work(false);
         canvas.stroke_drawn_in(&parts);
-        return ColorCarryStatus::Ready { parts, again: false };
+        return ColorCarryStatus::Ready { parts: Arc::new(parts), again: false };
     }
 
     let mut unshown = IRect::EMPTY;
@@ -6639,7 +6644,7 @@ fn prepare_color_carry(gpu: &Gpu, scene: &mut Scene, canvas: &mut Canvas, size: 
     for _ in 0..attempts {
         let carry = StrokeCarry { part: scene.current, stroke, was, size, bounds, fresh: fresh(scene.carried_at) };
         let mut e = encoder();
-        let Some(projection) = view.carry_stroke_checked(gpu, &mut e, &carry, canvas.stroke_target()) else {
+        let Some(projection) = view.carry_stroke_checked_shared(gpu, &mut e, &carry, canvas.stroke_target()) else {
             let retry = !scene.color_recovering;
             scene.carried_at = None;
             view.invalidate_carried_stroke();
@@ -6650,16 +6655,16 @@ fn prepare_color_carry(gpu: &Gpu, scene: &mut Scene, canvas: &mut Canvas, size: 
             // The already proved identical landing needs no new GPU
             // work; advancing its unchanged/outside screen is safe.
             scene.carried_at = Some(at);
-            let parts = if unshown.is_empty() { projection.parts } else { vec![unshown] };
+            let parts = if unshown.is_empty() { projection.parts } else { Arc::new(vec![unshown]) };
             return ColorCarryStatus::Ready { parts, again: false };
         }
         // A refused previous attempt may have left a speculative
         // composite elsewhere. Full recovery clears and redraws the
         // current accumulated screen, and dirties the old preview too.
         let parts = if scene.color_recovering {
-            vec![IRect::from_size(view.texture_size(), view.texture_size())]
+            Arc::new(vec![IRect::from_size(view.texture_size(), view.texture_size())])
         } else if !unshown.is_empty() {
-            vec![projection.parts.iter().fold(unshown, |all, r| all.union(*r))]
+            Arc::new(vec![projection.parts.iter().fold(unshown, |all, r| all.union(*r))])
         } else {
             projection.parts
         };
