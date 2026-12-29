@@ -1,0 +1,1266 @@
+//! Read-only scientific inspector for the experimental GPUI host.
+//! Capture is explicit on the serialized canvas owner. The GPUI entity never
+//! receives an artwork, pixel buffer, live palette or authority to paint.
+
+mod evidence {
+    use menrva_core::{
+        colour_education::{self, HarmonyPattern, LayerComparison},
+        munsell::{self, SourceMetrics},
+        scientific_analysis::{
+            self as analysis, AlphaPolicy, AnalysisError, AnalysisOptions, Encoding, Region, RegionContrast,
+            RegionSummary,
+        },
+        spectral_palette::{Slot as SpectralSlot, SlotSource},
+        wet_optics::CapturedCell,
+    };
+    use std::sync::Arc;
+
+    // A distinct inspector incarnation, even if a tab reopens on the same document.
+    #[derive(Clone, Debug)]
+    pub(super) struct Edition {
+        origin: Arc<()>,
+        pub number: u64,
+    }
+    impl Edition {
+        pub fn first() -> Self {
+            Self { origin: Arc::new(()), number: 0 }
+        }
+        pub fn next(&self) -> Option<Self> {
+            Some(Self { origin: self.origin.clone(), number: self.number.checked_add(1)? })
+        }
+        pub fn matches(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.origin, &other.origin) && self.number == other.number
+        }
+        pub fn supersedes(&self, prior: &Self) -> bool {
+            Arc::ptr_eq(&self.origin, &prior.origin) && self.number > prior.number
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Areas {
+        Full,
+        LeftRight,
+        TopBottom,
+        Centre,
+    }
+    impl Areas {
+        pub fn label(self) -> &'static str {
+            match self {
+                Self::Full => "Whole sample",
+                Self::LeftRight => "Left / right",
+                Self::TopBottom => "Top / bottom",
+                Self::Centre => "Centre",
+            }
+        }
+        fn regions(self, width: u32, height: u32) -> Result<(Region, Option<Region>), AnalysisError> {
+            if width == 0 || height == 0 {
+                return Err(AnalysisError::InvalidDimensions);
+            }
+            if width.max(height) > analysis::MAX_ROI_SIDE {
+                return Err(AnalysisError::RegionTooLarge);
+            }
+            let full = Region { x: 0, y: 0, width, height };
+            Ok(match self {
+                Self::Full => (full, None),
+                Self::LeftRight if width >= 2 => {
+                    let x = width / 2;
+                    (Region { width: x, ..full }, Some(Region { x, width: width - x, ..full }))
+                }
+                Self::TopBottom if height >= 2 => {
+                    let y = height / 2;
+                    (Region { height: y, ..full }, Some(Region { y, height: height - y, ..full }))
+                }
+                Self::Centre => {
+                    let (x, y) = (width / 4, height / 4);
+                    (Region { x, y, width: width - 2 * x, height: height - 2 * y }, None)
+                }
+                _ => return Err(AnalysisError::InvalidRegion),
+            })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Ground {
+        Coverage,
+        Black,
+        MidGrey,
+        White,
+    }
+    impl Ground {
+        pub fn label(self) -> &'static str {
+            match self {
+                Self::Coverage => "Alpha weighted",
+                Self::Black => "Black",
+                Self::MidGrey => "Grey 128",
+                Self::White => "White",
+            }
+        }
+        fn policy(self) -> AlphaPolicy {
+            match self {
+                Self::Coverage => AlphaPolicy::ExcludeTransparent,
+                Self::Black => AlphaPolicy::CompositeOnNeutral(0),
+                Self::MidGrey => AlphaPolicy::CompositeOnNeutral(128),
+                Self::White => AlphaPolicy::CompositeOnNeutral(255),
+            }
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Regional {
+        pub pixels: [u32; 2],
+        pub encoding: Encoding,
+        pub areas: Areas,
+        pub ground: Ground,
+        pub a: (Region, RegionSummary),
+        pub comparison: Option<(Region, RegionSummary, RegionContrast)>,
+    }
+    impl Regional {
+        pub(super) fn read(
+            [w, h]: [u32; 2],
+            rgba: &[u8],
+            encoding: Encoding,
+            areas: Areas,
+            ground: Ground,
+        ) -> Result<Self, AnalysisError> {
+            let (a, b) = areas.regions(w, h)?;
+            let summarize = |roi| {
+                let mut options = AnalysisOptions::new(roi);
+                options.alpha = ground.policy();
+                analysis::analyze_summary(w, h, rgba, encoding, &options)
+            };
+            let first = summarize(a)?;
+            let comparison = if let Some(second) = b {
+                let other = summarize(second)?;
+                Some((second, other, analysis::compare_contrasts(&first.contrasts, &other.contrasts)))
+            } else {
+                None
+            };
+            Ok(Self { pixels: [w, h], encoding, areas, ground, a: (a, first), comparison })
+        }
+    }
+
+    /// Atlas evidence always starts with an exact index from the host's staged
+    /// selection. A displayed colour alone has no such identity.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Atlas {
+        pub index: usize,
+        pub notation: String,
+        pub source: SourceMetrics,
+        pub in_gamut: bool,
+        pub context: [LayerComparison; 2],
+        pub opposite: Option<(String, Option<usize>)>,
+    }
+    impl Atlas {
+        pub(super) fn read(index: usize) -> Option<Self> {
+            let chip = munsell::chips().get(index)?;
+            let source = munsell::source_metrics(index)?;
+            let opposite = colour_education::harmony_targets(index, HarmonyPattern::Complementary)
+                .and_then(|targets| targets.first().map(|t| (t.target_notation(), t.sample)));
+            Some(Self {
+                index,
+                notation: munsell::notation(chip),
+                source,
+                in_gamut: chip.in_gamut,
+                opposite,
+                context: [
+                    colour_education::compare_over(chip.rgb, 0, 50)?,
+                    colour_education::compare_over(chip.rgb, 0xffffff, 50)?,
+                ],
+            })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum SourceBasis {
+        Csv { bytes: usize },
+        VirtualSnapshotV1 { profile: u8 },
+    }
+    impl std::fmt::Display for SourceBasis {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::Csv { bytes } => write!(f, "K and S CSV · {bytes} bytes"),
+                Self::VirtualSnapshotV1 { profile } => write!(f, "Virtual snapshot v1 · profile {profile}"),
+            }
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Slot {
+        pub name: String,
+        pub origin: SourceBasis,
+        pub k_550: f64,
+        pub s_550: f64,
+        pub mobile: u32,
+        pub fixed: u32,
+    }
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct OpticalReturn {
+        pub backing: f64,
+        pub relative_y: [f64; 4],
+        pub rgb: u32,
+        pub in_gamut: bool,
+        pub max_balance_error: f64,
+    }
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Material {
+        pub at: [u32; 2],
+        pub extent: [u32; 2],
+        pub layer: u64,
+        pub revision: u64,
+        pub clock: Option<u64>,
+        pub palette_id: menrva_core::spectral_palette::PaletteId,
+        pub depth_scale: f64,
+        pub thickness: f64,
+        pub protocol: menrva_core::pigment_mixture::Protocol,
+        pub light: munsell::spectral::Receipt,
+        pub observer: munsell::spectral::Receipt,
+        pub slots: Vec<Slot>,
+        pub binder: [u32; 2],
+        pub returns: [OpticalReturn; 2],
+    }
+
+    fn slot_details(slots: &[SpectralSlot; 4], mobile: [u32; 5], fixed: [u32; 5]) -> Result<Vec<Slot>, String> {
+        let band = menrva_core::pigment_mixture::wavelengths()
+            .iter()
+            .position(|&nm| nm == 550)
+            .ok_or("The 550 nm coefficient band is unavailable.")?;
+        slots
+            .iter()
+            .zip(mobile)
+            .zip(fixed)
+            .map(|((s, mobile), fixed)| {
+                let c = s.coefficients();
+                let origin = match s.source() {
+                    SlotSource::Csv(bytes) => SourceBasis::Csv { bytes: bytes.len() },
+                    SlotSource::VirtualSnapshotV1 { profile } => SourceBasis::VirtualSnapshotV1 { profile: *profile },
+                };
+                Ok(Slot {
+                    name: s.name().to_owned(),
+                    origin,
+                    mobile,
+                    fixed,
+                    k_550: *c.absorption().get(band).ok_or("Missing K at 550 nm.")?,
+                    s_550: *c.scattering().get(band).ok_or("Missing S at 550 nm.")?,
+                })
+            })
+            .collect()
+    }
+    impl Material {
+        pub(super) fn read(cell: &CapturedCell) -> Result<Self, String> {
+            let palette = cell.palette();
+            let protocol = palette.protocol();
+            let mobile = cell.cell().mobile().units();
+            let fixed = cell.cell().fixed().units();
+            let [.., binder_mobile] = mobile;
+            let [.., binder_fixed] = fixed;
+            let slots = slot_details(palette.slots(), mobile, fixed)?;
+            // No invented second film. These are two declared opaque neutral
+            // reflectances under the same captured mobile and fixed inventory.
+            let solve = |backing| -> Result<(OpticalReturn, f64), String> {
+                let study = cell.study([0; 5], backing).map_err(|e| e.to_string())?;
+                let r = study.only;
+                Ok((
+                    OpticalReturn {
+                        backing: study.neutral_backing,
+                        relative_y: r.relative_y,
+                        rgb: r.display.rgb,
+                        in_gamut: r.display.in_gamut,
+                        max_balance_error: r.max_balance_error,
+                    },
+                    study.actual.thickness,
+                ))
+            };
+            let (black, thickness) = solve(0.)?;
+            let (white, _) = solve(1.)?;
+            Ok(Self {
+                at: cell.at(),
+                extent: cell.extent(),
+                layer: cell.layer(),
+                revision: cell.revision(),
+                clock: cell.age_clock(),
+                palette_id: palette.id(),
+                depth_scale: palette.depth_scale(),
+                thickness,
+                protocol: protocol.clone(),
+                light: palette.light().receipt().clone(),
+                observer: palette.observer().receipt().clone(),
+                slots,
+                binder: [binder_mobile, binder_fixed],
+                returns: [black, white],
+            })
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn every_split_partitions_an_odd_or_even_extent_exactly_once() -> Result<(), AnalysisError> {
+            for n in 2..=512 {
+                let (a, Some(b)) = Areas::LeftRight.regions(n, 3)? else { return Err(AnalysisError::InvalidRegion) };
+                assert_eq!((a.x, a.width, b.x, b.x + b.width, a.height, b.height), (0, n / 2, n / 2, n, 3, 3));
+                let (a, Some(b)) = Areas::TopBottom.regions(3, n)? else { return Err(AnalysisError::InvalidRegion) };
+                assert_eq!((a.y, a.height, b.y, b.y + b.height, a.width, b.width), (0, n / 2, n / 2, n, 3, 3));
+                let (c, other) = Areas::Centre.regions(n, n)?;
+                assert!(other.is_none());
+                assert_eq!((c.width + 2 * c.x, c.height + 2 * c.y), (n, n));
+            }
+            assert!(Areas::LeftRight.regions(1, 4).is_err());
+            assert!(Areas::TopBottom.regions(2, 1).is_err());
+            assert!(Areas::Centre.regions(u32::MAX, 2).is_err());
+            Ok(())
+        }
+
+        #[test]
+        fn no_partial_comparison_when_one_side_is_absent() -> Result<(), AnalysisError> {
+            let rgba = [255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0];
+            let sample = |ground| Regional::read([3, 1], &rgba, Encoding::SrgbStraightRgba8, Areas::LeftRight, ground);
+            assert_eq!(sample(Ground::Coverage), Err(AnalysisError::Empty));
+            let result = sample(Ground::Black)?;
+            let (b, summary, delta) = result.comparison.ok_or(AnalysisError::Empty)?;
+            assert_eq!((result.ground, result.a.1.included, b.x, summary.included), (Ground::Black, 1, 1, 2));
+            assert_eq!(delta.delta_luminance, -1.);
+            assert_eq!(sample(Ground::White)?.comparison.map(|(_, _, d)| d.delta_luminance), Some(0.));
+            assert_eq!(sample(Ground::Black)?, result);
+            Ok(())
+        }
+
+        #[test]
+        fn display_receipt_keeps_encoding_and_origin_through_centre_crop() -> Result<(), AnalysisError> {
+            let mut bytes = [0; 4 * 4 * 4];
+            for (i, pixel) in bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                if matches!(i, 5 | 6 | 9 | 10) {
+                    *pixel = [20, 30, 40, 90];
+                }
+            }
+            let r = Regional::read([4, 4], &bytes, Encoding::SrgbPremultipliedRgba8, Areas::Centre, Ground::Coverage)?;
+            assert_eq!(r.encoding, Encoding::SrgbPremultipliedRgba8);
+            assert_eq!(r.a.0, Region { x: 1, y: 1, width: 2, height: 2 });
+            assert_eq!((r.a.1.included, r.a.1.contrasts.weight), (4, 360));
+            assert!(r.comparison.is_none());
+            Ok(())
+        }
+
+        #[test]
+        fn atlas_context_keeps_the_exact_row_and_a_real_missing_opposite() -> Result<(), &'static str> {
+            let black = Atlas::read(munsell::lookup_notation("N 0/").ok_or("missing N0")?).ok_or("neutral")?;
+            assert_eq!(black.opposite, None);
+            assert!(black.source.illuminant_c_sample_xy().is_none() && black.source.raw_y_percent_mgo.is_none());
+            let gap = munsell::chips()
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| !c.in_gamut)
+                .filter_map(|(i, _)| Atlas::read(i))
+                .find(|a| matches!(a.opposite, Some((_, None))))
+                .ok_or("missing sparse control")?;
+            assert!(gap.source.raw_y_percent_mgo.is_some());
+            let [black, white] = gap.context;
+            assert_eq!(
+                (black.background, white.background, black.opacity_percent, white.opacity_percent),
+                (0, 0xffffff, 50, 50)
+            );
+            assert_eq!(black.foreground, white.foreground);
+            assert_eq!(Atlas::read(munsell::lookup_notation(&gap.notation).ok_or("lookup")?), Some(gap));
+            assert!(Atlas::read(usize::MAX).is_none());
+            Ok(())
+        }
+
+        #[test]
+        fn receipt_samples_exact_550_nm_slot_order_and_excludes_binder() -> Result<(), String> {
+            use menrva_core::pigment_mixture::{Origin, Protocol, Units};
+            use std::fmt::Write as _;
+            let units = Units::VirtualInverseLength;
+            let p = Protocol::new(units, Origin::Model, "Virtual", "Test coefficients").map_err(|e| e.to_string())?;
+            let mut csv = format!("{}\n", units.csv_header());
+            for nm in (380..=780).step_by(5) {
+                writeln!(csv, "{nm},{nm},{}", 800 - nm).map_err(|e| e.to_string())?;
+            }
+            let v = |i| SpectralSlot::virtual_snapshot(i, p.clone()).map_err(|e| e.to_string());
+            let slots = [
+                v(2)?,
+                SpectralSlot::csv("Model ramp", p.clone(), csv.as_bytes()).map_err(|e| e.to_string())?,
+                v(1)?,
+                v(0)?,
+            ];
+            let rows = slot_details(&slots, [1, 2, 3, 4, 500], [41, 42, 43, 44, 600])?;
+            assert_eq!(
+                rows.iter().map(|s| (s.mobile, s.fixed)).collect::<Vec<_>>(),
+                [(1, 41), (2, 42), (3, 43), (4, 44)]
+            );
+            let ramp = rows.get(1).ok_or("No ramp")?;
+            assert_eq!((ramp.k_550, ramp.s_550), (550., 250.));
+            assert_eq!(ramp.name, "Model ramp");
+            assert_eq!(ramp.origin, SourceBasis::Csv { bytes: csv.len() });
+            assert!(rows.first().is_some_and(|s| s.origin == SourceBasis::VirtualSnapshotV1 { profile: 2 }));
+            Ok(())
+        }
+
+        #[test]
+        fn same_number_never_reopens_an_unrelated_inspector() -> Result<(), &'static str> {
+            let a = Edition::first();
+            let b = a.next().ok_or("next")?;
+            let other = Edition::first();
+            assert!(a.matches(&a.clone()) && b.supersedes(&a));
+            assert!(!a.matches(&other) && !b.supersedes(&other) && !b.supersedes(&b) && !a.supersedes(&b));
+            let mut last = b;
+            last.number = u64::MAX;
+            assert!(last.next().is_none());
+            Ok(())
+        }
+    }
+}
+
+// BEGIN HOST
+use crate::{
+    colour_panel::{ColourPanel, Selection},
+    dispatch::SessionToken,
+};
+use evidence::Edition;
+pub use evidence::{Areas, Atlas, Ground, Material, OpticalReturn, Regional, Slot, SourceBasis};
+use menrva_core::{
+    CanvasSession, NativeAtlasTarget, ScientificSnapshotError, ScientificSource, ScientificStamp,
+    material_status::{MaterialCustodyStatus, MaterialOwnerKind},
+    wet_optics::CapturedCell,
+};
+use std::sync::{
+    Arc, Weak,
+    mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
+};
+
+/// The host supplies its active paint panel and an optional explicit canvas
+/// coordinate. A display-space pointer or a reference-window point is invalid.
+#[derive(Clone, Copy)]
+pub struct Inputs<'a> {
+    pub session: &'a Arc<CanvasSession>,
+    pub token: SessionToken,
+    pub colour: Option<&'a ColourPanel>,
+    pub reference_index: u32,
+    pub chosen_pixel: Option<[u32; 2]>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Document {
+    pub title: String,
+    pub profile: String,
+    pub size: [u32; 2],
+    pub edits: u64,
+    pub revision: u64,
+    pub material: MaterialCustodyStatus,
+}
+impl Document {
+    fn read(s: &CanvasSession) -> Self {
+        let info = s.info();
+        Self {
+            title: s.display_name(),
+            profile: s.profile(),
+            size: [info.width, info.height],
+            edits: s.edits(),
+            revision: info.revision,
+            material: s.material_custody_status(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputSource {
+    pub source: ScientificSource,
+    pub stamp: Result<ScientificStamp, ScientificSnapshotError>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Available {
+    pub document: Document,
+    pub sources: [InputSource; 3],
+    pub atlas: Option<Atlas>,
+    pub extent: Option<[u32; 2]>,
+    pub chosen_pixel: Option<[u32; 2]>,
+}
+impl Available {
+    fn read(input: Inputs<'_>) -> Self {
+        let s = input.session;
+        let document = Document::read(s);
+        let extent = match document.material.kind {
+            MaterialOwnerKind::BoundSpectral | MaterialOwnerKind::BoundAged if document.material.revision.is_some() => {
+                s.wet_optical_extent().filter(|&[w, h]| w > 0 && h > 0 && [w, h] == document.size)
+            }
+            _ => None,
+        };
+        let chosen_pixel = input.chosen_pixel.filter(|&[x, y]| extent.is_some_and(|[w, h]| x < w && y < h));
+        let sources = [
+            ScientificSource::Canvas,
+            ScientificSource::ModelAlbedo,
+            ScientificSource::Reference(input.reference_index),
+        ]
+        .map(|source| InputSource { source, stamp: s.scientific_stamp(source) });
+        let atlas = match input.colour.and_then(|c| c.view().staged.as_ref()) {
+            Some(Selection::Atlas(a)) => Atlas::read(a.index),
+            _ => None,
+        };
+        Self { document, sources, atlas, extent, chosen_pixel }
+    }
+
+    fn centre(&self) -> Option<[u32; 2]> {
+        self.extent.map(|[w, h]| [w / 2, h / 2])
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Study {
+    Regions { source: ScientificSource, areas: Areas, ground: Ground },
+    Cell([u32; 2]),
+}
+
+#[derive(Clone, Debug)]
+pub enum Reading {
+    Regions { stamp: ScientificStamp, source_dimensions: [u32; 2], sample: Box<Regional> },
+    Cell(Box<Material>),
+}
+
+#[derive(Clone, Debug)]
+pub struct Publication {
+    edition: Edition,
+    available: Available,
+    result: Option<Result<Reading, String>>,
+}
+impl Publication {
+    pub fn available(&self) -> &Available {
+        &self.available
+    }
+    pub fn result(&self) -> Option<Result<&Reading, &str>> {
+        self.result.as_ref().map(|r| r.as_ref().map_err(String::as_str))
+    }
+    pub fn number(&self) -> u64 {
+        self.edition.number
+    }
+}
+struct Request {
+    edition: Edition,
+    study: Study,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostError {
+    Detached,
+    Closed,
+    Exhausted,
+}
+
+/// Keep on the serialized document owner. Never poll on a GPUI render pass.
+pub struct Host {
+    session: Weak<CanvasSession>,
+    token: SessionToken,
+    target: NativeAtlasTarget,
+    edition: Edition,
+    available: Available,
+    receiver: Receiver<Request>,
+    cell: Option<CapturedCell>,
+}
+
+fn input_settled(session: &CanvasSession) -> bool {
+    session.touch_input_quiescent() && session.touch_deadline().is_none()
+}
+
+impl Host {
+    pub fn open(input: Inputs<'_>) -> (Self, Port) {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let edition = Edition::first();
+        let available = Available::read(input);
+        let host = Self {
+            session: Arc::downgrade(input.session),
+            token: input.token,
+            target: input.session.native_atlas_target(),
+            edition: edition.clone(),
+            available: available.clone(),
+            receiver,
+            cell: None,
+        };
+        (host, Port { sender, published: Publication { edition, available, result: None }, pending: false })
+    }
+
+    fn attached(&self, input: Inputs<'_>) -> Result<(), HostError> {
+        if input.token != self.token || !self.session.ptr_eq(&Arc::downgrade(input.session)) {
+            return Err(HostError::Detached);
+        }
+        Ok(())
+    }
+
+    /// Check again before presentation if completion crosses another host turn.
+    pub fn current(&self, input: Inputs<'_>, publication: &Publication) -> bool {
+        self.attached(input).is_ok()
+            && self.edition.matches(&publication.edition)
+            && (!matches!(publication.result(), Some(Ok(_))) || input_settled(input.session))
+            && self.target == input.session.native_atlas_target()
+            && self.available == Available::read(input)
+            && self.cell.as_ref().is_none_or(|cell| input.session.wet_optical_capture_current(cell))
+    }
+
+    /// Call on edits, focus/owner changes, reference replacement or a different
+    /// staged row. A fresh issue clears every detached result and earlier request.
+    pub fn invalidate(&mut self, input: Inputs<'_>) -> Result<Publication, HostError> {
+        self.attached(input)?;
+        self.publish(input, None, None)
+    }
+
+    fn publish(
+        &mut self,
+        input: Inputs<'_>,
+        mut result: Option<Result<Reading, String>>,
+        cell: Option<CapturedCell>,
+    ) -> Result<Publication, HostError> {
+        let target = input.session.native_atlas_target();
+        let available = Available::read(input);
+        if matches!(result, Some(Ok(_)))
+            && (self.target != target
+                || self.available != available
+                || cell.as_ref().is_some_and(|c| !input.session.wet_optical_capture_current(c))
+                || !input_settled(input.session))
+        {
+            result = Some(Err("The document or study source changed. Sample again.".into()));
+        }
+        self.edition = self.edition.next().ok_or(HostError::Exhausted)?;
+        self.target = target;
+        self.available = available;
+        self.cell = if matches!(result, Some(Ok(Reading::Cell(_)))) { cell } else { None };
+        Ok(Publication { edition: self.edition.clone(), available: self.available.clone(), result })
+    }
+
+    /// One bounded request. `settled` must also cover the host's queues,
+    /// returned actions, active editors, exports and document transitions.
+    pub fn poll(&mut self, input: Inputs<'_>, settled: bool) -> Result<Option<Publication>, HostError> {
+        self.attached(input)?;
+        let request = match self.receiver.try_recv() {
+            Ok(r) => r,
+            Err(TryRecvError::Empty) => return Ok(None),
+            Err(TryRecvError::Disconnected) => return Err(HostError::Closed),
+        };
+        if !request.edition.matches(&self.edition) {
+            return Ok(None);
+        }
+        let session = input.session;
+        let mut capture = None;
+        let result = if !settled || !input_settled(session) {
+            Err("Finish the current action before sampling.".into())
+        } else if self.target != session.native_atlas_target() || self.available != Available::read(input) {
+            Err("The study source changed. Review the new source and sample again.".into())
+        } else {
+            self.measure(session, request.study, &mut capture)
+        };
+        self.publish(input, Some(result), capture).map(Some)
+    }
+
+    fn measure(&self, s: &CanvasSession, study: Study, capture: &mut Option<CapturedCell>) -> Result<Reading, String> {
+        match study {
+            Study::Regions { source, areas, ground } => {
+                let expected = self
+                    .available
+                    .sources
+                    .iter()
+                    .find(|p| p.source == source)
+                    .ok_or("That reference window is no longer active.")?
+                    .stamp
+                    .as_ref()
+                    .map_err(|e| e.to_string())?;
+                let snapshot = s.scientific_snapshot(source).map_err(|e| e.to_string())?;
+                if snapshot.stamp != *expected {
+                    return Err("The source changed during capture.".into());
+                }
+                let p = &snapshot.pixels;
+                let sample = Regional::read([p.width, p.height], &p.rgba, snapshot.encoding, areas, ground)
+                    .map_err(|e| e.to_string())?;
+                Ok(Reading::Regions {
+                    stamp: snapshot.stamp,
+                    source_dimensions: snapshot.source_dimensions,
+                    sample: Box::new(sample),
+                })
+            }
+            Study::Cell(at) => {
+                if self.available.extent.is_none()
+                    || (Some(at) != self.available.chosen_pixel && Some(at) != self.available.centre())
+                {
+                    return Err("Select an admitted spectral layer and an in-bounds sample.".into());
+                }
+                let selected = &self.available.document.material;
+                let cell = s.capture_wet_optical_cell(at)?;
+                if cell.at() != at
+                    || cell.layer() != selected.layer
+                    || Some(cell.revision()) != selected.revision
+                    || Some(cell.extent()) != self.available.extent
+                    || cell.age_clock().is_some() != (selected.kind == MaterialOwnerKind::BoundAged)
+                    || !s.wet_optical_capture_current(&cell)
+                {
+                    return Err("The selected spectral cell changed.".into());
+                }
+                let reading = Material::read(&cell)?;
+                *capture = Some(cell);
+                Ok(Reading::Cell(Box::new(reading)))
+            }
+        }
+    }
+}
+
+/// The UI can ask for a reading. Only a later publication from this exact
+/// inspector can acknowledge an operation or replace the visible receipt.
+pub struct Port {
+    sender: SyncSender<Request>,
+    published: Publication,
+    pending: bool,
+}
+impl Port {
+    pub fn published(&self) -> &Publication {
+        &self.published
+    }
+    pub fn pending(&self) -> bool {
+        self.pending
+    }
+    pub fn request(&mut self, study: Study) -> Result<(), &'static str> {
+        if self.pending {
+            return Err("A study is already pending.");
+        }
+        self.sender.try_send(Request { edition: self.published.edition.clone(), study }).map_err(|e| match e {
+            TrySendError::Full(_) => "Study queue busy. Try again.",
+            TrySendError::Disconnected(_) => "Studio disconnected. Reopen the study.",
+        })?;
+        self.pending = true;
+        Ok(())
+    }
+    pub fn acknowledge(&mut self, next: Publication) -> bool {
+        if !next.edition.supersedes(&self.published.edition) {
+            return false;
+        }
+        self.published = next;
+        self.pending = false;
+        true
+    }
+}
+
+// BEGIN GPUI
+use crate::panel_chrome::PanelTokens;
+use gpui::{Div, Role, ScrollHandle, Stateful, Window, div, prelude::*, rgb};
+use menrva_core::scientific_analysis::{Encoding, Region, RegionSummary};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Value,
+    Atlas,
+    Material,
+}
+impl Section {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Value => "Value and contrast",
+            Self::Atlas => "Munsell source",
+            Self::Material => "Spectral cell",
+        }
+    }
+}
+#[derive(Clone, Copy)]
+enum Action {
+    Fold(Section),
+    Areas(Areas),
+    Ground(Ground),
+    Read(Study),
+}
+
+/// Wake the serialized host after a successful enqueue, including idle windows.
+/// This carries no artwork, input samples or authorization for a write.
+#[derive(Clone, Copy, Debug)]
+pub struct StudyRequested;
+
+impl gpui::EventEmitter<StudyRequested> for ScienceStudio {}
+
+pub struct ScienceStudio {
+    port: Port,
+    section: Option<Section>,
+    areas: Areas,
+    ground: Ground,
+    notice: Option<&'static str>,
+    scroll: ScrollHandle,
+    colors: PanelTokens,
+}
+
+fn column() -> Div {
+    div().flex().flex_col().min_w_0().flex_shrink_0().gap_2()
+}
+fn row() -> Div {
+    div().flex().flex_wrap().flex_shrink_0().gap_1()
+}
+fn source_name(source: ScientificSource) -> String {
+    match source {
+        ScientificSource::Canvas => "Canvas".into(),
+        ScientificSource::ModelAlbedo => "Model albedo".into(),
+        ScientificSource::Reference(i) => format!("Stored reference {}", u64::from(i) + 1),
+    }
+}
+fn region_line(label: &str, r: Region, s: RegionSummary) -> String {
+    let c = s.contrasts;
+    format!(
+        "{label} · x {}  y {} · {} × {} px\n{} samples · coverage {}/255 px\n\
+         Mean Y {:.4} · σ {:.4}\nRange {:.4} – {:.4}\n\
+         Mean edges · Y {:.4} · ab {:.4}",
+        r.x,
+        r.y,
+        r.width,
+        r.height,
+        s.included,
+        c.weight,
+        c.mean_luminance,
+        c.rms_contrast,
+        c.min_luminance,
+        c.max_luminance,
+        c.mean_luma_edge,
+        c.mean_chroma_edge
+    )
+}
+
+impl ScienceStudio {
+    pub fn new(port: Port, colors: PanelTokens) -> Self {
+        Self {
+            port,
+            section: Some(Section::Value),
+            areas: Areas::Full,
+            ground: Ground::Coverage,
+            notice: None,
+            scroll: ScrollHandle::new(),
+            colors,
+        }
+    }
+    pub fn publish(&mut self, next: Publication, cx: &mut Context<Self>) -> bool {
+        if !self.port.acknowledge(next) {
+            return false;
+        }
+        self.notice = None;
+        cx.notify();
+        true
+    }
+    pub fn set_colors(&mut self, colors: PanelTokens, cx: &mut Context<Self>) {
+        self.colors = colors;
+        cx.notify();
+    }
+    fn act(&mut self, a: Action, cx: &mut Context<Self>) {
+        match a {
+            Action::Fold(section) => self.section = (self.section != Some(section)).then_some(section),
+            Action::Areas(areas) => self.areas = areas,
+            Action::Ground(ground) => self.ground = ground,
+            Action::Read(study) => {
+                self.notice = self.port.request(study).err();
+                if self.notice.is_none() {
+                    cx.emit(StudyRequested);
+                }
+            }
+        }
+    }
+    fn note(&self, text: impl Into<String>) -> Div {
+        let label: String = text.into();
+        div().text_xs().text_color(rgb(self.colors.secondary)).flex_shrink_0().child(label)
+    }
+    fn button(
+        &self,
+        key: impl Into<String>,
+        title: impl Into<String>,
+        action: Action,
+        selected: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let id: String = key.into();
+        let label: String = title.into();
+        let c = self.colors;
+        let issue = self.port.published.edition.clone();
+        div()
+            .id(id)
+            .role(Role::Button)
+            .tab_index(0)
+            .aria_label(label.clone())
+            .aria_selected(selected)
+            .text_sm()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .border_1()
+            .border_color(rgb(c.divider))
+            .cursor_pointer()
+            .bg(rgb(c.recessed))
+            .hover(move |s| s.border_color(rgb(c.focus)))
+            .focus_visible(move |s| s.border_color(rgb(c.focus)).bg(rgb(c.surface)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                if this.port.published.edition.matches(&issue) {
+                    this.act(action, cx);
+                    cx.notify();
+                }
+            }))
+            .child(if selected { format!("✓ {label}") } else { label })
+    }
+
+    fn regions(&self, v: &Available, cx: &Context<Self>) -> Div {
+        let mut areas = row();
+        for a in [Areas::Full, Areas::LeftRight, Areas::TopBottom, Areas::Centre] {
+            areas = areas.child(self.button(a.label(), a.label(), Action::Areas(a), self.areas == a, cx));
+        }
+        let mut grounds = row();
+        for g in [Ground::Coverage, Ground::Black, Ground::MidGrey, Ground::White] {
+            grounds = grounds.child(self.button(g.label(), g.label(), Action::Ground(g), self.ground == g, cx));
+        }
+        let mut pane = column()
+            .child(areas)
+            .child(self.note("Background · linear-light composite on an sRGB neutral, or weight by alpha."))
+            .child(grounds);
+        for input in &v.sources {
+            let name = source_name(input.source);
+            pane = match &input.stamp {
+                Ok(stamp) => {
+                    let study = Study::Regions { source: input.source, areas: self.areas, ground: self.ground };
+                    pane.child(self.note(stamp.route.label())).child(self.button(
+                        name.clone(),
+                        format!("Study {name}"),
+                        Action::Read(study),
+                        false,
+                        cx,
+                    ))
+                }
+                Err(e) => pane.child(self.note(format!("{name} unavailable · {e}"))),
+            };
+        }
+        if let Some(Ok(Reading::Regions { stamp, source_dimensions: [sw, sh], sample })) = self.port.published.result()
+        {
+            let [w, h] = sample.pixels;
+            let encoding = match sample.encoding {
+                Encoding::SrgbPremultipliedRgba8 => "Premultiplied sRGB8",
+                Encoding::SrgbStraightRgba8 => "Straight sRGB8",
+                _ => return pane.child(self.note("Unrecognized study encoding.")),
+            };
+            let label =
+                if matches!(stamp.source, ScientificSource::Reference(_)) { "Retained proxy" } else { "Source" };
+            pane = pane.child("Last reading").child(self.note(format!(
+                "{} · {}\n{}\n{label} {sw} × {sh}\nSample {w} × {h} · {encoding}\n{} · {}",
+                source_name(stamp.source),
+                stamp.profile,
+                stamp.route.label(),
+                sample.areas.label(),
+                sample.ground.label()
+            )));
+            if let Some(set) = stamp.model_texture_set() {
+                pane = pane.child(self.note(format!("Texture set {set}")));
+            }
+            if !matches!(stamp.source, ScientificSource::Reference(_)) {
+                pane = pane.child(self.note(format!("Edits {} · composite {}", stamp.edits, stamp.composite)));
+            }
+            pane = pane
+                .child(self.note(
+                    "Sample coordinates start at 0. Relative linear Y runs from 0 to 1. Chroma edges use Oklab a,b.",
+                ))
+                .child(self.note(region_line("A", sample.a.0, sample.a.1)));
+            if let Some((r, b, d)) = sample.comparison {
+                pane = pane
+                    .child(self.note(region_line("B", r, b)))
+                    .child(format!("Y · B − A {:+.4}", d.delta_luminance))
+                    .child(self.note(format!(
+                        "Michelson of means {:.4}\nMean Oklab distance {:.4}",
+                        d.michelson_mean, d.mean_oklab_distance
+                    )));
+            }
+        }
+        pane
+    }
+
+    fn atlas(&self, v: &Available) -> Div {
+        let Some(a) = &v.atlas else {
+            return self.note("Stage a Munsell row in Colour to inspect its source here.");
+        };
+        let m = a.source;
+        let [x, y, z] = m.d65_xyz;
+        let [l, u, b] = m.d65_lab;
+        let mut pane = column().child(format!("{} · atlas index {}", a.notation, a.index));
+        if let Some(raw) = m.raw_y_percent_mgo {
+            pane = pane.child(self.note(format!("Renotation · MgO Y {raw:.6}%")));
+        } else {
+            pane = pane.child(self.note("Calculated ideal neutral · hue undefined"));
+        }
+        pane = pane
+            .child(self.note(m.illuminant_c_sample_xy().map_or_else(
+                || "Illuminant C · xy undefined".into(),
+                |[x, y]| format!("Illuminant C · x {x:.6} · y {y:.6}"),
+            )))
+            .child(self.note(format!(
+                "Normalized Y {:.6}%\nBradford D65 · Yw 100\nXYZ  {x:.5}  {y:.5}  {z:.5}\nLab  {l:.5}  {u:.5}  {b:.5}",
+                m.normalized_y_percent
+            )));
+        if let Some((notation, opposite)) = &a.opposite {
+            pane = pane.child(self.note(format!(
+                "Opposite page · {notation}\n{}",
+                opposite.map_or_else(
+                    || "No exact same-value, same-chroma row".into(),
+                    |i| format!("Exact atlas index {i}")
+                )
+            )));
+        }
+        pane = pane
+            .child(if a.in_gamut { "sRGB preview" } else { "Clipped sRGB preview" })
+            .child(self.note("50% source-over on an opaque ground. Hypothetical display comparison only."));
+        for c in a.context {
+            pane = pane.child(self.note(format!(
+                "#{:06X} over #{:06X}\nEncoded #{:06X} · linear #{:06X}",
+                c.foreground, c.background, c.encoded, c.linear
+            )));
+        }
+        pane
+    }
+
+    fn identifier(&self, text: &str) -> Div {
+        // Keep full hexadecimal identities legible in the narrow inspector.
+        let mut wrapped = String::new();
+        let mut run = 0;
+        for c in text.chars() {
+            if c.is_ascii_hexdigit() {
+                if run == 16 {
+                    wrapped.push('\n');
+                    run = 0;
+                }
+                run += 1;
+            } else {
+                run = 0;
+            }
+            wrapped.push(c);
+        }
+        self.note(wrapped)
+    }
+
+    fn material(&self, v: &Available, cx: &Context<Self>) -> Div {
+        let status = &v.document.material;
+        let mut pane = column()
+            .child(self.note("One settled cell of the selected layer. A prepared palette alone supplies no cell."));
+        if status.current_material_refused || status.history_refused || status.unavailable_layers > 0 {
+            pane = pane.child(self.note(format!(
+                "Prior restore · {} unavailable layers · this layer refused {} · history refused {}",
+                status.unavailable_layers, status.current_material_refused, status.history_refused
+            )));
+        }
+        let Some(centre) = v.centre() else {
+            return pane.child(self.note(match status.kind {
+                MaterialOwnerKind::Waiting => "Waiting for a canvas.",
+                MaterialOwnerKind::Ordinary => "Ordinary colour has no spectral inventory.",
+                MaterialOwnerKind::Relief => "Relief has no bound pigment spectra.",
+                MaterialOwnerKind::VirtualWet => "Virtual wet stock has no bound spectral palette.",
+                MaterialOwnerKind::InvalidBinding => "The material binding is invalid.",
+                _ => "The spectral owner is unavailable or unsettled. Finish the current edit.",
+            }));
+        };
+        for (label, point) in [("Centre", Some(centre)), ("Chosen pixel", v.chosen_pixel.filter(|p| *p != centre))] {
+            if let Some([x, y]) = point {
+                pane = pane.child(self.button(
+                    label,
+                    format!("Read {label} · {x}, {y}"),
+                    Action::Read(Study::Cell([x, y])),
+                    false,
+                    cx,
+                ));
+            }
+        }
+        let Some(Ok(Reading::Cell(m))) = self.port.published.result() else {
+            return pane;
+        };
+        let [x, y] = m.at;
+        let [w, h] = m.extent;
+        let clock = m
+            .clock
+            .map_or_else(|| "No retained age book".into(), |ticks| format!("Age book clock · {ticks} model ticks"));
+        pane = pane
+            .child(format!("Cell {x}, {y} · {w} × {h}"))
+            .child(self.note(format!("Layer {} · binding revision {}\n{clock}", m.layer, m.revision)))
+            .child(self.note("Diffuse model · D65 / CIE 1931 2° · 380–780 nm in 5 nm steps."))
+            .child(self.note("Opaque test grounds. No added film or assumed canvas backing."))
+            .child(self.note(format!(
+                "Thickness {:.6e} · scale {}\n{}",
+                m.thickness,
+                m.depth_scale,
+                m.protocol.units().label()
+            )))
+            .child(self.note(format!(
+                "{}\n{} · {}",
+                m.protocol.origin().label(),
+                m.protocol.medium_state(),
+                m.protocol.method_id()
+            )));
+        for side in &m.returns {
+            let [y, film, _, base] = side.relative_y;
+            let gamut = if side.in_gamut { "sRGB" } else { "clipped sRGB" };
+            pane = pane
+                .child(format!("Backing R {:.0} · #{:06X}", side.backing, side.rgb))
+                .child(self.note(format!("{gamut} · relative Y shares\nReturn {y:.3}% · film {film:.3}%")))
+                .child(self.note(format!("Backing {base:.3}%\nMax band residual {:.2e}", side.max_balance_error)));
+        }
+        let [mobile, fixed] = m.binder;
+        pane = pane.child(self.note(format!(
+            "Stock in model units · mobile / fixed\nBinder {mobile} / {fixed}\nK and S sampled at 550 nm"
+        )));
+        for (i, s) in m.slots.iter().enumerate() {
+            pane = pane.child(self.note(format!(
+                "{} · {} · {} / {}\n{}\nK {:.5e} · S {:.5e}",
+                i + 1,
+                s.name,
+                s.mobile,
+                s.fixed,
+                s.origin,
+                s.k_550,
+                s.s_550
+            )));
+        }
+        pane.child(self.identifier(&format!("Palette ID\n{}", m.palette_id.hex())))
+            .child(self.identifier(&m.light.description()))
+            .child(self.identifier(&m.observer.description()))
+    }
+}
+
+impl Render for ScienceStudio {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let v = &self.port.published.available;
+        let doc = &v.document;
+        let [w, h] = doc.size;
+        let mut body = column()
+            .child("Scientific studies")
+            .child(self.note(format!(
+                "{} · {}\n{w} × {h} · layer {}\nEdits {} · revision {}",
+                doc.title, doc.profile, doc.material.layer, doc.edits, doc.revision
+            )))
+            .child(self.note("Read-only · no calibration or physical measurement."));
+        for section in [Section::Value, Section::Atlas, Section::Material] {
+            let open = self.section == Some(section);
+            let title = section.title();
+            body = body.child(
+                self.button(
+                    title,
+                    format!("{} {title}", if open { "−" } else { "+" }),
+                    Action::Fold(section),
+                    false,
+                    cx,
+                )
+                .aria_label(title)
+                .aria_expanded(open)
+                .w_full(),
+            );
+            if open {
+                body = body.child(match section {
+                    Section::Value => self.regions(v, cx),
+                    Section::Atlas => self.atlas(v),
+                    Section::Material => self.material(v, cx),
+                });
+            }
+        }
+        let mut panel = div()
+            .id("science-studio")
+            .key_context("ScienceStudio")
+            .tab_group()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .min_w_0()
+            .h_full()
+            .text_color(rgb(self.colors.text))
+            .bg(rgb(self.colors.surface))
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                let key = &event.keystroke;
+                let m = &key.modifiers;
+                if key.key == "tab" && !(m.control || m.alt || m.platform || m.function) {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    if m.shift { window.focus_prev(cx) } else { window.focus_next(cx) }
+                } else if matches!(key.key.as_str(), "pageup" | "pagedown") && !m.modified() {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    let mut at = this.scroll.offset();
+                    let page = this.scroll.bounds().size.height * 0.8;
+                    at.y += if key.key == "pageup" { page } else { -page };
+                    this.scroll.set_offset(at);
+                    cx.notify();
+                } else if matches!(key.key.as_str(), "enter" | "space") && !m.modified() {
+                    // GPUI generates one click on release.
+                    cx.stop_propagation();
+                }
+            }))
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .child(
+                div().id("science-body").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).child(body),
+            );
+        if self.port.pending() {
+            panel = panel.child(self.note("Waiting for a settled sample…"));
+        } else if let Some(reason) = self.notice.or_else(|| self.port.published.result().and_then(Result::err)) {
+            panel = panel.child(self.note(reason.to_owned()).text_color(rgb(self.colors.error)));
+        }
+        panel
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use crate::canvas_adapter::CanvasInputOwner;
+
+    #[test]
+    fn only_the_matching_host_can_acknowledge_a_request() -> Result<(), String> {
+        let s = CanvasSession::new(8, 8);
+        let other = CanvasSession::new(8, 8);
+        let (_owner, token) = CanvasInputOwner::new(s.clone(), 8, 16).map_err(|e| format!("{e:?}"))?;
+        let input = Inputs { session: &s, token, colour: None, reference_index: 0, chosen_pixel: None };
+        let start = (s.color(), s.edits(), s.current_brush());
+        let (mut host, mut port) = Host::open(input);
+        let (_another, other_port) = Host::open(input);
+        assert!(port.published().available().extent.is_none());
+        port.request(Study::Cell([0, 0]))?;
+        assert!(port.pending() && port.request(Study::Cell([0, 0])).is_err());
+        assert!(!port.acknowledge(other_port.published().clone()));
+        assert!(matches!(host.poll(Inputs { session: &other, ..input }, true), Err(HostError::Detached)));
+        let refusal = host.poll(input, true).map_err(|e| format!("{e:?}"))?.ok_or("no reply")?;
+        assert!(matches!(refusal.result(), Some(Err(_))));
+        assert!(port.acknowledge(refusal.clone()));
+        assert!(!port.pending() && !port.acknowledge(refusal));
+        port.request(Study::Regions {
+            source: ScientificSource::Canvas,
+            areas: Areas::Full,
+            ground: Ground::Coverage,
+        })?;
+        let reset = host.invalidate(input).map_err(|e| format!("{e:?}"))?;
+        assert!(port.acknowledge(reset));
+        assert!(host.poll(input, true).map_err(|e| format!("{e:?}"))?.is_none());
+        assert!(port.published().result().is_none());
+        assert_eq!(start, (s.color(), s.edits(), s.current_brush()));
+        Ok(())
+    }
+
+    #[test]
+    fn reference_replacement_between_click_and_capture_refuses_the_old_request() -> Result<(), String> {
+        let session = CanvasSession::new(16, 16);
+        let (_owner, token) = CanvasInputOwner::new(session.clone(), 8, 16).map_err(|e| format!("{e:?}"))?;
+        let set = |grey: u8| -> Result<(), String> {
+            let image = menrva_core::ThumbnailImage { width: 3, height: 1, rgba: [grey, grey, grey, 255].repeat(3) };
+            session.set_reference_picture(menrva_core::picture_png(&image, &[]).ok_or("PNG encode")?);
+            Ok(())
+        };
+        set(50)?;
+        let input = Inputs { session: &session, token, colour: None, reference_index: 0, chosen_pixel: None };
+        let (mut host, mut port) = Host::open(input);
+        let ask = Study::Regions {
+            source: ScientificSource::Reference(0),
+            areas: Areas::LeftRight,
+            ground: Ground::Coverage,
+        };
+        port.request(ask)?;
+        set(200)?;
+        let changed = host.poll(input, true).map_err(|e| format!("{e:?}"))?.ok_or("no refusal")?;
+        assert!(matches!(changed.result(), Some(Err(_))));
+        assert!(port.acknowledge(changed));
+        let before = (session.color(), session.edits(), session.reference_picture());
+        port.request(ask)?;
+        let next = host.poll(input, true).map_err(|e| format!("{e:?}"))?.ok_or("no result")?;
+        assert!(host.current(input, &next));
+        let Some(Ok(Reading::Regions { stamp, sample, .. })) = next.result() else {
+            return Err("expected region study".into());
+        };
+        assert_eq!(stamp.source, ScientificSource::Reference(0));
+        assert_eq!((sample.pixels, sample.a.1.included), ([3, 1], 1));
+        assert!(port.acknowledge(next));
+        assert_eq!(before, (session.color(), session.edits(), session.reference_picture()));
+        set(201)?;
+        assert!(!host.current(input, port.published()));
+        Ok(())
+    }
+}
