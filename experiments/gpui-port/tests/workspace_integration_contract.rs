@@ -2,7 +2,13 @@
 //! input device, artwork session, real preferences path or simulated widget.
 
 #[path = "../src/studio_shell.rs"]
-mod shell;
+pub mod shell;
+
+#[cfg(test)]
+use menrva_gpui_experiment::focus_accessibility;
+#[cfg(test)]
+#[path = "../src/native_focus/state.rs"]
+pub mod registry;
 
 use menrva_gpui_experiment::{
     command_palette_model::{self as palette, Host, Receipt, Target},

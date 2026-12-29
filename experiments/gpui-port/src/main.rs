@@ -2,6 +2,12 @@
 
 pub mod studio_shell;
 
+#[cfg(test)]
+use menrva_gpui_experiment::focus_accessibility;
+#[cfg(test)]
+#[path = "native_focus/state.rs"]
+pub mod registry;
+
 use gpui::{
     AnyElement, AnyView, App, Bounds, Context, KeyDownEvent, QuitMode, Role, ScrollHandle, Subscription, Window,
     WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,

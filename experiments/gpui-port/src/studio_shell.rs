@@ -1311,10 +1311,8 @@ mod panel_tests {
     use std::num::NonZeroU64;
     #[test]
     fn mounted_panels_cannot_alias_the_workspace_or_activate_stale_handles() -> Result<(), &'static str> {
-        use menrva_gpui_experiment::{
-            focus_accessibility::Origin,
-            native_focus::state::{Registry, Route},
-        };
+        use crate::registry::{Registry, Route};
+        use menrva_gpui_experiment::focus_accessibility::Origin;
         let owner = OwnerEpoch(NonZeroU64::MIN);
         let other = OwnerEpoch(NonZeroU64::MAX);
         let row = button(back(owner), Scope::Workspace, "Layer", 10);
