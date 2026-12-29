@@ -11,18 +11,26 @@ from release_input import checksum, digest, inspect, EDGES, ID, ARCH
 
 
 def mapping(kind, license_dir="/usr/share/licenses"):
-    if kind not in ("rpm", "flatpak"):
+    if kind not in ("rpm", "flatpak", "arch-main", "arch-webview"):
         raise ValueError("unknown native asset mapping")
-    share = "/usr/share" if kind == "rpm" else "/app/share"
-    licenses = license_dir if kind == "rpm" else share + "/doc"
+    if kind == "arch-webview":
+        files = {"lib/procraft/libprocraft_web_view.so": "/usr/lib/menrva/libprocraft_web_view.so"}
+        for name in ("LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "ATTRIBUTION.md"):
+            files[f"share/doc/procraft/{name}"] = f"/usr/share/licenses/menrva-webview-bin/{name}"
+        return files
+    share = "/app/share" if kind == "flatpak" else "/usr/share"
+    licenses = license_dir if kind == "rpm" else (share + "/licenses" if kind == "arch-main" else share + "/doc")
     if not re.fullmatch(r"/usr/share/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*", licenses) and kind == "rpm":
         raise ValueError("unexpected RPM license directory")
-    icon_name = "menrva" if kind == "rpm" else ID
+    icon_name = ID if kind == "flatpak" else "menrva"
     files = {"share/mime/packages/procraft.xml": f"{share}/mime/packages/{ID}.xml"}
     for edge in EDGES:
         files[f"share/icons/hicolor/{edge}x{edge}/apps/menrva.png"] = f"{share}/icons/hicolor/{edge}x{edge}/apps/{icon_name}.png"
+    owner = "menrva-bin" if kind == "arch-main" else "menrva"
     for name in ("LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "ATTRIBUTION.md"):
-        files[f"share/doc/procraft/{name}"] = f"{licenses}/menrva/{name}"
+        files[f"share/doc/procraft/{name}"] = f"{licenses}/{owner}/{name}"
+    if kind == "arch-main":
+        files["bin/menrva"] = "/usr/bin/menrva"
     return files
 
 
@@ -33,8 +41,14 @@ def expected(version, arch, archive, sums, source, kind, license_dir="/usr/share
     found = inspect(archive, version, arch, selected_source=source)
     files = mapping(kind, license_dir)
     modern = f"share/doc/procraft/{ID}.metainfo.xml"
-    if modern in found:
-        files[modern] = f"{'/usr' if kind == 'rpm' else '/app'}/share/metainfo/{ID}.metainfo.xml"
+    if modern in found and kind != "arch-webview":
+        files[modern] = f"{'/app' if kind == 'flatpak' else '/usr'}/share/metainfo/{ID}.metainfo.xml"
+    if kind == "arch-main":
+        # The selected recipe copies the entire admitted Papirus subtree intact.
+        prefix = "share/doc/procraft/papirus/"
+        for name in found:
+            if name.startswith(prefix):
+                files[name] = "/usr/share/doc/menrva/papirus/" + name[len(prefix):]
     result = {}
     prefix = f"menrva-{version}-linux-{arch}/"
     with tarfile.open(archive, "r:gz") as tar:
@@ -71,7 +85,7 @@ def main():
     p.add_argument("--arch", required=True, choices=ARCH)
     for name in ("archive", "checksums", "selected-source"):
         p.add_argument("--"+name, required=True, type=Path)
-    p.add_argument("--format", choices=("rpm","flatpak"), required=True)
+    p.add_argument("--format", choices=("rpm","flatpak","arch-main","arch-webview"), required=True)
     p.add_argument("--license-dir", default="/usr/share/licenses")
     p.add_argument("--verify-installed-root", type=Path)
     a = p.parse_args()

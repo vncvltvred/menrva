@@ -20,13 +20,16 @@ metadata=[(name,mdata) for name,mdata in (
 with tempfile.TemporaryDirectory() as td:
     base=Path(td);cases=0
     for arch in ("x86_64","aarch64"):
-        for kind in ("rpm","flatpak"):
+        for kind in ("rpm","flatpak","arch-main","arch-webview"):
             path,sums=make(base/f"{arch}-{kind}","1.2.3",arch,metadata)
             entries=m.expected("1.2.3",arch,path,sums,repo,kind)
-            assert len(entries)==14
+            assert len(entries)=={"rpm":14,"flatpak":14,"arch-main":16,"arch-webview":5}[kind]
             root=base/f"installed-{arch}-{kind}";root.mkdir()
             forward=m.mapping(kind)
-            forward[f"share/doc/procraft/{m.ID}.metainfo.xml"]=f"{'/usr' if kind=='rpm' else '/app'}/share/metainfo/{m.ID}.metainfo.xml"
+            if kind != "arch-webview":
+                forward[f"share/doc/procraft/{m.ID}.metainfo.xml"]=f"{'/app' if kind=='flatpak' else '/usr'}/share/metainfo/{m.ID}.metainfo.xml"
+            if kind == "arch-main":
+                forward["share/doc/procraft/papirus/README.md"]="/usr/share/doc/menrva/papirus/README.md"
             prefix=f"menrva-1.2.3-linux-{arch}/"
             with tarfile.open(path,"r:gz") as archive:
                 for name,dest in forward.items():
@@ -54,5 +57,7 @@ with tempfile.TemporaryDirectory() as td:
     (old/"package.sh").write_text("# no historical AppStream component\n")
     path,sums=make(base/"old-archive","1.2.1","x86_64",[])
     assert len(m.expected("1.2.1","x86_64",path,sums,base/"old-tag","rpm"))==13
-    cases+=1
+    assert len(m.expected("1.2.1","x86_64",path,sums,base/"old-tag","arch-main"))==15
+    assert len(m.expected("1.2.1","x86_64",path,sums,base/"old-tag","arch-webview"))==5
+    cases+=3
 print(f"Exact native shared-resource source/destination receipts: {cases} actual isolated controls.")

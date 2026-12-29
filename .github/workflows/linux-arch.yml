@@ -25,6 +25,7 @@ jobs:
           path: .menrva-workflow-admission
           sparse-checkout: |
             packaging/linux/release_input.py
+            packaging/linux/installed-assets.py
             packaging/linux/arch/native-test.sh
             packaging/linux/arch/verify-output.py
           sparse-checkout-cone-mode: false

@@ -42,6 +42,7 @@ grep -Fxq pacman <<<"$installed"
 grep -Fxq menrva-bin <<<"$installed"
 if grep -Fxq menrva-webview-bin <<<"$installed"; then echo 'optional webview installed without request' >&2; exit 1; fi
 menrva --verify-release "$version"
+python3 -B "$HERE/../installed-assets.py" --version "$version" --arch x86_64 --archive "$archive" --checksums "$sums" --selected-source /src --format arch-main --verify-installed-root / >/dev/null
 desktop-file-validate /usr/share/applications/hex.vncvltvred.menrva.desktop
 [[ ! -e /usr/bin/procraft && ! -L /usr/bin/procraft ]]
 review_pair
@@ -50,6 +51,8 @@ test -f /usr/lib/menrva/libprocraft_web_view.so
 ldd /usr/lib/menrva/libprocraft_web_view.so >"$out/webview-dependencies.txt"
 if grep -q 'not found' "$out/webview-dependencies.txt"; then exit 1; fi
 menrva --verify-release "$version"
+python3 -B "$HERE/../installed-assets.py" --version "$version" --arch x86_64 --archive "$archive" --checksums "$sums" --selected-source /src --format arch-webview --verify-installed-root / >/dev/null
+python3 -B "$HERE/../installed-assets.py" --version "$version" --arch x86_64 --archive "$archive" --checksums "$sums" --selected-source /src --format arch-main --verify-installed-root / >/dev/null
 pacman -Qk menrva-bin menrva-webview-bin
 # Capture actual installed ownership while both exact packages are present.
 # Common directories may survive removal; every owned non-directory pathname

@@ -31,6 +31,14 @@ gate = script[start:end]
 workflow = (p.parents[3] / ".github/workflows/linux-arch.yml").read_text()
 assert "packaging/linux/arch/verify-output.py" in workflow
 assert "/src/.menrva-workflow-admission/packaging/linux/arch/native-test.sh" in workflow
+assert "            packaging/linux/installed-assets.py\n" in workflow
+# The exact current workflow verifies the main package before optional install,
+# then both package owners before the installed inventory/removal step.
+main_checks = [i for i,line in enumerate(script.splitlines()) if "--format arch-main --verify-installed-root /" in line]
+web_checks = [i for i,line in enumerate(script.splitlines()) if "--format arch-webview --verify-installed-root /" in line]
+lines = script.splitlines()
+assert len(main_checks)==2 and len(web_checks)==1
+assert lines.index('pacman -U --noconfirm "$main"') < main_checks[0] < lines.index('pacman -U --noconfirm "$web"') < web_checks[0] < main_checks[1] < lines.index("pacman -Qk menrva-bin menrva-webview-bin")
 
 
 def executable(path, text):
