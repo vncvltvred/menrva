@@ -1455,3 +1455,29 @@ pub mod commands {
         }
     }
 }
+
+/// Only the exact post-refusal review and an unrecoverable failed bind
+/// may replace the ordinary keep-editing path with a separate decision.
+pub fn failed_bind_review<K: Eq>(reviewed: K, fresh: Option<K>, canvas_error: bool, fatal_unbound: bool) -> bool {
+    fresh == Some(reviewed) && canvas_error && fatal_unbound
+}
+
+#[cfg(test)]
+mod failed_bind_tests {
+    use super::*;
+    #[test]
+    fn review_must_still_be_current_and_abandonment_needs_its_own_answer() -> Result<(), &'static str> {
+        assert!(!failed_bind_review(42, None, true, true));
+        assert!(!failed_bind_review(42, Some(43), true, true));
+        assert!(!failed_bind_review(42, Some(42), false, true));
+        assert!(!failed_bind_review(42, Some(42), true, false));
+        assert!(failed_bind_review(42, Some(42), true, true));
+        let mut first = Abandonment::default();
+        let permission = first.ask().ok_or("missing initial answer")?;
+        let mut failed = Abandonment::default();
+        let warning = failed.ask().ok_or("missing new warning")?;
+        assert!(!failed.answer(&permission, Some(1), true));
+        assert!(!failed.answer(&warning, Some(0), true));
+        Ok(())
+    }
+}

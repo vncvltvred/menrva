@@ -2349,6 +2349,7 @@ pub mod native {
         /// it. There is no command consumer left and no reviewable drain stamp.
         pub(crate) struct Lost {
             _worker: Owner,
+            failed_bind: bool,
             _connection: Option<Connection>,
             consent: studio_shell::Abandonment,
             prompt: Option<gpui::Task<()>>,
@@ -2360,8 +2361,8 @@ pub mod native {
                 let Some(ticket) = lost.consent.ask() else { return };
                 let reply = window.prompt(
                     gpui::PromptLevel::Warning,
-                    "Close after document worker failure?",
-                    Some("Menrva could not verify that work finished. Any unsaved changes may be lost."),
+                    if lost.failed_bind {"Abandon this canvas after the core refused close?"} else {"Close after document worker failure?"},
+                    Some(if lost.failed_bind {"Canvas initialization failed. Menrva could not close the document safely. Unsaved changes may be lost."} else {"Menrva could not verify that work finished. Any unsaved changes may be lost."}),
                     &[
                         gpui::PromptButton::cancel("Keep window open"),
                         gpui::PromptButton::new("Close and abandon changes"),
@@ -2386,7 +2387,7 @@ pub mod native {
                 }));
             }
 
-            fn driver_failed(&mut self, worker: Owner, window: &mut Window, cx: &mut Context<Self>) {
+            fn driver_failed(&mut self, worker: Owner, failed_bind: bool, window: &mut Window, cx: &mut Context<Self>) {
                 self.document_task = None;
                 let mut connection = self.canvas.take();
                 if let Some(link) = &mut connection {
@@ -2396,14 +2397,20 @@ pub mod native {
                 self.services.cancel();
                 self.lost = Some(Box::new(Lost {
                     _worker: worker,
+                    failed_bind,
                     _connection: connection,
                     consent: Default::default(),
                     prompt: None,
                 }));
                 self.reset_owner(window, cx);
-                self.document_status = Some(Status::Fatal(
-                    "Document worker stopped. Close the window to review the risk of losing changes.",
-                ));
+                self.document_status = Some(Status::Fatal(if failed_bind {
+                    "Canvas initialization failed and the core refused close. Unsaved changes remain at risk."
+                } else {
+                    "Document worker stopped. Close the window to review the risk of losing changes."
+                }));
+                if failed_bind && !window.has_active_prompt() && !self.services.busy() && self.save.is_none() {
+                    self.confirm_abandonment(window, cx);
+                }
                 cx.notify();
             }
         }
@@ -2800,6 +2807,7 @@ pub mod native {
 
         #[derive(Debug)]
         enum Fault {
+            FailedBindClose,
             Owner(Error),
             Protocol(&'static str),
         }
@@ -3191,6 +3199,39 @@ pub mod native {
                                     return Ok(());
                                 }
                                 Err(Fault::Owner(error)) => {
+                                    // A failed bind with a persistent core canvas error
+                                    // cannot become editable by resuming its old token.
+                                    // Keep the owner and ask again. Neither the prior
+                                    // discard nor a long wait authorizes abandonment.
+                                    if !self.attached && matches!(&error, Error::Busy) {
+                                        let Event::Snapshot(fresh) = self.issue(Some(token), Work::Snapshot).await?
+                                        else {
+                                            return Err(Protocol("Missing refused-close review"));
+                                        };
+                                        let stopped = self.update(|s, _, _| {
+                                            s.canvas.as_ref().is_some_and(|link| {
+                                                link.token == token
+                                                    && link.session.is_none()
+                                                    && link.gate.closing()
+                                                    && matches!(link.gate.status(), Status::Fatal(_))
+                                                    && link.review.is_some_and(|(review, document)| {
+                                                        review == stamp
+                                                            && link
+                                                                .permission
+                                                                .as_ref()
+                                                                .is_some_and(|p| p.check(&document).is_ok())
+                                                    })
+                                            })
+                                        })?;
+                                        if studio_shell::failed_bind_review(
+                                            stamp,
+                                            (fresh.phase == Phase::Reviewing).then_some(fresh.stamp),
+                                            fresh.busy.canvas_error.is_some(),
+                                            stopped,
+                                        ) {
+                                            return Err(Fault::FailedBindClose);
+                                        }
+                                    }
                                     if !self
                                         .update(|s, w, c| s.close_result(stamp, Err(error), Barrier::Pending, w, c))?
                                     {
@@ -3263,14 +3304,16 @@ pub mod native {
                         };
                         if let Err(error) = result {
                             eprintln!("Menrva GPUI driver stopped: {error:?}");
+                            let failed_bind = matches!(&error, Fault::FailedBindClose);
                             let reason = match error {
+                                Fault::FailedBindClose => "Canvas close refused",
                                 Fault::Protocol(message) => message,
                                 Fault::Owner(_) => "Could not open the document",
                             };
                             let _ = ui.update_in(app, move |s, w, c| {
                                 if s.canvas.is_some() || !owner.bridge.ticket().is_ok_and(|t| t.generation().is_none())
                                 {
-                                    s.driver_failed(owner, w, c);
+                                    s.driver_failed(owner, failed_bind, w, c);
                                 } else {
                                     s.open_failed(reason, w, c);
                                 }
@@ -3284,6 +3327,7 @@ pub mod native {
                         let reason = match error {
                             Fault::Protocol(message) => message,
                             Fault::Owner(_) => "Document owner failed",
+                            Fault::FailedBindClose => "Canvas close refused",
                         };
                         let _ = ui.update_in(app, |s, w, c| {
                             s.open_failed(reason, w, c);
