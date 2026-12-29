@@ -11539,9 +11539,16 @@ mod tests {
 
     #[test]
     fn native_refused_color_checkpoint_retries_unchanged_and_disjoint_accumulated_paint() {
+        let require_software = std::env::var_os("PROCRAFT_REQUIRE_SOFTWARE_VULKAN").is_some();
         let Ok(gpu) = Gpu::headless() else {
+            assert!(!require_software, "CI software Vulkan device is unavailable");
             return eprintln!("SKIPPED NATIVE MODEL COLOR PROJECTION PROOF");
         };
+        if require_software {
+            let info = gpu.adapter.get_info();
+            assert_eq!(info.backend, wgpu::Backend::Vulkan);
+            assert_eq!(info.device_type, wgpu::DeviceType::Cpu);
+        }
         let setup = |whole: bool, former: bool| {
             let s =
                 CanvasSession::open_model(TWO_MESHES.into(), "two.obj".into(), Vec::new(), "Two".into(), 128).unwrap();
@@ -11555,6 +11562,8 @@ mod tests {
             s.set_model_channel(2);
             s.set_model_channel(0);
             frame(&s, 200);
+            assert_eq!(s.submesh_at(55.0, 82.0), Some(0));
+            assert_eq!(s.submesh_at(136.0, 116.0), Some(1));
             {
                 let mut st = s.shared.lock();
                 st.color = [0.15, 0.25, 0.9];
@@ -11591,14 +11600,32 @@ mod tests {
                 pair[1].as_ref().unwrap().canvas.as_ref().unwrap().steps_made(),
             ]
         };
+        // Tile bounds are conservative. Check the actual projected alpha in
+        // each mesh's half of TWO_MESHES as well as comparing every raw byte.
+        fn covered_halves<T: Copy + Into<f32>>(pixels: &[T]) -> [bool; 2] {
+            assert_eq!(pixels.len(), 128 * 128 * 4);
+            let mut hit = [false; 2];
+            for (i, p) in pixels.chunks_exact(4).enumerate() {
+                let alpha = p[3].into();
+                assert!(alpha.is_finite());
+                if alpha > 0.0 {
+                    hit[(i % 128) / 64] = true;
+                }
+            }
+            hit
+        }
         let projection = |s: &CanvasSession| {
             let st = s.shared.lock();
             let c = st.canvas.as_ref().unwrap();
             if c.stroke_format() == wgpu::TextureFormat::Rgba8Unorm {
                 let (w, h) = c.size();
-                menrva_gpu::read_texture(&gpu, c.stroke_view().texture(), w, h).unwrap()
+                let pixels = menrva_gpu::read_texture(&gpu, c.stroke_view().texture(), w, h).unwrap();
+                let hit = covered_halves(&pixels);
+                (pixels, hit)
             } else {
-                c.stroke_floats(&gpu).unwrap().into_iter().flatten().flat_map(|v| v.to_bits().to_le_bytes()).collect()
+                let pixels = c.stroke_floats(&gpu).unwrap();
+                let hit = covered_halves(&pixels[0]);
+                (pixels.into_iter().flatten().flat_map(|v| v.to_bits().to_le_bytes()).collect(), hit)
             }
         };
         let settle_preview = |s: &CanvasSession, former: bool, advance: Option<(u64, u64)>| {
@@ -11606,14 +11633,38 @@ mod tests {
                 super::settle_model_preview_for_test(s, &gpu, advance);
                 return;
             }
-            // Retain the former negative control's actual retry, not a
-            // precheck of its eagerly published (and possibly false) receipt.
+            // Always exercise the former eager retry before checking its
+            // receipt. Require the same screen progress as the proved path.
+            let mut owner = None;
             for _ in 0..12 {
                 gpu.wait().unwrap();
-                let mut st = s.shared.lock();
+                let mut guard = s.shared.lock();
+                assert!(!s.shared.input_waiting());
+                let st = &mut *guard;
                 st.carry_stroke();
-                let sc = st.scene.as_ref().unwrap();
-                if sc.carried_at.is_some() && sc.pending_color.is_none() && sc.material_preview.is_none() {
+                let sc = st.scene.as_mut().unwrap();
+                assert!(sc.stroking && !sc.ending);
+                assert!(sc.former_unproved_color_carry && sc.former_unproved_material_preview);
+                let canvas = st.canvas.as_deref().unwrap();
+                let screen = &sc.screen.as_ref().unwrap().1;
+                assert!(canvas.has_stroke() && screen.has_stroke());
+                let source = (st.strokes, canvas.id(), screen.id(), sc.current, sc.channel, st.doc.current());
+                assert_eq!(*owner.get_or_insert(source), source, "former retry must keep its stroke owner");
+                let advanced = advance.is_none_or(|(id, before)| {
+                    assert_eq!(screen.id(), id);
+                    screen.composites() > before
+                });
+                if advanced
+                    && !screen.stroke_stamps_queued()
+                    && !screen.wants_frame()
+                    && !screen.lays_over_frames()
+                    && screen.waiting_to_composite().is_empty()
+                    && sc.carried_at == Some(screen.composites())
+                    && sc.pending_color.is_none()
+                    && sc.material_preview.is_none()
+                    && !sc.color_recovering
+                    && sc.view.as_mut().unwrap().carried_matches_landing(sc.current, st.window_size)
+                {
                     return;
                 }
             }
@@ -11652,7 +11703,11 @@ mod tests {
                 assert_eq!(sc.screen.as_ref().unwrap().1.composites(), at);
                 assert_eq!(sc.carried_at, Some(at));
             }
-            let first = projection(&s);
+            let (first, hit) = projection(&s);
+            assert!(!hit[1], "the first dab must spare the right mesh");
+            if !former {
+                assert!(hit[0], "the unchanged screen must project onto the left mesh");
+            }
             let first_right = s
                 .shared
                 .lock()
@@ -11670,7 +11725,12 @@ mod tests {
             if second {
                 let advance = {
                     let mut st = s.shared.lock();
-                    st.scene_stroke_add(&[sample(136.0, 116.0, 100.0), sample(150.0, 116.0, 150.0)], false);
+                    // Streamline holds the newest sample and the curve needs
+                    // a point ahead. Let the x=136 segment emit before lift.
+                    st.scene_stroke_add(
+                        &[sample(136.0, 116.0, 100.0), sample(150.0, 116.0, 150.0), sample(151.0, 116.0, 200.0)],
+                        false,
+                    );
                     let screen = &st.scene.as_ref().unwrap().screen.as_ref().unwrap().1;
                     assert!(screen.stroke_stamps_queued());
                     let before = (screen.id(), screen.composites());
@@ -11689,10 +11749,15 @@ mod tests {
                         .carried_parts()
                         .iter()
                         .any(|r| r.x1 > first_right),
-                    "the second screen dab adds actual disjoint UV reach"
+                    "the second screen dab adds actual disjoint UV reach (whole={whole}, former={former}, first_right={first_right}, bounds={:?})",
+                    st.scene.as_ref().unwrap().bounds
                 );
             }
-            let accumulated = projection(&s);
+            let (accumulated, hit) = projection(&s);
+            assert_eq!(hit[1], second, "right mesh coverage (whole={whole}, former={former})");
+            if !former {
+                assert!(hit[0], "the accumulated projection keeps the left mesh");
+            }
             {
                 let mut st = s.shared.lock();
                 st.scene_stroke_add(&[], true);
