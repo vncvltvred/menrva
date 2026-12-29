@@ -99,7 +99,16 @@ jobs:
       # Exercise the default backend order without the explicit Vulkan override.
       - name: Verify default graphics backend order
         run: env -u WGPU_BACKEND cargo test --locked -p menrva-gpu --lib tests::opengl_is_the_last_backend_tried -- --exact
+      # Temporary diagnostics for the PR 9 repair. The full gate below remains mandatory.
+      - name: Check repaired core cases in the workspace build
+        id: focused_core
+        if: github.event_name == 'pull_request' && github.event.pull_request.number == 9
+        run: python3 -B tools/ci_core_repairs.py
+        env:
+          MENRVA_MIGRATION_WITNESS_DIR: ${{ runner.temp }}/menrva-migration-witness-focused
+      # A failed repair probe stays red. Still run the whole suite after that failure.
       - run: cargo test --workspace --exclude menrva-web-view
+        if: ${{ success() || (failure() && steps.focused_core.outcome == 'failure') }}
         env:
           MENRVA_MIGRATION_WITNESS_DIR: ${{ runner.temp }}/menrva-migration-witness
       - name: Built-in plugin migration comparison witnesses
@@ -108,6 +117,14 @@ jobs:
         with:
           name: menrva-built-in-migration-witness
           path: ${{ runner.temp }}/menrva-migration-witness
+          retention-days: 3
+          if-no-files-found: ignore
+      - name: Focused plugin migration comparison witnesses
+        if: ${{ failure() && steps.focused_core.outcome == 'failure' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: menrva-built-in-migration-witness-focused
+          path: ${{ runner.temp }}/menrva-migration-witness-focused
           retention-days: 3
           if-no-files-found: ignore
 
