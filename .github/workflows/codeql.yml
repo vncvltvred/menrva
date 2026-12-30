@@ -1,0 +1,158 @@
+# Replacement advanced setup only. Disable any competing default setup before enabling.
+# Mobile extraction is explicit manual qualification, not routine PR coverage yet.
+name: CodeQL Advanced
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      qualify_mobile:
+        description: "Also qualify traced Android and iOS extraction"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-advanced-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && inputs.qualify_mobile && 'mobile' || 'core' }}
+  cancel-in-progress: true
+
+env:
+  RUST_VERSION: "1.99.0"
+  NDK_VERSION: "29.0.14206865"
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  analyze:
+    name: CodeQL (${{ matrix.language }})
+    if: ${{ toJSON(github.event.repository.private) == 'false' && github.event.repository.visibility == 'public' }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ matrix.timeout }}
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        include: >-
+          ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.qualify_mobile &&
+          '[{"language":"rust","mode":"none","os":"ubuntu-24.04","timeout":60},{"language":"python","mode":"none","os":"ubuntu-24.04","timeout":30},{"language":"actions","mode":"none","os":"ubuntu-24.04","timeout":30},{"language":"java-kotlin","mode":"manual","os":"ubuntu-24.04","timeout":150},{"language":"swift","mode":"manual","os":"macos-15","timeout":150}]' ||
+          '[{"language":"rust","mode":"none","os":"ubuntu-24.04","timeout":60},{"language":"python","mode":"none","os":"ubuntu-24.04","timeout":30},{"language":"actions","mode":"none","os":"ubuntu-24.04","timeout":30}]') }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Prepare pinned Rust toolchain
+        if: matrix.language == 'rust' || matrix.language == 'java-kotlin' || matrix.language == 'swift'
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+          rustc --version
+          cargo --version
+
+      - name: Prepare Android toolchain
+        if: matrix.language == 'java-kotlin'
+        run: |
+          set -euo pipefail
+          java_home="${JAVA_HOME_21_X64:?Hosted Java 21 is required}"
+          test -x "$java_home/bin/java"
+          printf 'JAVA_HOME=%s\n' "$java_home" >> "$GITHUB_ENV"
+          printf '%s/bin\n' "$java_home" >> "$GITHUB_PATH"
+          "$java_home/bin/java" -version
+          rustup target add x86_64-linux-android
+          cargo install cargo-ndk --version "^4" --locked
+          bash packaging/android-tools.sh prepare-ci
+
+      - name: Prepare Apple compiler and device inputs
+        if: matrix.language == 'swift'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          # CodeQL compiled tracing on Apple Silicon requires Rosetta 2.
+          arch -x86_64 /usr/bin/true
+          export DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer
+          test -x "$DEVELOPER_DIR/usr/bin/xcodebuild"
+          xcodebuild -version
+          test "$(xcodebuild -version | head -n1)" = "Xcode 16.4"
+          xcrun swiftc --version
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphonesimulator --show-sdk-path
+          printf 'DEVELOPER_DIR=%s\n' "$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          command -v xcodegen >/dev/null || brew install xcodegen
+          xcodegen --version
+          bash ios/build-rust.sh iphoneos
+          (cd ios && PROCRAFT_WIDGET=YES xcodegen generate --spec project.yml)
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.mode }}
+          dependency-caching: false
+
+      - name: Qualify Android compiler extraction
+        if: matrix.language == 'java-kotlin'
+        working-directory: android
+        env:
+          GRADLE_USER_HOME: ${{ runner.temp }}/codeql-gradle
+        run: |
+          set -euo pipefail
+          bash ../packaging/android-tools.sh check-ci
+          # One fresh serial graph. These task identities must qualify on the real runner.
+          # Compile production and test sources without running unit tests or packaging APKs.
+          ./gradlew --no-daemon --no-build-cache --rerun-tasks --max-workers=1 \
+            --no-parallel --no-configuration-cache --stacktrace \
+            "-Dorg.gradle.jvmargs=-Xmx6144m -Dfile.encoding=UTF-8" \
+            -Pkotlin.compiler.execution.strategy=in-process -Pkotlin.incremental=false \
+            -Pprocraft.abis=x86_64 -Pprocraft.mini=true \
+            :app:compileFullDebugKotlin :app:compileFullReleaseKotlin \
+            :app:compileMiniDebugKotlin :app:compileMiniReleaseKotlin \
+            :app:compileFullDebugUnitTestKotlin :app:compileMiniDebugUnitTestKotlin \
+            :mini-core:compileDebugKotlin :mini-ui:compileDebugKotlin \
+            :mini-ui:compileDebugUnitTestKotlin \
+            :mini-build-logic:compileJava :mini-build-logic:compileTestJava
+
+      - name: Qualify Apple compiler extraction
+        if: matrix.language == 'swift'
+        run: |
+          set -euo pipefail
+          # Fresh device Release builds for both editions, with the iPad widget.
+          common=(-project ios/Menrva.xcodeproj ARCHS=arm64 ONLY_ACTIVE_ARCH=YES
+                  CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=
+                  COMPILATION_CACHE_ENABLE_CACHING=NO SWIFT_ENABLE_COMPILE_CACHE=NO
+                  SWIFT_USE_INTEGRATED_DRIVER=NO)
+          device=(-configuration Release -sdk iphoneos -destination 'generic/platform=iOS')
+          xcodebuild "${common[@]}" "${device[@]}" -scheme Menrva \
+            -derivedDataPath "$RUNNER_TEMP/codeql-ipad-device" build
+          xcodebuild "${common[@]}" "${device[@]}" -scheme MenrvaMini \
+            -derivedDataPath "$RUNNER_TEMP/codeql-mini-device" build
+
+          # Regenerate for the simulator; compile hosted and UI tests without running them.
+          bash ios/build-rust.sh iphonesimulator
+          (cd ios && PROCRAFT_WIDGET=NO xcodegen generate --spec project.yml)
+          sdk="$(xcrun --sdk iphonesimulator --show-sdk-version)"
+          xcrun simctl list devices available -j > "$RUNNER_TEMP/codeql-devices.json"
+          python3 -c 'import json,sys; p=json.load(sys.stdin); k="com.apple.CoreSimulator.SimRuntime.iOS-"+sys.argv[1].replace(".","-"); json.dump({"devices":{k:p["devices"].get(k,[])}},sys.stdout)' \
+            "$sdk" < "$RUNNER_TEMP/codeql-devices.json" > "$RUNNER_TEMP/codeql-compatible-devices.json"
+          phone="$(python3 ios/mini-test-tools.py select "$RUNNER_TEMP/codeql-compatible-devices.json")"
+          xcodebuild "${common[@]}" -configuration Debug -sdk iphonesimulator \
+            -destination "platform=iOS Simulator,id=$phone" -scheme MenrvaMini \
+            -derivedDataPath "$RUNNER_TEMP/codeql-mini-sim" build-for-testing
+
+      - name: Analyze and upload CodeQL results
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: /language:${{ matrix.language }}
+          upload-database: false
+          wait-for-processing: true
