@@ -12911,6 +12911,11 @@ fn playing_an_animation_draws_each_frame_within_its_time() {
     assert!(s.set_animation_assist(true));
     let gpu = s.shared.lock().gpu.clone().unwrap();
     let view = window_view(&s, 1600);
+    // A separate, explicitly opted-in diagnostic run; ordinary gate below is unchanged.
+    if std::env::var("MENRVA_ANIMATION_PHASE_DIAGNOSTICS").as_deref() == Ok("1") {
+        trace_animation_playback(&s, &gpu, &view, FRAMES);
+        return;
+    }
     let draw = || {
         let started = Instant::now();
         s.draw(
@@ -12954,6 +12959,132 @@ fn playing_an_animation_draws_each_frame_within_its_time() {
     println!(
         "playing {FRAMES} frames of a 2048 canvas on this GPU: median {:.2} ms, longest {:.2} ms a frame \
          (a still frame {:.2} ms; a frame's time at 24 a second {:.1} ms)",
+        median.as_secs_f64() * 1000.0,
+        longest.as_secs_f64() * 1000.0,
+        still.as_secs_f64() * 1000.0,
+        budget.as_secs_f64() * 1000.0
+    );
+    assert!(longest < budget, "a frame took {longest:?}, over a frame's time {budget:?}");
+}
+
+/// Same test fixture and deadline, with extra observation only in an explicitly opted-in run.
+/// GPU timestamp receipts may arrive a cohort late; no extra draw, poll, wait or readback is issued.
+fn trace_animation_playback(s: &CanvasSession, gpu: &Gpu, view: &menrva_gpu::wgpu::TextureView, frames: u32) {
+    use std::time::{Duration, Instant};
+
+    let ids: [u64; 12] = s.animation_frames().try_into().expect("the playback fixture has twelve frames");
+    assert_eq!(ids.len(), frames as usize);
+    let snapshot = || {
+        let st = s.shared.lock();
+        let c = st.canvas.as_ref().unwrap();
+        let resident = ids.map(|id| c.layer_on_gpu(menrva_engine::document::LayerId(id)));
+        (
+            [
+                st.frames,
+                c.composites(),
+                c.composited_pixels(),
+                c.layers_composited(),
+                c.layers_left_out(),
+                c.copied_pixels(),
+            ],
+            (c.resident_budget(), c.history_bytes(), c.most_resident(), resident),
+            (c.play_frame(), c.busy(), c.packing(), c.wants_frame()),
+            (c.last_copies_read(), c.last_shown_cost(), c.last_render(), gpu.errors()),
+        )
+    };
+    // Only collect the timestamps already being gathered by the renderer, without waiting for any.
+    let pass_times = || s.shared.lock().canvas.as_mut().and_then(|c| c.take_pass_times());
+    let initial = snapshot();
+    let initial_passes = pass_times();
+    let mut rows = Vec::with_capacity(3 + 10 + 3 * frames as usize);
+    let mut draw = |phase: u32, slot: u32, frame: Option<u32>| {
+        let work_before = menrva_gpu::work_here();
+        let waited_before = menrva_gpu::gpu_waited_here();
+        let started = Instant::now();
+        if let Some(frame) = frame {
+            s.set_play_frame(Some(frame));
+        }
+        let draw_started = Instant::now();
+        s.draw(
+            view,
+            menrva_gpu::wgpu::TextureFormat::Rgba8Unorm,
+            (1600, 1600),
+            menrva_engine::profile::Profile::Srgb,
+            draw_started,
+        );
+        let returned = Instant::now();
+        let (done, drawn) = std::sync::mpsc::channel();
+        gpu.queue.on_submitted_work_done(move || {
+            let _ = done.send(());
+        });
+        let registered = Instant::now();
+        let mut polls = 0u64;
+        while drawn.try_recv().is_err() {
+            let _ = gpu.device.poll(menrva_gpu::wgpu::PollType::Poll);
+            std::thread::sleep(Duration::from_micros(200));
+            polls += 1;
+        }
+        let completed = Instant::now();
+        let elapsed = completed.duration_since(if frame.is_some() { started } else { draw_started });
+        // Everything below is outside the measured interval. No per-frame log formatting or output.
+        let work = menrva_gpu::work_here().since(work_before);
+        let waited = menrva_gpu::gpu_waited_here().saturating_sub(waited_before);
+        rows.push((
+            (phase, slot, frame),
+            [
+                draw_started.duration_since(started).as_nanos(),
+                returned.duration_since(draw_started).as_nanos(),
+                registered.duration_since(returned).as_nanos(),
+                completed.duration_since(registered).as_nanos(),
+                elapsed.as_nanos(),
+            ],
+            (polls, work.submissions, work.passes, work.stamps, waited.as_nanos()),
+            snapshot(),
+        ));
+        elapsed
+    };
+    for slot in 0..3 {
+        draw(0, slot, None);
+    }
+    let setup_passes = pass_times();
+    let still = (0..10).map(|slot| draw(1, slot, None)).max().unwrap_or_default();
+    let still_passes = pass_times();
+    let sequence = s.animation_sequence();
+    let mut times = Vec::with_capacity(2 * frames as usize);
+    let mut played_passes = Vec::with_capacity(3);
+    for round in 0..3 {
+        for slot in s.animation_played_places() {
+            let took = draw(round + 2, slot, Some(sequence[slot as usize]));
+            if round > 0 {
+                times.push(took);
+            }
+        }
+        played_passes.push(pass_times());
+    }
+    s.set_play_frame(None);
+    println!(
+        "animation phase observations (separate opt-in run; not presentation): {:?}; frame IDs {ids:?}",
+        gpu.adapter.get_info()
+    );
+    println!(
+        "snapshot columns: frames/composites/composited pixels/layers composited/layers left out/copied pixels; budget/history/most/resident by ID; play/busy/packing/wants frame; copies/shown work/render/errors"
+    );
+    println!("initial snapshot: {initial:?}");
+    println!(
+        "rows: (phase 0 setup, 1 still, 2 warm playback, 3-4 measured; slot; frame index); ns set/draw/register/callback tail/total; polls/submissions/render passes/stamps/wrapped GPU wait ns; post-frame snapshot"
+    );
+    for row in rows {
+        println!("{row:?}");
+    }
+    println!(
+        "available GPU timestamp cohorts (may contain earlier work or omit pending receipts): initial {initial_passes:?}; setup {setup_passes:?}; still {still_passes:?}; playback {played_passes:?}"
+    );
+    assert_eq!(times.len(), 2 * frames as usize);
+    times.sort();
+    let (median, longest) = (times[times.len() / 2], times[times.len() - 1]);
+    let budget = Duration::from_secs_f64(1.0 / 24.0);
+    println!(
+        "opt-in animation phases: median {:.2} ms, longest {:.2} ms, still {:.2} ms; budget {:.1} ms",
         median.as_secs_f64() * 1000.0,
         longest.as_secs_f64() * 1000.0,
         still.as_secs_f64() * 1000.0,
