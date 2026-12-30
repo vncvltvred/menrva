@@ -1867,7 +1867,8 @@ mod document_tests {
         use model::{MaterialAction, Outcome as Effect};
         type Task = ViewStudyFrame;
         let (scratch, config) = scratch_config()?;
-        let file = scratch.0.join("material.procraft");
+        let file = scratch.0.join("material.procraft").into_os_string().into_string().map_err(|_| "path")?;
+        let source = scratch.0.join("model-source").into_os_string().into_string().map_err(|_| "path")?;
         let gpu = menrva_gpu::Gpu::headless().map_err(|e| format!("{e:?}"))?;
         {
             let obj = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nv 2 0 0\nv 3 0 0\nv 2 1 0\n\
@@ -1877,8 +1878,13 @@ mod document_tests {
                 .map_err(|e| format!("{e:?}"))?;
             fixture.use_gpu(gpu.clone());
             fixture.show_in(65, 37);
-            fixture.export_package(file.to_str().ok_or("path")?.to_owned(), 1, None).map_err(|e| format!("{e:?}"))?;
+            fixture.export_model_artwork(source, file.clone()).map_err(|e| format!("{e:?}"))?;
         }
+        assert_eq!(menrva_core::zip_file_kind(file.clone()), menrva_core::ZipKind::ModelArtwork);
+        let destination = config.store.capture_new_artwork_destination(None).ok_or("no model import destination")?;
+        let reservation = config.store.reserve_new_artwork_for_import(destination).map_err(|e| format!("{e:?}"))?;
+        assert!(config.store.unpack_reserved_model_artwork(Arc::clone(&reservation), file));
+        let review = config.store.capture_reserved_import_open(reservation).ok_or("model import not published")?;
         let limits = TargetLimits { max_edge: 65, max_bytes: 65 * 37 * 4 };
         let pool = StagingPool::new(2, 2 * 65 * 37 * 4);
         let (factory, mut actions) = studio_action_host::channel();
@@ -1887,7 +1893,7 @@ mod document_tests {
             Renderer::<_, Task, _>::new(factory.host(), move || Ok(gpu), limits, pool.clone())
         })
         .map_err(|e| e.to_string())?;
-        let Ok(Event::Opened(token)) = call(&mut worker, Command::Open(Start::ImportPackage(file)))? else {
+        let Ok(Event::Opened(token)) = call(&mut worker, Command::Open(Start::Open(review)))? else {
             return Err("model import failed".into());
         };
         let Ok(Event::Frame(bound)) = call(&mut worker, Command::Frame(Frame::bind(token)))? else {
