@@ -583,7 +583,7 @@ pub const CATALOG: &[Command] = &[
         target: Target::Menu(MenuIntent::Workspaces),
         condition: Condition::Always,
         shortcut: "",
-        aliases: "switch layout workspace picker change layout",
+        aliases: "switch layout workspace picker change layout workspaces chooser",
     },
     Command {
         id: CommandId("canvas.crop"),
@@ -1793,6 +1793,26 @@ mod tests {
         let t = p.open(7, ready(), Focus::Canvas)?;
         p.set_query(7, t, &"é".repeat(150), Focus::Search)?;
         assert_eq!(p.query().chars().count(), 100);
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_destination_names_find_the_existing_command_without_granting_access() -> Result<(), Reject> {
+        let chooser = find("workspace.layouts")?;
+        assert_eq!(chooser.target, Target::Menu(MenuIntent::Workspaces));
+        let mut host = RecordingHost { owner: 7, ..RecordingHost::default() };
+        let mut p = Palette::default();
+        let ticket = p.open(7, ready(), Focus::Canvas)?;
+        for query in ["Workspaces", "Workspace chooser"] {
+            assert_eq!(matches(query), [chooser], "{query}");
+            p.set_query(7, ticket, query, Focus::Search)?;
+            assert_eq!(p.selected(), Some(chooser.id));
+            assert_eq!(
+                p.handle(7, ticket, ready(), Focus::Search, &[Event::Enter { repeated: false }], &mut host),
+                Outcome::Refused(Reject::Disabled(Disabled::HostUnavailable))
+            );
+        }
+        assert!(p.shields_canvas() && host.seen.is_empty());
         Ok(())
     }
 
