@@ -5,6 +5,7 @@
 // (the desktop draws from its own loop: only the tablet apps' render thread and the tests use it)
 #![cfg_attr(not(any(target_os = "android", target_os = "ios", test)), allow(dead_code))]
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use menrva_engine::profile::Profile;
@@ -400,9 +401,51 @@ fn unshown(st: &crate::State) -> bool {
     canvas.display_blank() && crate::device::canvas_retried(gpu, &menrva_gpu::GpuError::Failed(UNSHOWN.to_owned()))
 }
 
+/// One registration per invocation of draw_loop, even when the same thread retries a device.
+/// Hidden or held loops stay registered. This says nothing about progress, pen routing or presentation.
+#[derive(Default)]
+pub(crate) struct DrawLoops {
+    current: parking_lot::Mutex<Option<Generation>>,
+}
+
+// A retained observation keeps the identity distinct across replacement. Only the scope can retire it.
+#[derive(Clone)]
+struct Generation(Arc<std::thread::ThreadId>);
+
+impl Generation {
+    fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+#[must_use]
+struct DrawScope<'a> {
+    loops: &'a DrawLoops,
+    generation: Generation,
+}
+
+impl DrawLoops {
+    fn enter(&self) -> DrawScope<'_> {
+        let generation = Generation(Arc::new(std::thread::current().id()));
+        *self.current.lock() = Some(generation.clone());
+        DrawScope { loops: self, generation }
+    }
+}
+
+impl Drop for DrawScope<'_> {
+    fn drop(&mut self) {
+        // Compare and retire under the same lock. Never take the canvas or call out on exit.
+        let mut current = self.loops.current.lock();
+        if current.as_ref().is_some_and(|g| g.same(&self.generation)) {
+            *current = None;
+        }
+    }
+}
+
 /// Draws frames into `screen` as they are asked for until the session says stop, or its device is
 /// lost while the canvas shows; `presented` is called after each frame is shown.
 pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presented: impl FnMut()) -> Ended {
+    let _scope = shared.draw_loops.enter();
     // the format and colours the surface was last configured for, and whether it asked for wide
     // colour
     let mut configured: Option<(wgpu::TextureFormat, Profile)> = None;
@@ -876,6 +919,125 @@ pub(crate) mod holds {
     pub(crate) fn take() -> (Holds, String) {
         let longest = std::mem::take(&mut *LONGEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         (std::mem::take(&mut *HOLDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)), longest)
+    }
+}
+
+#[cfg(test)]
+mod lifetime_tests {
+    use super::*;
+
+    #[test]
+    fn a_late_exit_cannot_retire_a_replacement_on_the_same_thread() {
+        let loops = DrawLoops::default();
+        let first = loops.enter();
+        let old = loops.current.lock().clone().unwrap();
+        let second = loops.enter();
+        let new = loops.current.lock().clone().unwrap();
+        assert_eq!(*old.0, *new.0);
+        assert!(!old.same(&new));
+        drop(first);
+        assert!(loops.current.lock().as_ref().is_some_and(|g| g.same(&new)));
+        drop(second);
+        assert!(loops.current.lock().is_none());
+    }
+
+    // The real loop can wait and stop, or find that no device was installed, before touching an image.
+    struct BeforeImage<'a> {
+        loops: &'a DrawLoops,
+        seen: Option<Generation>,
+    }
+
+    impl Screen for BeforeImage<'_> {
+        type Image = ();
+
+        fn refreshes(&mut self, _: bool) -> Option<Timeline> {
+            let current = self.loops.current.lock().clone().unwrap();
+            assert_eq!(*current.0, std::thread::current().id());
+            assert!(self.seen.as_ref().is_none_or(|g| g.same(&current)));
+            self.seen = Some(current);
+            None
+        }
+
+        fn configure(&mut self, _: &Gpu, _: (u32, u32), _: bool) -> Option<(wgpu::TextureFormat, Profile)> {
+            panic!("no device")
+        }
+
+        fn acquire(&mut self) -> Acquired<()> {
+            panic!("no surface")
+        }
+
+        fn view(&self, _: &()) -> wgpu::TextureView {
+            panic!("no image")
+        }
+
+        fn present(&mut self, _: ()) {
+            panic!("no image")
+        }
+    }
+
+    #[test]
+    fn a_headless_retry_has_a_new_scope_and_leaves_no_drawn_frame() {
+        let s = crate::CanvasSession::new(16, 16);
+        let loops = &s.shared.draw_loops;
+        let run = || {
+            assert!(loops.current.lock().is_none());
+            s.shared.lock().needs_frame = true;
+            let mut screen = BeforeImage { loops, seen: None };
+            assert_eq!(draw_loop(&s.shared, &mut screen, || panic!("no image")), Ended::Stopped);
+            assert!(loops.current.lock().is_none());
+            screen.seen.unwrap()
+        };
+        let first = run();
+        assert!(!first.same(&run()));
+        assert!(!s.shared.has_window_thread());
+        let st = s.shared.lock();
+        assert!(st.frame_thread.is_none() && st.frame_drawn_at.is_none());
+    }
+
+    #[test]
+    fn a_hidden_loop_stays_registered_until_stop_and_retires_before_join() {
+        let s = crate::CanvasSession::new(16, 16);
+        let shared = &s.shared;
+        {
+            let mut st = shared.lock();
+            st.hidden = true;
+            st.needs_frame = true;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        shared
+            .begin_window_thread(move |shared| {
+                let loops = &shared.draw_loops;
+                let mut screen = BeforeImage { loops, seen: None };
+                let ended = draw_loop(shared, &mut screen, || panic!("hidden"));
+                let retired = loops.current.lock().is_none();
+                tx.send((std::thread::current().id(), ended, retired)).unwrap();
+            })
+            .unwrap();
+        // Observe the real hidden wait. Always release it before checking the observations.
+        let began = Instant::now();
+        let limit = Duration::from_secs(10);
+        let waited = loop {
+            if shared.wake.notify_one() {
+                break true;
+            }
+            if began.elapsed() >= limit {
+                break false;
+            }
+            std::thread::yield_now();
+        };
+        let observed = shared.draw_loops.current.lock().clone();
+        shared.ask_window_to_go();
+        let (owner, ended, retired) = rx.recv_timeout(limit).unwrap();
+        let handle_retained = shared.has_window_thread();
+        shared.wait_for_window_asked_to_go();
+        assert!(waited && s.activity().wakeups > 0);
+        assert_ne!(owner, std::thread::current().id());
+        assert_eq!(*observed.unwrap().0, owner);
+        assert_eq!(ended, Ended::Stopped);
+        assert!(retired && handle_retained, "the draw scope ends before its window handle is joined");
+        assert!(shared.draw_loops.current.lock().is_none());
+        assert!(!shared.has_window_thread() && !shared.lock().stop);
+        assert_eq!(s.activity().frames, 0);
     }
 }
 

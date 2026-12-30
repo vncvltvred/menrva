@@ -2550,6 +2550,7 @@ pub(crate) struct Shared {
     /// Fair when it matters: the render thread hands it on to whoever waits.
     state: parking_lot::Mutex<State>,
     pub(crate) wake: parking_lot::Condvar,
+    draw_loops: frame_loop::DrawLoops,
     thread: window_thread::WindowThread,
     /// The screen's refreshes as the app tells them (the iPad's display link), for the frames'
     /// timing.
@@ -4398,6 +4399,7 @@ impl CanvasSession {
             shared: Arc::new(Shared {
                 state: parking_lot::Mutex::new(state),
                 wake: parking_lot::Condvar::new(),
+                draw_loops: frame_loop::DrawLoops::default(),
                 thread: window_thread::WindowThread::default(),
                 refreshes: Arc::new(told_refreshes::ToldRefreshes::default()),
                 projection: Mutex::new(None),
