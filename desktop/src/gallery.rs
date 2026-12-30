@@ -6058,18 +6058,35 @@ mod bounded_gallery_thumbnail_tests {
         for i in 0..(THUMBNAIL_CACHE_ENTRIES - 2) {
             cache.insert(format!("negative-{i:03}"), 3, None, 0, 5);
         }
-        let first = ctx.clone().run_ui(egui::RawInput::default(), |_| {});
-        assert!(first.textures_delta.set.contains_key(&old_id));
-        assert!(first.textures_delta.set.contains_key(&visible_id));
+        let mut first = ctx.clone().run_ui(egui::RawInput::default(), |_| {});
+        // This fixture observes the actual texture commands without a screen painter.
+        let first_uploads = std::mem::take(&mut first.textures_delta.set);
+        let first_frees = std::mem::take(&mut first.textures_delta.free);
+        assert!(first.textures_delta.is_empty());
+        assert!(first_uploads.contains_key(&old_id));
+        assert!(first_uploads.contains_key(&visible_id));
+        for (id, color) in [(old_id, Color32::RED), (visible_id, Color32::GREEN)] {
+            assert!(!first_frees.contains(&id));
+            let deltas = &first_uploads[&id];
+            assert_eq!(deltas.len(), 1);
+            assert!(deltas[0].is_whole());
+            assert_eq!(deltas[0].options, crisp);
+            let egui::ImageData::Color(image) = &deltas[0].image;
+            assert_eq!(image.size, [1, 1]);
+            assert_eq!(image.pixels, [color]);
+        }
         assert!(cache.room_for_protected("incoming", 4, Some(0)));
         let incoming = make("incoming", [0, 0, 255, 255]);
         let incoming_id = incoming.id();
         cache.insert("incoming".into(), 4, Some(incoming), 4, 2);
-        let next = ctx.clone().run_ui(egui::RawInput::default(), |_| {});
-        assert!(next.textures_delta.free.contains(&old_id));
-        assert!(!next.textures_delta.free.contains(&visible_id));
-        assert!(!next.textures_delta.set.contains_key(&visible_id));
-        let deltas = &next.textures_delta.set[&incoming_id];
+        let mut next = ctx.clone().run_ui(egui::RawInput::default(), |_| {});
+        let next_uploads = std::mem::take(&mut next.textures_delta.set);
+        let next_frees = std::mem::take(&mut next.textures_delta.free);
+        assert!(next.textures_delta.is_empty());
+        assert!(next_frees.contains(&old_id));
+        assert!(!next_frees.contains(&visible_id));
+        assert!(!next_uploads.contains_key(&visible_id));
+        let deltas = &next_uploads[&incoming_id];
         assert_eq!(deltas.len(), 1);
         assert!(deltas[0].is_whole());
         assert_eq!(deltas[0].options, crisp);
