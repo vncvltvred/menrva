@@ -378,6 +378,17 @@ impl<H: Clone + Eq> Registry<H> {
         self.route(decision)
     }
 
+    /// Called only for a physical focus change. A fresh activation may take
+    /// focus once, before the host callback. A stale ticket cannot move focus
+    /// or disturb a successor. Plain restoration breaks all pending input.
+    pub(super) fn begin_native_transfer(&mut self, initiating: Option<ActivationTicket>) -> bool {
+        if let Some(ticket) = initiating {
+            return self.ticket == Some(ticket) && self.current(ticket.stamp) && self.focused() == Some(ticket.id);
+        }
+        self.cancel();
+        true
+    }
+
     /// Native deferred restoration is not an input event. If a rendered
     /// control has lost actual focus, cancel its press/ticket *before*
     /// restoring the same logical target. Do not adopt an unknown handle or
@@ -837,6 +848,41 @@ mod tests {
         assert_eq!(registry.key_up(returned, Some(&101), "enter", Key::Enter, Modifiers::default()), Route::Consume);
         assert_eq!(registry.key_from_fallback(stamp, down(Key::Escape)), Route::Consume);
         assert_eq!(registry.pointer_or_assistive(workspace_stamp, FIRST, Origin::Assistive), Route::Consume);
+    }
+
+    #[test]
+    fn immediate_native_restore_breaks_same_stamp_press_and_local_continuation() -> Result<(), &'static str> {
+        let mut registry = registry();
+        assert_eq!(registry.open_modal(registry.stamp(), MODAL, Some(APPLY)), Route::Focus(Some(APPLY)));
+        let stamp = registry.stamp();
+        assert_eq!(registry.key_down(stamp, Some(&202), "enter", down(Key::Enter), false), Route::Consume);
+        assert_eq!(registry.request_focus(stamp, APPLY, Origin::Assistive), Route::Focus(Some(APPLY)));
+        assert!(registry.begin_native_transfer(None));
+        assert_eq!(registry.key_up(stamp, Some(&202), "enter", Key::Enter, Modifiers::default()), Route::Consume);
+
+        assert_eq!(registry.key_down(stamp, Some(&201), "a", down(Key::Other), false), Route::Owner(SEARCH));
+        let guard = registry.local_guard(stamp, SEARCH).ok_or("missing text event")?;
+        assert!(registry.begin_native_transfer(None));
+        assert!(!registry.current_local(guard));
+        assert_eq!(registry.key_up(stamp, Some(&201), "a", Key::Other, Modifiers::default()), Route::Consume);
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_initiating_activation_may_transfer_focus() -> Result<(), &'static str> {
+        let mut registry = registry();
+        let stamp = registry.stamp();
+        let Route::Activate(old) = registry.pointer_or_assistive(stamp, FIRST, Origin::Pointer) else {
+            return Err("missing pointer ticket");
+        };
+        let Route::Activate(new) = registry.pointer_or_assistive(stamp, FIRST, Origin::Assistive) else {
+            return Err("missing assistive ticket");
+        };
+        assert!(!registry.begin_native_transfer(Some(old)));
+        assert!(registry.begin_native_transfer(Some(new)));
+        assert!(registry.begin_native_transfer(None)); // nested restore during host notification
+        assert_eq!(registry.redeem_observed(new, Some(&101)), None);
+        Ok(())
     }
 
     #[test]

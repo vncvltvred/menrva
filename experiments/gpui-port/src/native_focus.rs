@@ -213,6 +213,15 @@ impl NativeFocus {
     /// During a modal/frame transition use its active root fallback, never an
     /// underlying handle, and consume keys until the desired target mounts.
     pub fn sync_focus(&mut self, window: &mut Window, cx: &mut App) -> FocusSync {
+        self.sync_with_activation(None, window, cx)
+    }
+
+    fn sync_with_activation(
+        &mut self,
+        initiating: Option<ActivationTicket>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> FocusSync {
         if !self.registry.active() || !window.is_window_active() {
             return FocusSync::Inactive;
         }
@@ -228,7 +237,9 @@ impl NativeFocus {
             .filter(|h| h.is_rendered(window))
             .or_else(|| self.fallback.is_rendered(window).then_some(&self.fallback));
         if let Some(target) = target {
-            if !target.is_focused(window) {
+            // A same-ID restore after physical displacement must break the press.
+            // An unmounted target was already cancelled above and needs its fallback.
+            if !target.is_focused(window) && (self.awaiting_render || self.registry.begin_native_transfer(initiating)) {
                 window.focus(target, cx);
             }
         } else if window.focused(cx).is_some() {
@@ -305,7 +316,10 @@ pub(crate) fn deliver<T: 'static>(
         return false;
     }
     let event_stamp = access(view).stamp();
-    access(view).sync_focus(window, cx);
+    // Only this delivery may move focus for its own new activation. A nested
+    // sync_focus from FocusChanged cannot inherit the ticket.
+    let initiating = if let Route::Activate(ticket) = route { Some(ticket) } else { None };
+    access(view).sync_with_activation(initiating, window, cx);
     let focused = access(view).focused();
     if previous != focused {
         dispatch(view, HostIntent::FocusChanged(focused), window, cx);
@@ -356,6 +370,10 @@ pub fn capture_keys<T: 'static, E: gpui::InteractiveElement>(
 ) -> E {
     let down_dispatch = Rc::clone(&dispatch);
     root.capture_key_down(cx.listener(move |view, event, window, cx| {
+        if !access(view).registry.current(stamp) {
+            stop(window, cx);
+            return;
+        }
         let input_policy = policy(view, event);
         let before = access(view).focused();
         let was_visible = before.and_then(|id| access(view).binding(id)).is_some_and(|b| b.focus_visible);
@@ -410,6 +428,10 @@ pub fn capture_keys<T: 'static, E: gpui::InteractiveElement>(
         }
     }))
     .capture_key_up(cx.listener(move |view, event, window, cx| {
+        if !access(view).registry.current(stamp) {
+            stop(window, cx);
+            return;
+        }
         let before = access(view).focused();
         let route = access(view).key_up(stamp, event, window, cx);
         if route.consumed() {
