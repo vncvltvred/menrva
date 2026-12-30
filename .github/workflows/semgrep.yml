@@ -46,7 +46,7 @@ jobs:
           umask 077
           "$RUNNER_TEMP/semgrep-ce/bin/semgrep" scan \
             --config p/default --oss-only --metrics=off --disable-version-check \
-            --strict --sarif --output "$RUNNER_TEMP/semgrep.sarif" \
+            --strict --timeout 30 --sarif --output "$RUNNER_TEMP/semgrep.sarif" \
             --json-output "$RUNNER_TEMP/semgrep.json" . > "$RUNNER_TEMP/semgrep.log" 2>&1
 
       - name: Verify scan receipt
