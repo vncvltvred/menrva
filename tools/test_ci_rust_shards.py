@@ -24,18 +24,21 @@ class ShardGateTest(unittest.TestCase):
         self.assertTrue(all(assigned))
 
     def test_single_named_override_preserves_original_partition(self):
-        moved = "modes_open_tests::work_under_an_open_mode_keeps_what_the_mode_made"
+        moved = "tests::panel_pictures_and_strokes_come_out_alike_where_copies_start_at_multiples_of_512_bytes"
         renamed = moved + "_renamed"
         near_matches = [renamed, moved + "2", "prefix::" + moved]
-        ordinary = [f"module::case_{i}" for i in range(1000)] + near_matches
+        former = "modes_open_tests::work_under_an_open_mode_keeps_what_the_mode_made"
+        ordinary = [f"module::case_{i}" for i in range(1000)] + near_matches + [former]
 
         def old_shard(name):
             return int.from_bytes(hashlib.sha256(b"menrva-core-ci-v1:22:" + name.encode()).digest()[:8], "big") % 4
 
         self.assertEqual(SHARDS, 4)
         self.assertEqual(old_shard(moved), 2)
-        self.assertEqual(shard_of(moved), 1)
-        self.assertTrue(all(old_shard(name) != 1 for name in near_matches))
+        self.assertEqual(shard_of(moved), 0)
+        self.assertTrue(all(old_shard(name) != 0 for name in near_matches))
+        self.assertEqual(old_shard(former), 2)
+        self.assertEqual(shard_of(former), 2)
         for name in ordinary:
             self.assertEqual(shard_of(name), old_shard(name))
         for names in (ordinary, ordinary + [moved]):
@@ -265,11 +268,12 @@ fn ignored_expected() { panic!("wrong text"); }
             self.assertEqual(json.loads(marker.read_text()), dict(lane="integration", commit="source", run_id="run"))
 
     def test_receipts_require_same_inventory_identity_and_exact_assignment(self):
-        moved = "modes_open_tests::work_under_an_open_mode_keeps_what_the_mode_made"
+        moved = "tests::panel_pictures_and_strokes_come_out_alike_where_copies_start_at_multiples_of_512_bytes"
         names = sorted(f"module::case_{i}" for i in range(40))
         ignored = names[::7]
         omitted = names[1]
-        names = sorted([*names, moved])
+        former = "modes_open_tests::work_under_an_open_mode_keeps_what_the_mode_made"
+        names = sorted([*names, moved, former])
         records = [dict(shard=i, commit="source", run_id="run", exit_code=0, features=["actual"], inventory=names, ignored=ignored,
                         statuses={n: "ignored" if n in ignored else "ok" for n in names if shard_of(n) == i})
                    for i in range(SHARDS)]
@@ -289,21 +293,28 @@ fn ignored_expected() { panic!("wrong text"); }
             with patch.dict(os.environ, {"GITHUB_RUN_ATTEMPT": "2"}):
                 verify_receipts(directory)
 
-            self.assertEqual(records[1]["statuses"][moved], "ok")
+            self.assertEqual(records[0]["statuses"][moved], "ok")
             self.assertNotIn(moved, records[2]["statuses"])
+            self.assertEqual(records[2]["statuses"][former], "ok")
+            self.assertNotIn(former, records[1]["statuses"])
             for mutation in ("old-placement", "duplicate-moved", "missing-moved", "ignored-moved", "failed-moved"):
                 changed = copy.deepcopy(records)
                 if mutation in ("old-placement", "missing-moved"):
-                    del changed[1]["statuses"][moved]
+                    del changed[0]["statuses"][moved]
                 if mutation in ("old-placement", "duplicate-moved"):
                     changed[2]["statuses"][moved] = "ok"
                 if mutation == "ignored-moved":
-                    changed[1]["statuses"][moved] = "ignored"
+                    changed[0]["statuses"][moved] = "ignored"
                 if mutation == "failed-moved":
-                    changed[1]["statuses"][moved] = "FAILED"
+                    changed[0]["statuses"][moved] = "FAILED"
                 write(changed)
                 with self.subTest(mutation=mutation), self.assertRaisesRegex(GateError, "core shard"):
                     verify_receipts(directory)
+            changed = copy.deepcopy(records)
+            changed[1]["statuses"][former] = changed[2]["statuses"].pop(former)
+            write(changed)
+            with self.assertRaisesRegex(GateError, "core shard"):
+                verify_receipts(directory)
             write(records)
             verify_receipts(directory)
 
