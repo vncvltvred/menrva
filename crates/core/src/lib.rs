@@ -2873,7 +2873,10 @@ impl Shared {
             None => {
                 let began = std::time::Instant::now();
                 let guard = self.holder.waiting(|| self.wait_for(at));
-                held::waited(at, began.elapsed(), &self.holder);
+                let elapsed = began.elapsed();
+                held::waited(at, elapsed, &self.holder);
+                #[cfg(test)]
+                held::disk_touch::record(&self.holder, at, began, elapsed, None);
                 guard
             }
         };
@@ -2969,7 +2972,10 @@ impl Shared {
                 let began = std::time::Instant::now();
                 let guard = self.state.try_lock_for(wait - held);
                 // (many short ones make a freeze too)
-                held::note_wait(at, began.elapsed(), &self.holder);
+                let elapsed = began.elapsed();
+                held::note_wait(at, elapsed, &self.holder);
+                #[cfg(test)]
+                held::disk_touch::record(&self.holder, at, began, elapsed, Some(guard.is_some()));
                 guard?
             }
         };

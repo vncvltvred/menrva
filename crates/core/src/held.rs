@@ -305,6 +305,161 @@ pub(crate) fn thread_name() -> String {
     t.name().map_or_else(|| format!("{:?}", t.id()), str::to_owned)
 }
 
+/// One disk-stall measurement thread, one canvas, and only its worst over-budget touch.
+/// The preceding acquisition says who last took the lock. Its hold time is unknown.
+#[cfg(test)]
+pub(crate) mod disk_touch {
+    use super::{Duration, Holder, Instant, Location, Taken};
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct Group {
+        count: usize,
+        total: Duration,
+        // Duration, wait start, caller and last recorded foreign acquisition at takeover.
+        longest: Option<(Duration, Instant, &'static Location<'static>, Option<Taken>)>,
+    }
+
+    // Source locations may contain a build directory. Format only the existing basename/line,
+    // column and bounded owner class, not the raw Location or arbitrary thread names.
+    impl std::fmt::Debug for Group {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let longest = self.longest.as_ref().map(|(duration, began, at, previous)| {
+                let previous = previous.as_ref().map(|t| {
+                    let owner = match t.thread.as_ref() {
+                        "autosave" => "autosave",
+                        "render" | super::FRAME_THREAD => "render",
+                        _ => "other",
+                    };
+                    (super::place(t.at), t.at.column(), owner, t.id, t.since)
+                });
+                (*duration, *began, super::place(at), at.column(), previous)
+            });
+            f.debug_struct("Group")
+                .field("count", &self.count)
+                .field("total", &self.total)
+                .field("longest", &longest)
+                .finish()
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct Waits {
+        blocking: Group,
+        timed: Group,
+        timeouts: Group,
+    }
+
+    struct Trace {
+        holder: *const Holder,
+        ordinal: usize,
+        active: Option<Waits>,
+        worst: Option<(Duration, Instant, &'static str, f64, usize, Waits)>,
+    }
+
+    std::thread_local! {
+        static TRACE: RefCell<Option<Box<Trace>>> = const { RefCell::new(None) };
+    }
+
+    // Borrow the holder for pointer comparison and keep cleanup on the measuring thread, even on unwind.
+    pub(crate) struct Scope<'a>(&'a Holder, std::marker::PhantomData<std::rc::Rc<()>>);
+
+    impl Drop for Scope<'_> {
+        fn drop(&mut self) {
+            TRACE.take();
+        }
+    }
+
+    pub(crate) fn enable(holder: &Holder) -> Option<Scope<'_>> {
+        if std::env::var("PROCRAFT_DISK_TOUCH_TRACE").as_deref() != Ok("1") {
+            return None;
+        }
+        TRACE.with_borrow_mut(|slot| {
+            if slot.is_some() {
+                return None;
+            }
+            *slot = Some(Box::new(Trace { holder, ordinal: 0, active: None, worst: None }));
+            Some(Scope(holder, std::marker::PhantomData))
+        })
+    }
+
+    pub(crate) fn begin(holder: &Holder) {
+        TRACE.with_borrow_mut(|slot| {
+            if let Some(trace) = slot.as_mut().filter(|t| std::ptr::eq(t.holder, holder)) {
+                trace.ordinal += 1;
+                trace.active = Some(Waits::default());
+            }
+        });
+    }
+
+    pub(crate) fn end(
+        holder: &Holder,
+        event: &'static str,
+        stroke: f64,
+        started: Instant,
+        elapsed: Duration,
+        limit: Duration,
+    ) {
+        TRACE.with_borrow_mut(|slot| {
+            let Some(trace) = slot.as_mut().filter(|t| std::ptr::eq(t.holder, holder)) else { return };
+            if let Some(waits) = trace.active.take()
+                && elapsed > limit
+                && trace.worst.as_ref().is_none_or(|w| elapsed > w.0)
+            {
+                trace.worst = Some((elapsed, started, event, stroke, trace.ordinal, waits));
+            }
+        });
+    }
+
+    /// Called before Holder::took replaces the record. A timeout has no acquisition to attribute.
+    pub(crate) fn record(
+        holder: &Holder,
+        at: &'static Location<'static>,
+        began: Instant,
+        long: Duration,
+        timed: Option<bool>,
+    ) {
+        let _ = TRACE.try_with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let Some(trace) = slot.as_mut().filter(|t| std::ptr::eq(t.holder, holder)) else { return };
+            let Some(waits) = &mut trace.active else { return };
+            let group = match timed {
+                None => &mut waits.blocking,
+                Some(true) => &mut waits.timed,
+                Some(false) => &mut waits.timeouts,
+            };
+            group.count += 1;
+            group.total += long;
+            if group.longest.as_ref().is_none_or(|w| long > w.0) {
+                let previous = if timed == Some(false) {
+                    None
+                } else {
+                    holder.last.try_lock().and_then(|last| last.clone()).filter(|t| t.id != std::thread::current().id())
+                };
+                group.longest = Some((long, began, at, previous));
+            }
+        });
+    }
+
+    impl Scope<'_> {
+        pub(crate) fn report(self, call: Duration) {
+            if let Some(trace) = TRACE.take()
+                && std::ptr::eq(trace.holder, self.0)
+                && let Some((elapsed, started, event, stroke, ordinal, waits)) = trace.worst
+                && elapsed == call
+            {
+                let event = match event {
+                    "touch_down" | "touch_move" | "touch_tick" | "touch_up" => event,
+                    _ => "other",
+                };
+                eprintln!(
+                    "disk touch #{ordinal} {event} stroke_ms={stroke} started={started:?} elapsed={elapsed:?} {waits:?}"
+                );
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

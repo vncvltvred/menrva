@@ -182,14 +182,16 @@ impl Painted {
         };
         let mut longest = Duration::ZERO;
         let trace = std::env::var_os("PROCRAFT_FLIGHT_TRACE").is_some();
-        let mut timed = |event: &str, f: &mut dyn FnMut()| {
+        let mut timed = |event: &'static str, f: &mut dyn FnMut()| {
             if trace {
                 let _ = crate::held::take_longest_wait();
             }
+            crate::held::disk_touch::begin(&s.shared.holder);
             let t = Instant::now();
             f();
             let elapsed = t.elapsed();
             longest = longest.max(elapsed);
+            crate::held::disk_touch::end(&s.shared.holder, event, began_ms, t, elapsed, STUDIO_MOST);
             if trace && elapsed > STUDIO_MOST {
                 let wait = crate::held::take_longest_wait()
                     .map(|(duration, at)| (duration, crate::held::place(at), crate::held::longest_wait_behind()));
@@ -486,6 +488,7 @@ fn a_disk_that_stands_still_doesnt_push_the_next_save_off() {
     })
     .take(SAVES)
     .collect();
+    let disk_trace = crate::held::disk_touch::enable(&s.shared.holder);
     let disk = crate::storage::simulated::SlowDisk::at(&dir, Duration::from_secs(3), stalls.clone());
     let stop = Arc::new(AtomicBool::new(false));
     let holds = watch_holds(&s, &stop);
@@ -523,6 +526,9 @@ fn a_disk_that_stands_still_doesnt_push_the_next_save_off() {
         ms(call),
         ms(late)
     );
+    if let Some(trace) = disk_trace {
+        trace.report(call);
+    }
     assert!(kept.saves >= SAVES, "{} saves in {:.0} s of drawing", kept.saves, drew.as_secs_f64());
     let waited = &kept.waited_for;
     assert!(kept.let_pass <= LETS_PASS, "the autosave let {:.0} ms pass: {waited}", ms(kept.let_pass));
