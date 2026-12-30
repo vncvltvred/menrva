@@ -1548,15 +1548,66 @@ mod tests {
             .map(TextureHandle::id)
             .collect()
     }
+    // A painter-free fixture owns the actual upload/free commands alongside the
+    // shapes. Retain each ordered update, including the atlas and non-study textures.
+    #[derive(PartialEq)]
+    struct TextureReceipt {
+        set: std::collections::HashMap<egui::TextureId, Vec<egui::epaint::ImageDelta>>,
+        free: std::collections::HashSet<egui::TextureId>,
+    }
+
+    impl std::fmt::Debug for TextureReceipt {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("TextureReceipt").field("uploads", &self.set.len()).field("free", &self.free).finish()
+        }
+    }
+
+    struct ObservedFrame {
+        output: egui::FullOutput,
+        textures_delta: TextureReceipt,
+    }
+
+    impl std::ops::Deref for ObservedFrame {
+        type Target = egui::FullOutput;
+
+        fn deref(&self) -> &Self::Target {
+            &self.output
+        }
+    }
+
+    impl ObservedFrame {
+        fn take(mut output: egui::FullOutput) -> Self {
+            let set = std::mem::take(&mut output.textures_delta.set)
+                .into_iter()
+                .map(|(id, updates)| (id, updates.into_iter().collect()))
+                .collect();
+            let free = std::mem::take(&mut output.textures_delta.free).into_iter().collect();
+            assert!(output.textures_delta.is_empty());
+            let textures_delta = TextureReceipt { set, free };
+            assert!(textures_delta.set.values().all(|updates| !updates.is_empty()));
+            assert!(!textures_delta.free.contains(&egui::TextureId::default()));
+            Self { output, textures_delta }
+        }
+
+        fn initial_atlas(&self) {
+            let updates = &self.textures_delta.set[&egui::TextureId::default()];
+            let first = &updates[0];
+            assert!(first.is_whole());
+            let egui::ImageData::Color(image) = &first.image;
+            assert_eq!(image.pixels.first(), Some(&egui::Color32::WHITE));
+        }
+    }
+
     fn atelier_read_frame(
         ctx: &Context,
         a: &mut Atelier,
         session: &Arc<CanvasSession>,
         events: Vec<egui::Event>,
         time: &mut f64,
-    ) -> egui::FullOutput {
+    ) -> ObservedFrame {
+        let first = *time == 0.;
         *time += 1. / 60.;
-        ctx.run_ui(
+        let out = ObservedFrame::take(ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400., 1800.))),
                 time: Some(*time),
@@ -1566,14 +1617,18 @@ mod tests {
             |ui| {
                 assert!(!a.show(ui.ctx(), session, None));
             },
-        )
+        ));
+        if first {
+            out.initial_atlas();
+        }
+        out
     }
     fn atelier_wait(
         ctx: &Context,
         a: &mut Atelier,
         session: &Arc<CanvasSession>,
         time: &mut f64,
-        mut seen: impl FnMut(&egui::TexturesDelta),
+        mut seen: impl FnMut(&TextureReceipt),
     ) {
         let start = Instant::now();
         loop {
@@ -1677,11 +1732,11 @@ mod tests {
         assert_eq!(former.data.compare.map(bits), now.work.data.compare.map(bits));
         let fresh_ctx = Context::default();
         let mut fresh = None;
-        let delta = fresh_ctx
-            .run_ui(egui::RawInput::default(), |ui| {
-                fresh = Some(Textures::of(ui.ctx(), &former));
-            })
-            .textures_delta;
+        let frame = ObservedFrame::take(fresh_ctx.run_ui(egui::RawInput::default(), |ui| {
+            fresh = Some(Textures::of(ui.ctx(), &former));
+        }));
+        frame.initial_atlas();
+        let delta = &frame.textures_delta;
         let fresh = fresh.unwrap();
         let fresh = Ready { work: former, textures: fresh };
         for (id, initial) in atelier_texture_ids(&fresh).iter().zip(&images) {
@@ -2151,7 +2206,7 @@ mod tests {
         }
         let draw = |ctx: &Context, a: &mut Atelier, owned: bool, time, width, events| {
             PRESET_WORK.with(|probe| probe.set(Some(PresetWork::default())));
-            let output = ctx.run_ui(
+            let output = ObservedFrame::take(ctx.run_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 400.))),
                     time: Some(time),
@@ -2165,7 +2220,7 @@ mod tests {
                         a.settings(ui);
                     }
                 },
-            );
+            ));
             let count = PRESET_WORK.with(|probe| probe.replace(None)).unwrap();
             (output, count)
         };
@@ -2174,6 +2229,11 @@ mod tests {
             time += 1. / 60.;
             let (a, wa) = draw(&old_ctx, old, true, time, width, events.clone());
             let (b, wb) = draw(&new_ctx, new, false, time, width, events);
+            if time == 1. / 60. {
+                a.initial_atlas();
+                b.initial_atlas();
+            }
+            assert_eq!(a.textures_delta, b.textures_delta);
             assert_eq!(wa.controls, wb.controls);
             assert_eq!(
                 a.shapes, b.shapes,
@@ -2441,18 +2501,19 @@ mod tests {
         invalid.levels[0].coverage.truncate(3);
         let compare = |r: &Report, calls: [usize; 2]| {
             let level = r.levels.first().unwrap();
-            let output: [(egui::FullOutput, egui::TextureId, usize, TextureHandle); 2] = std::array::from_fn(|i| {
+            let output: [(ObservedFrame, egui::TextureId, usize, TextureHandle); 2] = std::array::from_fn(|i| {
                 let ctx = Context::default();
                 ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(1).unwrap());
                 let mut texture = None;
                 BAND_GRAY_ENCODINGS.with(|n| n.set(0));
-                let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let out = ObservedFrame::take(ctx.run_ui(egui::RawInput::default(), |ui| {
                     texture = Some(if i == 0 {
                         band_texture_uncached(ui.ctx(), level, r)
                     } else {
                         band_texture(ui.ctx(), level, r)
                     });
-                });
+                }));
+                out.initial_atlas();
                 let texture = texture.unwrap();
                 (out, texture.id(), BAND_GRAY_ENCODINGS.with(std::cell::Cell::get), texture)
             });
