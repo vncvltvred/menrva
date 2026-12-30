@@ -5939,6 +5939,22 @@ mod tests {
         }
         let kept = owner(&run);
         assert!(session.set_model_texture(0, 1, [33u8, 33, 33, 255].repeat(64 * 64)));
+        // A linked stroke needs all its shared material canvases free of queued
+        // Put operations. Draw the model while the panel still holds its old tiles.
+        assert_eq!(
+            session.desktop_channel_thumbnail_sources(0, id).unwrap()[1],
+            ModelChannelThumbnailSource::Pending(Some(kept[1].0))
+        );
+        draw();
+        let ModelChannelThumbnailSource::Rendered(changed) =
+            session.desktop_channel_thumbnail_sources(0, id).unwrap()[1]
+        else {
+            panic!("linked Roughness canvas did not publish");
+        };
+        assert_eq!(changed.canvas, kept[1].0.canvas);
+        assert_ne!(changed.pixels, kept[1].0.pixels);
+        assert_eq!(owner(&run), kept);
+        let strokes = session.artwork_info().strokes;
         let sample = |x, t| menrva_core::PenSample {
             x,
             y: 100.0,
@@ -5950,6 +5966,7 @@ mod tests {
         };
         session.stroke_begin(menrva_core::PointerKind::Stylus, vec![sample(80.0, 0.0)]);
         session.stroke_add(vec![sample(100.0, 8.0)]);
+        assert_eq!(session.artwork_info().strokes, strokes + 1);
         assert!(!session.desktop_thumbnail_work_allowed());
         assert!(session.desktop_channel_thumbnail_sources(0, id).is_none());
         let kept_mesh = mesh_owner(&run);
