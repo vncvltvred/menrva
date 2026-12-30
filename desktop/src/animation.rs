@@ -1166,6 +1166,18 @@ mod tests {
 
     type Texels = ([usize; 2], Vec<Color32>);
 
+    // A test observes egui's real texture uploads and frees, without a screen painter.
+    // Own both sets of commands before assertions (also on unwind); never let the
+    // integration's TexturesDelta Drop mask the first failing assertion.
+    struct ObservedTextureDelta {
+        set: HashMap<egui::TextureId, Vec<egui::epaint::ImageDelta>>,
+        free: std::collections::HashSet<egui::TextureId>,
+    }
+
+    struct FrameObservation {
+        textures_delta: ObservedTextureDelta,
+    }
+
     fn read_at(
         bar: &mut AnimationBar,
         ctx: &egui::Context,
@@ -1173,9 +1185,9 @@ mod tests {
         frames: &[u64],
         at: Instant,
         mut source: impl FnMut(u64) -> FramePicture,
-    ) -> (Vec<u64>, egui::FullOutput) {
+    ) -> (Vec<u64>, FrameObservation) {
         let mut calls = Vec::new();
-        let output = ctx.clone().run_ui(egui::RawInput::default(), |ui| {
+        let mut output = ctx.clone().run_ui(egui::RawInput::default(), |ui| {
             bar.read_thumbs_with(
                 ui.ctx(),
                 session,
@@ -1187,10 +1199,16 @@ mod tests {
                 },
             );
         });
-        (calls, output)
+        let set = std::mem::take(&mut output.textures_delta.set)
+            .into_iter()
+            .map(|(id, deltas)| (id, deltas.into_iter().collect()))
+            .collect();
+        let free = std::mem::take(&mut output.textures_delta.free).into_iter().collect();
+        assert!(output.textures_delta.is_empty());
+        (calls, FrameObservation { textures_delta: ObservedTextureDelta { set, free } })
     }
 
-    fn uploaded(bar: &AnimationBar, out: &egui::FullOutput, id: u64) -> Option<Texels> {
+    fn uploaded(bar: &AnimationBar, out: &FrameObservation, id: u64) -> Option<Texels> {
         let texture = bar.thumbs.get(&id)?;
         let deltas = out.textures_delta.set.get(&texture.id())?;
         assert_eq!(deltas.len(), 1);
@@ -1693,10 +1711,16 @@ mod tests {
         assert!(session.set_layer_visible(b, false));
         gpu.flush();
         assert_ne!(session.edits(), before);
-        let edits = session.edits();
         assert_eq!(session.animation_frames(), frames);
         assert_eq!(native(group), FramePicture::Blank);
         assert_ne!(actual_texels(&session, held), prior_pixels);
+        // These native reads have now laid the explicitly queued select, fill and
+        // visibility steps. gpu.flush() only waits for submitted device work;
+        // take the retry's unchanged edit owner after the history steps are laid.
+        let edits = session.edits();
+        assert_eq!(native(group), FramePicture::Blank);
+        assert_ne!(actual_texels(&session, held), prior_pixels);
+        assert_eq!(session.edits(), edits);
 
         // Deterministically hold precisely one delivery at NotYet while every other actual
         // native picture (including Blank) runs through the production adapter.
