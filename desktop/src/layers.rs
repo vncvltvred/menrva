@@ -97,6 +97,10 @@ struct ThumbnailFrame {
     channel_sources: Option<(u32, u64, [ModelChannelThumbnailSource; 3])>,
     ready: bool,
     attempted: usize,
+    // Test-only receipts from the actual budget admission, not from the
+    // caller's intended work or from the pictures that happened to publish.
+    #[cfg(test)]
+    admitted: [Option<ThumbKey>; THUMBS_A_FRAME],
     missing: HashMap<ThumbKey, Instant>,
 }
 // These counters are about the version-map owner, not thumbnail decoding, GPU reads or
@@ -632,6 +636,8 @@ impl Layers {
         }
         if new_frame {
             self.thumb_frame.attempted = 0;
+            #[cfg(test)]
+            self.thumb_frame.admitted.fill(None);
         }
         self.thumb_frame.frame = Some(frame);
         self.thumb_frame.missing.retain(|_, when| when.elapsed() < THUMB_MISSING_COOLDOWN);
@@ -689,6 +695,10 @@ impl Layers {
         if self.thumb_frame.attempted >= THUMBS_A_FRAME {
             ctx.request_repaint();
             return false;
+        }
+        #[cfg(test)]
+        {
+            self.thumb_frame.admitted[self.thumb_frame.attempted] = Some(key);
         }
         self.thumb_frame.attempted += 1;
         true
@@ -5756,14 +5766,34 @@ mod tests {
             gpu.flush();
         };
         draw();
-        let mut run = PanelRun::new(std::sync::Arc::clone(&session));
+        // Own the actual texture commands before making any assertion that
+        // could unwind. Preserve both whole/partial sets and retirements.
+        struct FrameTextures {
+            set: HashMap<egui::TextureId, Vec<egui::epaint::ImageDelta>>,
+            free: std::collections::HashSet<egui::TextureId>,
+        }
+        let capture = |run: &mut PanelRun| {
+            let mut output = run.frame_output(Vec::new());
+            FrameTextures {
+                set: std::mem::take(&mut output.textures_delta.set)
+                    .into_iter()
+                    .map(|(id, deltas)| (id, deltas.into_vec()))
+                    .collect(),
+                free: std::mem::take(&mut output.textures_delta.free).into_iter().collect(),
+            }
+        };
+        let mut frames = Vec::new();
+        let mut run = PanelRun::unshown(std::sync::Arc::clone(&session));
+        for _ in 0..12 {
+            frames.push(capture(&mut run));
+        }
         run.layers.follow_picked_mesh(&session, &mut run.colours);
         run.layers.toggle_tray(0, id);
         let mut original_images = HashMap::new();
-        let collect = |run: &PanelRun, out: &egui::FullOutput, images: &mut HashMap<u32, ThumbnailTexels>| {
+        let collect = |run: &PanelRun, out: &FrameTextures, images: &mut HashMap<u32, ThumbnailTexels>| {
             for k in 0..3 {
                 let Some((_, texture)) = run.layers.channel_pictures.get(&(k, id)) else { continue };
-                let Some(deltas) = out.textures_delta.set.get(&texture.id()) else { continue };
+                let Some(deltas) = out.set.get(&texture.id()) else { continue };
                 assert_eq!(deltas.len(), 1);
                 assert!(deltas[0].is_whole());
                 assert_eq!(deltas[0].options, TextureOptions::LINEAR);
@@ -5772,10 +5802,9 @@ mod tests {
             }
         };
         for _ in 0..12 {
-            let mut out = run.frame_output(Vec::new());
-            collect(&run, &out, &mut original_images);
+            frames.push(capture(&mut run));
+            collect(&run, frames.last().unwrap(), &mut original_images);
             assert!(run.layers.thumb_frame.attempted <= THUMBS_A_FRAME);
-            out.textures_delta.clear();
         }
         assert_eq!(original_images.len(), 3, "actual three visible material tiles warmed");
         let owner = |run: &PanelRun| {
@@ -5792,15 +5821,87 @@ mod tests {
         for k in 0..3 {
             check_pixels(&original_images[&(k as u32)], before[k]);
         }
-        run.frame(Vec::new());
+        frames.push(capture(&mut run));
         assert_eq!(run.layers.thumb_frame.attempted, 0);
         let original = owner(&run);
         assert_ne!(original[0].0.canvas, original[1].0.canvas);
         assert_ne!(original[1].0.canvas, original[2].0.canvas);
         let original_layer_version = run.layers.thumb_frame.versions[&id];
+        let mesh_owner = |run: &PanelRun| {
+            let (version, texture) = &run.layers.mesh_pictures[&0];
+            (*version, texture.id())
+        };
+        // The material tray's exact read budget is distinct from the
+        // co-visible mesh's real composite, which depends on all three
+        // channels. Reconcile each actual admission with its own owner.
+        let check_work = |run: &PanelRun,
+                          out: &FrameTextures,
+                          kept_mesh: (ModelSubmeshThumbnailVersion, egui::TextureId),
+                          changed_channel: Option<(ModelChannelThumbnailVersion, ModelChannelThumbnailVersion)>,
+                          expect_mesh_change: bool| {
+            let keys = run.layers.thumb_frame.admitted.iter().flatten().copied().collect::<Vec<_>>();
+            assert_eq!(keys.len(), run.layers.thumb_frame.attempted);
+            let version = run.layers.mesh_pose.as_ref().unwrap().appearance_version(0).unwrap();
+            let mesh_changed = version != kept_mesh.0;
+            assert_eq!(
+                mesh_changed, expect_mesh_change,
+                "only an actual scene-frame publication changes the mesh composite"
+            );
+            let mut channel_reads = 0;
+            let mut mesh_reads = 0;
+            for key in keys {
+                match key {
+                    ThumbKey::Channel(channel, layer, source) => {
+                        assert_eq!((channel, layer), (1, id), "no unrelated material tile may spend a read");
+                        let Some((previous, rendered)) = changed_channel else {
+                            panic!("no material read on a settled frame");
+                        };
+                        assert!(
+                            matches!(source, ModelChannelThumbnailSource::Pending(Some(v)) if v == previous)
+                                || matches!(source, ModelChannelThumbnailSource::Rendered(v) if v == rendered)
+                        );
+                        channel_reads += 1;
+                    }
+                    ThumbKey::Mesh(index, admitted) => {
+                        assert_eq!(index, 0);
+                        assert!(mesh_changed && admitted == version);
+                        mesh_reads += 1;
+                    }
+                    ThumbKey::Layer(..) => panic!("unchanged active Color layer must not spend a read"),
+                }
+            }
+            assert_eq!(
+                channel_reads,
+                usize::from(changed_channel.is_some()),
+                "only inactive Roughness spends the material read budget"
+            );
+            assert_eq!(mesh_reads, usize::from(mesh_changed), "exact visible dependent mesh composite only");
+            assert_eq!(run.layers.thumb_frame.attempted, channel_reads + mesh_reads);
+            assert!(run.layers.thumb_frame.attempted <= THUMBS_A_FRAME);
+            let published = mesh_owner(run);
+            assert_eq!(published.0, version);
+            if mesh_changed {
+                assert_eq!(published.0.surface, kept_mesh.0.surface);
+                assert_ne!(published.1, kept_mesh.1);
+                let delta = &out.set[&published.1];
+                assert_eq!(delta.len(), 1);
+                assert!(delta[0].is_whole());
+                assert_eq!(delta[0].options, TextureOptions::LINEAR);
+                let egui::ImageData::Color(image) = &delta[0].image;
+                assert!(!image.pixels.is_empty());
+                assert!(!out.free.contains(&published.1));
+                assert!(out.free.contains(&kept_mesh.1));
+                assert!(!out.set.contains_key(&kept_mesh.1));
+            } else {
+                assert_eq!(published, kept_mesh);
+                assert!(!out.set.contains_key(&kept_mesh.1));
+                assert!(!out.free.contains(&kept_mesh.1));
+            }
+        };
 
         for (frame_first, grey) in [(false, 215u8), (true, 84u8)] {
             let kept = owner(&run);
+            let kept_mesh = mesh_owner(&run);
             let p = [grey, grey, grey, 255];
             assert!(session.set_model_texture(0, 1, p.repeat(64 * 64)));
             let pending = session.desktop_channel_thumbnail_sources(0, id).unwrap();
@@ -5808,9 +5909,11 @@ mod tests {
             if frame_first {
                 draw();
             }
-            let mut out = run.frame_output(Vec::new());
+            frames.push(capture(&mut run));
+            let out = frames.last().unwrap();
             let after = owner(&run);
-            assert_eq!(run.layers.thumb_frame.attempted, 1, "only inactive Roughness spends the read budget");
+            check_work(&run, out, kept_mesh, Some((kept[1].0, after[1].0)), frame_first);
+            assert_eq!(run.layers.thumb_frame.attempted, 1 + usize::from(frame_first));
             assert_eq!([after[0], after[2]], [kept[0], kept[2]]);
             assert_eq!(after[1].0.canvas, kept[1].0.canvas);
             assert_ne!(after[1].0.pixels, kept[1].0.pixels);
@@ -5820,14 +5923,18 @@ mod tests {
                 "active Color's rendered version never changed"
             );
             let mut images = HashMap::new();
-            collect(&run, &out, &mut images);
+            collect(&run, out, &mut images);
             assert_eq!(images.len(), 1);
             check_pixels(&images[&1], p);
-            assert!(!out.textures_delta.set.contains_key(&kept[0].1));
-            assert!(!out.textures_delta.set.contains_key(&kept[2].1));
-            out.textures_delta.clear();
-            run.frame(Vec::new());
+            assert!(!out.set.contains_key(&kept[0].1));
+            assert!(!out.set.contains_key(&kept[2].1));
+            assert!(out.free.contains(&kept[1].1));
+            assert!(!out.free.contains(&kept[0].1));
+            assert!(!out.free.contains(&kept[2].1));
+            let mesh_after = mesh_owner(&run);
+            frames.push(capture(&mut run));
             assert_eq!(owner(&run), after);
+            check_work(&run, frames.last().unwrap(), mesh_after, None, false);
             assert_eq!(run.layers.thumb_frame.attempted, 0);
         }
         let kept = owner(&run);
@@ -5845,10 +5952,13 @@ mod tests {
         session.stroke_add(vec![sample(100.0, 8.0)]);
         assert!(!session.desktop_thumbnail_work_allowed());
         assert!(session.desktop_channel_thumbnail_sources(0, id).is_none());
-        run.frame(Vec::new());
+        let kept_mesh = mesh_owner(&run);
+        frames.push(capture(&mut run));
         assert!(!run.layers.thumb_frame.ready);
         assert_eq!(run.layers.thumb_frame.attempted, 0);
         assert_eq!(owner(&run), kept, "the three last exact pictures survive a deferred stroke");
+        assert_eq!(mesh_owner(&run), kept_mesh, "the last exact mesh also survives deferred work");
+        assert!(run.layers.thumb_frame.admitted.iter().all(Option::is_none));
         assert_eq!((session.texture_set(), session.model_channel()), (0, 0));
         session.stroke_cancel();
         draw();
