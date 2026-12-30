@@ -384,6 +384,10 @@ impl EditHandle {
         self.0.try_borrow().is_ok_and(|bank| bank.gesture.is_none())
     }
 
+    pub(crate) fn owns_opacity_gesture(&self, bounds: TrackBounds) -> bool {
+        self.0.try_borrow().is_ok_and(|bank| bank.gesture == Some(bounds))
+    }
+
     /// Pointer-down is only a local gesture receipt; no core mutation.
     pub fn begin_opacity(&self, bounds: TrackBounds, x: f32, y: f32) -> Result<(), Refusal> {
         let mut bank = self.0.borrow_mut();

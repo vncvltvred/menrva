@@ -715,6 +715,15 @@ impl LayerMount {
         }
         self.properties.as_ref().map(|p| &p.handle).ok_or(Error::NotMounted)
     }
+    fn owns_opacity_release(
+        &self,
+        focused: Option<FocusId>,
+        native_focused: bool,
+        bounds: property::TrackBounds,
+    ) -> bool {
+        native_focused
+            && focused.is_some_and(|id| self.track_handle(id).is_ok_and(|handle| handle.owns_opacity_gesture(bounds)))
+    }
     pub fn opacity_key(&self, admission: &contribution::LocalAdmission, key: OpacityKey) -> Result<Ticket, Error> {
         let id = self.qualify(admission)?;
         let handle = self.track_handle(id)?;
@@ -1206,6 +1215,18 @@ pub mod native {
                 return;
             };
             let _ = weak.update(app, |entity, cx| {
+                // GPUI delivers mouse-up to the hovered track even when the press
+                // belonged elsewhere. A release cannot acquire or restore focus.
+                if let OpacityEvent::Release(bounds, ..) = event
+                    && !local_mount.owns_opacity_release(
+                        access(entity).focused(),
+                        local_bound.handle(id).is_some_and(|h| h.is_rendered(window) && h.is_focused(window)),
+                        bounds,
+                    )
+                {
+                    local_mount.cancel_gesture();
+                    return;
+                }
                 let origin = match event {
                     OpacityEvent::Step(_) => Origin::Assistive,
                     _ => Origin::Pointer,
@@ -1540,6 +1561,40 @@ mod tests {
         next.retire();
         assert!(!permit.is_live());
         assert!(matches!(RenameMount::prepare(permit, NonZeroU64::new(3).unwrap(), 20), Err(Error::Stale)));
+    }
+
+    #[test]
+    fn opacity_release_requires_original_gesture_and_both_focus_owners_before_routing() {
+        let source = flat_source();
+        let mut inspector = flat::Inspector::new(&source).unwrap();
+        let snap = inspector.refresh(flat::Context::Ready).unwrap();
+        let pane = owner(83);
+        let mut ids = LayerFocusIds::new(pane, Domain::Artwork);
+        let prepared = ids
+            .artwork(
+                stamp(pane, 1),
+                surface(300.0, true, true),
+                snap,
+                Some(property::artwork_detached("layers", snap).unwrap()),
+            )
+            .unwrap();
+        let mount = prepared.mount;
+        let track = mount.opacity_id().unwrap();
+        let other = prepared.contribution.unwrap().controls().find(|c| c.enabled && c.id != track).unwrap().id;
+        let handle = mount.track_handle(track).unwrap();
+        let bounds = property::TrackBounds { left: 10.0, top: 20.0, width: 100.0, height: 44.0 };
+        assert!(!mount.owns_opacity_release(Some(track), true, bounds));
+        handle.begin_opacity(bounds, 15.0, 30.0).unwrap();
+        assert!(!mount.owns_opacity_release(Some(other), true, bounds));
+        assert!(!mount.owns_opacity_release(Some(track), false, bounds));
+        assert!(!mount.owns_opacity_release(Some(track), true, property::TrackBounds { top: 21.0, ..bounds }));
+        assert!(mount.owns_opacity_release(Some(track), true, bounds));
+        mount.cancel_gesture();
+        assert!(!mount.owns_opacity_release(Some(track), true, bounds));
+        handle.begin_opacity(bounds, 15.0, 30.0).unwrap();
+        mount.retire();
+        assert!(!mount.owns_opacity_release(Some(track), true, bounds));
+        assert!(source.1.lock().unwrap().is_empty());
     }
 
     #[test]
