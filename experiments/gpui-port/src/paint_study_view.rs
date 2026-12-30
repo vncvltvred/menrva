@@ -26,6 +26,15 @@ mod lifecycle {
     }
 
     impl State {
+        pub fn waiting_label(self) -> Option<&'static str> {
+            let (Self::Pending(task) | Self::Queued(task)) = self else { return None };
+            Some(match task {
+                Task::Open => "Waiting for the document…",
+                Task::Inspect => "Updating the read-only preview…",
+                Task::Study => "Waiting for a settled sample…",
+            })
+        }
+
         /// An inspector can notify for focus, folds and clipboard actions
         /// while its one-place channel is full. Only signal once per item.
         pub fn wake(&mut self, task: Task) -> bool {
@@ -85,6 +94,26 @@ mod lifecycle {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn waiting_label_tracks_the_current_operation_only() {
+            let mut state = State::Pending(Task::Open);
+            assert_eq!(state.waiting_label(), Some("Waiting for the document…"));
+            assert!(state.accept(Task::Open));
+            assert_eq!(state.waiting_label(), None);
+            for (task, label) in
+                [(Task::Inspect, "Updating the read-only preview…"), (Task::Study, "Waiting for a settled sample…")]
+            {
+                assert!(state.wake(task));
+                assert_eq!(state.waiting_label(), Some(label));
+                assert_eq!(state.take(), Some(task));
+                assert_eq!(state.waiting_label(), Some(label));
+                assert!(state.accept(task));
+                assert_eq!(state.waiting_label(), None);
+            }
+            assert!(!state.accept(Task::Study));
+            assert_eq!(state.waiting_label(), None);
+        }
 
         #[test]
         fn notifications_collapse_without_reissuing_or_crossing_channels() {
@@ -472,11 +501,8 @@ impl Presentation {
     /// Pending placeholder only. Idle panels require the window's actual
     /// bindings via prepare and focus::View::render, never raw entities.
     pub fn element(&self, panel: Panel) -> Option<Div> {
-        if !matches!(self.state, State::Pending(_) | State::Queued(_))
-            || !self.supports(panel)
-            || !self.owner.attached()
-            || !self.binding.live(self.stamp.token())
-        {
+        let label = self.state.waiting_label()?;
+        if !self.supports(panel) || !self.owner.attached() || !self.binding.live(self.stamp.token()) {
             return None;
         }
         Some(
@@ -484,15 +510,38 @@ impl Presentation {
                 .bg(rgb(self.colors.surface))
                 .text_sm()
                 .text_color(rgb(self.colors.secondary))
-                .child("Waiting for the document…"),
+                .child(waiting_status(panel, label)),
         )
     }
+}
+
+fn waiting_status(panel: Panel, label: &'static str) -> gpui::Stateful<Div> {
+    div().id(("paint-study-wait", panel as usize)).role(gpui::Role::Status).aria_label(label).child(label)
 }
 
 #[cfg(test)]
 mod presentation_tests {
     use super::*;
     use crate::brush_panel::BrushIntent;
+
+    #[test]
+    fn waiting_panels_have_distinct_named_statuses_without_actions() -> Result<(), &'static str> {
+        use gpui::accesskit::{Action as AccessibleAction, Node, Role};
+        for task in [Task::Open, Task::Inspect, Task::Study] {
+            let label = State::Pending(task).waiting_label().ok_or("missing waiting label")?;
+            for panel in [Panel::Colour, Panel::Brush, Panel::ScientificStudy] {
+                let status = waiting_status(panel, label);
+                assert_eq!(gpui::Element::id(&status), Some(("paint-study-wait", panel as usize).into()));
+                assert_eq!(gpui::Element::a11y_role(&status), Some(Role::Status));
+                let mut node = Node::new(Role::Status);
+                gpui::Element::write_a11y_info(&status, &mut node);
+                assert_eq!(node.label(), Some(label));
+                assert!(!node.supports_action(AccessibleAction::Click));
+                assert!(!node.supports_action(AccessibleAction::Focus));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn previews_remain_available_but_no_authoring_button_is_interactive() {
