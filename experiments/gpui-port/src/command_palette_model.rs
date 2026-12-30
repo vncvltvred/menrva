@@ -1483,6 +1483,10 @@ impl RowTicket {
     pub fn id(self) -> CommandId {
         self.id
     }
+
+    pub(crate) fn query_revision(self) -> u64 {
+        self.revision
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

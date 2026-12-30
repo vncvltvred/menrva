@@ -107,6 +107,14 @@ impl Row {
     pub fn ticket(&self) -> RowTicket {
         self.ticket
     }
+
+    // GPUI routes delayed accessibility actions and retains pointer state
+    // by internal element path. A new query must retire the old listener's
+    // node even when the semantic command and its focus handle survive.
+    fn native_element_id(&self, author_id: &str) -> String {
+        format!("{author_id}-query-{}", self.ticket.query_revision())
+    }
+
     pub fn accessible_description(&self) -> String {
         let mut text = format!("{} · {}", self.category, self.description);
         // The native host has no admitted command-shortcut route. A catalog
@@ -739,7 +747,7 @@ pub mod native {
                 // Do not render catalog defaults as live accelerators.
                 let detail = format!("{} · {}", row.category, row.description);
                 let mut option = div()
-                    .id(stable.clone())
+                    .id(row.native_element_id(&stable))
                     .accessibility_id(stable)
                     .role(Role::ListBoxOption)
                     .aria_label(label)
@@ -936,6 +944,38 @@ mod tests {
         assert!(controls.iter().any(|c| c.id == save_id && c.role == FocusRole::Button && c.enabled));
         let modal_scope = Scope::Modal(epoch(9)?);
         assert!(controls.iter().all(|c| c.scope == modal_scope));
+        Ok(())
+    }
+
+    #[test]
+    fn query_edits_retire_native_row_targets_but_keep_semantic_focus() -> Result<(), Error> {
+        let mut p = Palette::default();
+        let host = Recorder { ready: vec![target("workspace.layouts")?], ..Recorder::default() };
+        let t = p.open(7, ready(), Focus::Canvas)?;
+        let original = make(&p, &host, t, 1, canvas(), SearchEditor::Ready)?;
+        let row = find(&original, "workspace.layouts")?;
+        let id = original.row_id(row);
+        let stable = element_id(id);
+        let initial = row.native_element_id(&stable);
+        let old = original.activate_control(id, Origin::Assistive)?;
+
+        p.set_query(7, t, "workspace layouts", Focus::Search)?;
+        let filtered = make(&p, &host, t, 2, canvas(), SearchEditor::Ready)?;
+        let current = find(&filtered, "workspace.layouts")?;
+        assert_eq!(filtered.row_id(current), id);
+        assert_eq!(filtered.validate(&old), Err(Error::Stale));
+        let active = current.native_element_id(&stable);
+        assert_ne!(active, initial, "old platform requests must not find the new listener");
+
+        p.set_query(7, t, "workspace layouts", Focus::Search)?;
+        let repaint = make(&p, &host, t, 3, canvas(), SearchEditor::Ready)?;
+        assert_eq!(find(&repaint, "workspace.layouts")?.native_element_id(&stable), active);
+        p.set_query(7, t, "", Focus::Search)?;
+        let restored = make(&p, &host, t, 4, canvas(), SearchEditor::Ready)?;
+        let returned = find(&restored, "workspace.layouts")?;
+        assert_eq!(restored.row_id(returned), id);
+        assert!(returned.selected);
+        assert_ne!(returned.native_element_id(&stable), initial);
         Ok(())
     }
 
