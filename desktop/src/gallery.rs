@@ -7813,7 +7813,9 @@ mod tests {
             shown.gallery.begin_selecting();
             shown.page(Vec::new());
             let cell = *shown.gallery.drawn_cells.iter().find(|(entry, _)| entry_dir(entry) == red).unwrap().1;
-            shown.click(Gallery::thumb_box(cell).center());
+            let at = Gallery::thumb_box(cell).center();
+            shown.page(vec![Event::PointerMoved(at), Shown::button(at, true)]);
+            shown.page(vec![Shown::button(at, false)]);
             assert_eq!(shown.gallery.picked, std::slice::from_ref(&red));
             shown.page(Vec::new());
         };
@@ -7825,6 +7827,8 @@ mod tests {
             shown.page(vec![Event::PointerMoved(at), Shown::button(at, true)]);
             shown.page(vec![Shown::button(at, false)]);
         };
+        // The first Area pass sizes it without publishing visible cells.
+        shown.page(Vec::new());
         pick(&mut shown);
         // The visible red artwork is replaced by a genuine native blue
         // artwork with the same title, dimensions, and exact file mtime.
