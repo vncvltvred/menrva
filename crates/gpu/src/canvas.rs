@@ -25847,8 +25847,8 @@ mod tests {
     #[test]
     fn native_thumbnail_render_and_read_share_one_submission_without_changing_pixels() {
         use super::{
-            Canvas, DisplayUniform, IRect, LAYER_FORMAT, PendingThumbnail, Readback, UniformData, render_pass,
-            sampled_bind, start_reading, texture,
+            Canvas, DisplayUniform, LAYER_FORMAT, PendingThumbnail, Readback, UniformData, render_pass, sampled_bind,
+            start_reading, texture,
         };
         use crate::{Gpu, wgpu};
         use menrva_engine::document::Document;
@@ -25921,8 +25921,8 @@ mod tests {
             assert_eq!(old.submissions, new.submissions + 1);
             assert_eq!(old.passes, new.passes);
             assert_eq!((together.width, together.height), expected);
-            assert!(together.rgba.chunks_exact(4).any(|p| p[3] > 0));
-            assert!(together.rgba.chunks_exact(4).any(|p| p[3] < 255));
+            assert!(together.rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+            assert!(together.rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 255));
             assert_eq!(together, separate);
         }
         // Force an exact previously successful buffer to be reused and ensure

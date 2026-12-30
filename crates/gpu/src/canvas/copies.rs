@@ -771,7 +771,9 @@ mod tests {
                 let (w, _) = copy_size(size, level);
                 let n = 1u32 << level;
                 let tile = (y / n * w + x / n) as usize;
-                for (j, (old, new)) in kept[i].1.chunks_exact(4).zip(actual.chunks_exact(4)).enumerate() {
+                for (j, (old, new)) in
+                    kept[i].1.as_chunks::<4>().0.iter().zip(actual.as_chunks::<4>().0.iter()).enumerate()
+                {
                     if j == tile {
                         assert_ne!(old, new);
                         assert_eq!(new, &wanted[i]);
