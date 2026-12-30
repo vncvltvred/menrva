@@ -1,4 +1,5 @@
 name: CI
+run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.observation != 'full' && inputs.observation != '' && 'CI targeted diagnostic (not qualification)' || '' }}
 
 # Run the broad qualification on ready pull requests and by hand (Actions > CI > Run workflow),
 # not on every push to main. Draft PRs keep the inexpensive localization check. A private copy
@@ -7,13 +8,30 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   workflow_dispatch:
+    inputs:
+      observation:
+        description: Full qualification (default), or one explicit diagnostic on a reviewed PR9 branch head
+        type: choice
+        default: full
+        required: true
+        options:
+          - full
+          - animation
+          - slow-hold
+          - light-overlap
+      expected_sha:
+        description: Required for a diagnostic only; exact reviewed PR9 head commit (40 lowercase hex characters)
+        type: string
+        default: ""
+        required: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # Manual work must never cancel or replace a PR qualification or another manual run.
+  group: ${{ github.event_name == 'workflow_dispatch' && format('ci-manual-{0}-{1}', github.ref, github.run_id) || format('ci-{0}', github.ref) }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -21,11 +39,99 @@ env:
   NDK_VERSION: "29.0.14206865"
 
 jobs:
+  # This inexpensive job is manual-only. Validate exact strings before any
+  # checkout, native setup or expensive job, even for malformed API inputs.
+  manual_mode:
+    name: CI manual admission (not qualification)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.admit.outputs.mode }}
+      observation: ${{ steps.admit.outputs.observation }}
+    steps:
+      - name: Admit full qualification or one exact diagnostic
+        id: admit
+        env:
+          OBSERVATION: ${{ inputs.observation }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          PRIVATE: ${{ toJSON(github.event.repository.private) }}
+        run: |
+          set -euo pipefail
+          case "${OBSERVATION:-}" in
+            ''|full)
+              if [[ -n "${EXPECTED_SHA:-}" ]]; then
+                echo "expected_sha is for targeted diagnostics only" >&2
+                exit 1
+              fi
+              printf 'mode=full\n' >> "$GITHUB_OUTPUT"
+              ;;
+            animation|slow-hold|light-overlap)
+              [[ "$PRIVATE" == false ]] || { echo "Diagnostic requires the public repository" >&2; exit 1; }
+              [[ "$GITHUB_REPOSITORY" == vncvltvred/menrva ]] || { echo "Wrong diagnostic repository" >&2; exit 1; }
+              [[ "$GITHUB_REF" == refs/heads/bodo/fix/consolidated-implementation-ci ]] ||
+                { echo "Diagnostic requires the reviewed PR9 branch" >&2; exit 1; }
+              [[ "${EXPECTED_SHA:-}" =~ ^[0-9a-f]{40}$ && "$EXPECTED_SHA" == "$GITHUB_SHA" ]] ||
+                { echo "Supply the exact reviewed head SHA; branch moved or input invalid" >&2; exit 1; }
+              printf 'mode=diagnostic\nobservation=%s\n' "$OBSERVATION" >> "$GITHUB_OUTPUT"
+              ;;
+            *) echo "Unknown manual observation; select one listed option" >&2; exit 1 ;;
+          esac
+
+  # Diagnostic only. These outputs are never consumed by qualification.
+  manual_observe:
+    name: Instrumented core case (diagnostic only)
+    needs: manual_mode
+    if: ${{ github.event_name == 'workflow_dispatch' && needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'diagnostic' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      WGPU_BACKEND: vulkan
+      PROCRAFT_REQUIRE_SOFTWARE_VULKAN: "1"
+      RUST_TEST_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify exact reviewed revision
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ && "$EXPECTED_SHA" == "$GITHUB_SHA" ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git show -s --format='Diagnostic revision %H tree %T' HEAD
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-tests
+          cache-workspace-crates: false
+          save-if: "false"
+      - name: Install software Vulkan
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+      - name: Prepare isolated headless graphics runtime
+        run: |
+          set -euo pipefail
+          runtime="$(mktemp -d "${RUNNER_TEMP}/menrva-xdg.XXXXXX")"
+          chmod 0700 "$runtime"
+          printf 'XDG_RUNTIME_DIR=%s\n' "$runtime" >> "$GITHUB_ENV"
+      - name: Observe one case without producing a CI coverage receipt
+        env:
+          OBSERVATION: ${{ needs.manual_mode.outputs.observation }}
+          MENRVA_MIGRATION_WITNESS_DIR: ${{ runner.temp }}/menrva-migration-witness
+        run: python3 -B tools/ci_core_observe.py
+
   # Require a real Boolean false from PR readiness rather than accepting a missing
   # or malformed field via Actions' loose equality. Manual dispatch is explicit.
   portable:
-    name: Portable packaging and desktop integration
-    if: ${{ github.event_name == 'workflow_dispatch' || (!github.event.repository.private && github.event_name == 'pull_request' && github.event.action != 'converted_to_draft' && toJSON(github.event.pull_request.draft) == 'false') }}
+    name: ${{ (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && 'Portable packaging and desktop integration' || 'CI diagnostic - deferred portable' }}
+    needs: manual_mode
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && (github.event_name == 'workflow_dispatch' || (!github.event.repository.private && github.event_name == 'pull_request' && github.event.action != 'converted_to_draft' && toJSON(github.event.pull_request.draft) == 'false')) }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -64,8 +170,9 @@ jobs:
           /usr/bin/python3 -B packaging/linux/snap/output-test.py
 
   i18n:
-    name: Localizable app and plugin text
-    if: github.event_name == 'pull_request'
+    name: ${{ (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && 'Localizable app and plugin text' || 'CI diagnostic - deferred i18n' }}
+    needs: manual_mode
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && (github.event_name == 'pull_request') }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -80,9 +187,9 @@ jobs:
   # count as successful required checks, so a public draft explicitly defers/fails here
   # instead of reporting qualification, while its expensive children do not run.
   rust:
-    name: Rust (format, clippy, tests)
-    needs: [portable, rust-lint, rust-tests, rust-serial]
-    if: ${{ always() && (!github.event.repository.private || github.event_name == 'workflow_dispatch') }}
+    name: ${{ (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && 'Rust (format, clippy, tests)' || 'CI diagnostic - deferred rust' }}
+    needs: [manual_mode, portable, rust-lint, rust-tests, rust-serial]
+    if: ${{ (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && (always() && (!github.event.repository.private || github.event_name == 'workflow_dispatch')) }}
     runs-on: ubuntu-24.04
     steps:
       - name: Draft qualification deferred
@@ -143,8 +250,9 @@ jobs:
         run: python3 -B tools/ci_rust_shards.py verify "${{ runner.temp }}/menrva-core-receipts"
 
   rust-lint:
-    name: Rust (format and Clippy)
-    if: ${{ !github.event.repository.private && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.action != 'converted_to_draft' && toJSON(github.event.pull_request.draft) == 'false')) }}
+    name: ${{ (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && 'Rust (format and Clippy)' || 'CI diagnostic - deferred rust-lint' }}
+    needs: manual_mode
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && (!github.event.repository.private && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.action != 'converted_to_draft' && toJSON(github.event.pull_request.draft) == 'false'))) }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -158,8 +266,9 @@ jobs:
       - run: cargo clippy --workspace --exclude menrva-web-view --all-targets -- -D warnings
 
   rust-tests:
-    name: Rust tests (${{ matrix.shard }})
-    if: ${{ !github.event.repository.private && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.action != 'converted_to_draft' && toJSON(github.event.pull_request.draft) == 'false')) }}
+    name: ${{ (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && format('Rust tests ({0})', matrix.shard) || 'CI diagnostic - deferred rust-tests' }}
+    needs: manual_mode
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && (!github.event.repository.private && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.action != 'converted_to_draft' && toJSON(github.event.pull_request.draft) == 'false'))) }}
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -306,8 +415,9 @@ jobs:
   # Private manual runs retain one heavy native runner, instead of multiplying
   # paid compilation/setup across the public matrix. Portable gate stays mandatory.
   rust-serial:
-    name: Rust tests (private manual, serial)
-    if: ${{ github.event.repository.private && github.event_name == 'workflow_dispatch' }}
+    name: ${{ (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && 'Rust tests (private manual, serial)' || 'CI diagnostic - deferred rust-serial' }}
+    needs: manual_mode
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && (github.event.repository.private && github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-24.04
     env:
       WGPU_BACKEND: vulkan
@@ -358,8 +468,9 @@ jobs:
           if-no-files-found: ignore
 
   web-view:
-    name: Linux WebKit view
-    if: ${{ github.event_name == 'workflow_dispatch' || (!github.event.repository.private && github.event_name == 'pull_request' && github.event.action != 'converted_to_draft' && toJSON(github.event.pull_request.draft) == 'false') }}
+    name: ${{ (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && 'Linux WebKit view' || 'CI diagnostic - deferred web-view' }}
+    needs: manual_mode
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && (github.event_name == 'workflow_dispatch' || (!github.event.repository.private && github.event_name == 'pull_request' && github.event.action != 'converted_to_draft' && toJSON(github.event.pull_request.draft) == 'false')) }}
     runs-on: ubuntu-24.04
     env:
       PROCRAFT_WEB_VIEW_REQUIRED: "1"
@@ -383,8 +494,9 @@ jobs:
         run: xvfb-run -a cargo test -p menrva-web-view
 
   plugin-undo:
-    name: Linux plugin undo (software Vulkan)
-    if: ${{ github.event_name == 'workflow_dispatch' || (!github.event.repository.private && github.event_name == 'pull_request' && github.event.action != 'converted_to_draft' && toJSON(github.event.pull_request.draft) == 'false') }}
+    name: ${{ (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && 'Linux plugin undo (software Vulkan)' || 'CI diagnostic - deferred plugin-undo' }}
+    needs: manual_mode
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && (github.event_name == 'workflow_dispatch' || (!github.event.repository.private && github.event_name == 'pull_request' && github.event.action != 'converted_to_draft' && toJSON(github.event.pull_request.draft) == 'false')) }}
     runs-on: ubuntu-24.04
     env:
       WGPU_BACKEND: vulkan
@@ -415,8 +527,9 @@ jobs:
   # compiler, as the plugins' compiler builds a C part of its own for the Mac. Never in a private
   # copy, where a Mac's minutes cost ten times a Linux runner's.
   apple:
-    name: Clippy for macOS and iPadOS
-    if: ${{ !github.event.repository.private && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.action != 'converted_to_draft' && toJSON(github.event.pull_request.draft) == 'false')) }}
+    name: ${{ (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && 'Clippy for macOS and iPadOS' || 'CI diagnostic - deferred apple' }}
+    needs: manual_mode
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && (!github.event.repository.private && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.action != 'converted_to_draft' && toJSON(github.event.pull_request.draft) == 'false'))) }}
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -430,8 +543,9 @@ jobs:
       - run: cargo clippy --target aarch64-apple-ios -p menrva-core --lib -- -D warnings
 
   android_variants:
-    name: Android checks (${{ matrix.lane }})
-    if: ${{ github.event_name == 'workflow_dispatch' || (!github.event.repository.private && github.event_name == 'pull_request' && github.event.action != 'converted_to_draft' && toJSON(github.event.pull_request.draft) == 'false') }}
+    name: ${{ (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && format('Android checks ({0})', matrix.lane) || 'CI diagnostic - deferred android_variants' }}
+    needs: manual_mode
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && (github.event_name == 'workflow_dispatch' || (!github.event.repository.private && github.event_name == 'pull_request' && github.event.action != 'converted_to_draft' && toJSON(github.event.pull_request.draft) == 'false')) }}
     runs-on: ubuntu-24.04
     strategy:
       # Keep private dispatches serial to avoid duplicate billed work.
@@ -527,9 +641,9 @@ jobs:
     # Preserve the existing required-check name. A skipped/failed dependency
     # cannot turn this gate green, and each expected lane must attest success.
     # Like Rust, this cheap aggregate explicitly defers on a public draft.
-    name: Android (clippy, Full/Mini lint, app and Mini library unit tests)
-    if: ${{ always() && (!github.event.repository.private || github.event_name == 'workflow_dispatch') }}
-    needs: android_variants
+    name: ${{ (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && 'Android (clippy, Full/Mini lint, app and Mini library unit tests)' || 'CI diagnostic - deferred android' }}
+    if: ${{ (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && (always() && (!github.event.repository.private || github.event_name == 'workflow_dispatch')) }}
+    needs: [manual_mode, android_variants]
     runs-on: ubuntu-24.04
     steps:
       - name: Draft qualification deferred
