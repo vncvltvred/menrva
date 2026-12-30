@@ -4391,19 +4391,20 @@ pub mod native {
                 // Check the actual mounted renderer again at delivery. Revoking
                 // the view does not undo an edit the worker already completed.
                 let current = self.update(|s, w, _| s.layer_current(port, w))?;
-                let receipt = {
+                let (receipt, same_pane) = {
                     let mut p = port.borrow_mut();
                     if !current {
                         p.hide_layers();
                     }
+                    // A valid renderer may now serve a different pane on this
+                    // document. Capture the original flight before consuming it.
+                    let same_pane = current && p.layers.flight_current(&flight);
                     let result = p.layers.complete(flight, terminal);
-                    // The old contribution disappeared as soon as its bank
-                    // was spent. The next read must show a fresh owner even
-                    // if this particular edit never made it to the worker.
-                    if editing {
+                    // Only the pane whose action bank was spent needs a new owner.
+                    if editing && same_pane {
                         p.hide_layers();
                     }
-                    result
+                    (result, same_pane)
                 };
                 let mut applied = false;
                 match receipt {
@@ -4444,7 +4445,7 @@ pub mod native {
                         if editing {
                             self.observe(port, token).await?;
                             self.update(|s, _, _| s.message = Some("Layer change refused"))?;
-                        } else if current {
+                        } else if same_pane {
                             port.borrow_mut().layer_block = Some("Layer request refused");
                         }
                     }

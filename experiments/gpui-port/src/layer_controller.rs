@@ -715,6 +715,12 @@ impl LayerController {
         }
     }
 
+    /// Check before consuming a terminal receipt. A replacement pane can be
+    /// visible on this same document while the old flight still needs completion.
+    pub fn flight_current(&self, flight: &Flight) -> bool {
+        Rc::ptr_eq(&flight.origin, &self.origin) && flight.token == self.token && self.ledger.dispatch_ready(flight.key)
+    }
+
     /// Recheck the originating controller and latest UI gate just before
     /// the sole driver's actual worker submission. A delayed, not-yet-sent
     /// action invalidated by input/hiding never becomes a claimed command.
@@ -722,10 +728,7 @@ impl LayerController {
     /// driver must consume the terminal receipt even if the pane is gone.
     pub fn dispatch_ready(&self, job: &Job, context: flat::Context) -> Result<(), Block> {
         self.check_life()?;
-        if !Rc::ptr_eq(&job.flight.origin, &self.origin)
-            || job.token() != self.token
-            || !self.ledger.dispatch_ready(job.flight.key)
-        {
+        if !self.flight_current(&job.flight) {
             return Err(Block::Stale);
         }
         if self.owner.is_none() {
@@ -2799,6 +2802,43 @@ mod worker_tests {
         refresh(&mut worker, &mut controller);
         assert_eq!(view(&controller).snapshot.rows().count(), count);
         mount(&mut controller);
+        controller.retire();
+        close(&mut worker, token);
+    }
+
+    #[test]
+    fn replaced_pane_cannot_own_the_cancelled_selection_or_delayed_read() {
+        let (_scratch, mut worker, token) = fixture();
+        let mut controller = LayerController::new(token);
+        controller.show(owner(60)).unwrap();
+        refresh(&mut worker, &mut controller);
+        let initial = view(&controller).snapshot.clone();
+        let old = mount(&mut controller);
+        let row = initial.current_visible_row().unwrap().0;
+        let select = Ticket::Artwork(initial.row_request(row, flat::RowAction::Select).unwrap());
+        let job = controller.edit(old.stamp(), select, flat::Context::Ready).unwrap();
+        let (flight, _unsent) = job.into_worker::<Infallible>();
+        assert!(controller.flight_current(&flight));
+        controller.show(owner(61)).unwrap();
+        assert!(!controller.flight_current(&flight));
+        assert!(matches!(
+            controller.complete::<Infallible, Infallible>(flight, Terminal::Unstarted(QueueRefusal::Cancelled)),
+            Receipt::Unstarted(QueueRefusal::Cancelled)
+        ));
+        let job = controller.next(flat::Context::Ready).unwrap().unwrap();
+        assert!(matches!(drive(&mut worker, &mut controller, job), Receipt::NeedLayers));
+        let read = controller.next(flat::Context::Ready).unwrap().unwrap();
+        controller.dispatch_ready(&read, flat::Context::Ready).unwrap();
+        let (flight, command) = read.into_worker::<Infallible>();
+        let terminal = issue(&mut worker, Some(token), command);
+        assert!(controller.flight_current(&flight));
+        controller.show(owner(62)).unwrap();
+        assert!(!controller.flight_current(&flight));
+        assert!(matches!(controller.complete(flight, terminal), Receipt::Revoked));
+        assert!(matches!(controller.mount(surface(), true), Err(Block::NotReady)));
+        refresh(&mut worker, &mut controller);
+        assert_eq!(mount(&mut controller).stamp().owner, owner(62));
+        assert!(!old.publication_live());
         controller.retire();
         close(&mut worker, token);
     }
