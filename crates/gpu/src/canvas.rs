@@ -11931,6 +11931,7 @@ impl Canvas {
     /// once (not a stroke laid again, or catching up, which the renders that show the canvas lay).
     fn render_piece(&mut self, gpu: &Gpu, doc: &mut Document, target: Option<Target<'_>>, pad_replay: bool) -> bool {
         let started = std::time::Instant::now();
+        let share = if self.a_share { crate::sent::share_start() } else { None };
         // (for the stroke's line in the log: see `counted.rs`)
         self.counting.look();
         let passes_before = crate::work_said::passes_begun();
@@ -12213,6 +12214,7 @@ impl Canvas {
         let mut recorded_stamps = false;
         self.catching_up = false;
         let mut ops = ops.into_iter().peekable();
+        let share = share.map(|before| (before, std::time::Instant::now()));
         while let Some(op) = ops.next() {
             self.pass_is(&mut encoder, crate::pass_times::Pass::Other);
             if !matches!(op, Op::ReachSecond { .. }) {
@@ -13754,6 +13756,7 @@ impl Canvas {
                 self.catching_up = true;
             }
         }
+        let share = share.map(|(before, ops)| (before, ops, std::time::Instant::now()));
         // (and what the work left to put together, before its uniforms are written)
         self.give_uniforms_ahead(gpu, &uniforms);
         self.synthesize_due(gpu, &mut encoder, &mut smudge_uniforms);
@@ -13977,6 +13980,9 @@ impl Canvas {
         self.trim_full_source_lru();
         self.park_extra(gpu, doc);
         self.pack_history(gpu);
+        if let Some((before, ops, finish)) = share {
+            crate::sent::share_end(before, started, ops, finish);
+        }
         // the work held back, in a submission after this one's (a stroke being laid again goes on in
         // the next render that shows the canvas, as do the renders after one that shows the canvas:
         // see above)

@@ -225,7 +225,19 @@ impl FlightProbeRow {
     }
 }
 
+// Longest render_piece inside render_share on this thread, through pack_history.
+// Guarded native submit time is nested in these phases. Never add it to them.
+struct ShareTiming {
+    wall: Duration,
+    prepare: Duration,
+    ops: Duration,
+    finish: Duration,
+    native_us: u64,
+    work: crate::WorkHere,
+}
+
 struct FlightProbeBook {
+    longest_share: Option<ShareTiming>,
     thread: String,
     rows: Vec<FlightProbeRow>,
     native_sites: Vec<FlightProbeRow>,
@@ -233,7 +245,11 @@ struct FlightProbeBook {
 
 impl FlightProbeBook {
     fn new(thread: String) -> Self {
-        Self { thread, rows: Vec::new(), native_sites: Vec::new() }
+        Self { thread, rows: Vec::new(), native_sites: Vec::new(), longest_share: None }
+    }
+
+    fn guarded_submit_us(&self) -> u64 {
+        self.rows.iter().find(|r| r.guarded && r.kind == FlightProbeKind::NativeSubmit).map_or(0, |r| r.total_us)
     }
 
     fn record(
@@ -320,6 +336,25 @@ impl Drop for FlightProbeBook {
                 );
             }
         }
+        if let Some(s) = &self.longest_share {
+            // Same thread as the adjacent rows in this one locked write. Only numerical fields here.
+            let _ = writeln!(
+                message,
+                "FLIGHT SHARE wall_ns={} prepare_ns={} ops_ns={} finish_ns={} guarded_native_us={} \
+                 submissions={} passes={} stamps={} model_ms={} waits={} waited_ms={}",
+                s.wall.as_nanos(),
+                s.prepare.as_nanos(),
+                s.ops.as_nanos(),
+                s.finish.as_nanos(),
+                s.native_us,
+                s.work.submissions,
+                s.work.passes,
+                s.work.stamps,
+                s.work.gpu_ms,
+                s.work.waits,
+                s.work.waited_ms
+            );
+        }
         for row in &self.native_sites {
             let site = row.site.map_or_else(|| "other".to_owned(), |(f, l, c)| format!("{f}:{l}:{c}"));
             let _ = writeln!(
@@ -350,10 +385,42 @@ pub(crate) struct FlightProbeSpan {
     clear_shape: Option<(usize, usize)>,
 }
 
+fn flight_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("PROCRAFT_FLIGHT_TRACE").is_some())
+}
+
+pub(crate) fn share_start() -> Option<(crate::WorkHere, u64)> {
+    if !flight_enabled() {
+        return None;
+    }
+    let us = FLIGHT_PROBE_BOOK.try_with(|slot| slot.borrow().as_ref().map_or(0, FlightProbeBook::guarded_submit_us));
+    us.ok().map(|us| (crate::work_here(), us))
+}
+
+pub(crate) fn share_end(before: (crate::WorkHere, u64), start: Instant, ops: Instant, finish: Instant) {
+    let end = Instant::now();
+    let wall = end - start;
+    let _ = FLIGHT_PROBE_BOOK.try_with(|slot| {
+        let mut slot = slot.borrow_mut();
+        // The final submit has already created this thread's book.
+        let Some(book) = slot.as_mut() else { return };
+        if book.longest_share.as_ref().is_none_or(|s| wall > s.wall) {
+            book.longest_share = Some(ShareTiming {
+                wall,
+                prepare: ops - start,
+                ops: finish - ops,
+                finish: end - finish,
+                native_us: book.guarded_submit_us().saturating_sub(before.1),
+                work: crate::work_here().since(before.0),
+            });
+        }
+    });
+}
+
 #[track_caller]
 pub(crate) fn flight_probe(kind: FlightProbeKind) -> FlightProbeSpan {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    let enabled = *ENABLED.get_or_init(|| std::env::var_os("PROCRAFT_FLIGHT_TRACE").is_some());
+    let enabled = flight_enabled();
     FlightProbeSpan {
         began: enabled.then(Instant::now),
         kind,
