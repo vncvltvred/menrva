@@ -399,13 +399,13 @@ impl QuickMenu {
                 let label = brush.as_ref().map_or_else(|| quick_action_label(action), |b| b.name.clone());
                 // on one line, cut by the pill where it is too long (from its left)
                 let painter = ui.painter().with_clip_rect(button.intersect(ui.clip_rect()));
-                let (at, align) = if crate::look::text_width(&painter, &label, 16.0, Weight::SemiBold) > button.width()
+                let (pos, align) = if crate::look::text_width(&painter, &label, 16.0, Weight::SemiBold) > button.width()
                 {
                     (button.left_center(), Align2::LEFT_CENTER)
                 } else {
                     (centre, Align2::CENTER_CENTER)
                 };
-                text(&painter, at, align, &label, 16.0, Weight::SemiBold, fade(BUTTON_INK));
+                text(&painter, pos, align, &label, 16.0, Weight::SemiBold, fade(BUTTON_INK));
                 if !self.open {
                     continue;
                 }
