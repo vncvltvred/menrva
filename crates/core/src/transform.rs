@@ -708,6 +708,8 @@ impl CanvasSession {
     /// [`CanvasSession::transform_begin`], before the trail notes it.
     fn transform_begin_now(&self) -> Option<TransformBox> {
         self.keep_text_and_fill();
+        #[cfg(test)]
+        let _trace = crate::stroke_wait::scope(1);
         let mut guard = self.lock_after_stroke_frames();
         let st = &mut *guard;
         // (not under Crop and Resize or the guide editor: a picture dropped there stays where it lands)
@@ -715,7 +717,11 @@ impl CanvasSession {
             return None;
         }
         st.finish_stroke();
+        #[cfg(test)]
+        crate::stroke_wait::finished(st);
         st.settle_but_beside();
+        #[cfg(test)]
+        crate::stroke_wait::settled(st);
         let current = st.doc.current();
         // with layers picked or a group current, every paint layer chosen (those in a chosen
         // group too) moves
@@ -758,6 +764,8 @@ impl CanvasSession {
             layers: targets.iter().copied().filter(|&id| text(id)).collect(),
             cut: st.selection.is_some() || taken_pixels.is_some(),
         };
+        #[cfg(test)]
+        crate::stroke_wait::direct(st, 1);
         st.flush();
         if let Some((layer, ..)) = st.transform_items {
             let laid = st.laid_current(layer);
@@ -990,15 +998,21 @@ impl CanvasSession {
     /// Text it moved, scaled, turned or mirrored stays text; text it distorted, warped or cut out
     /// of is rasterized, and what to tell of that is given ("Text Layers Rasterized"), once.
     pub fn transform_end(&self, commit: bool) -> Option<String> {
+        #[cfg(test)]
+        let _trace = crate::stroke_wait::scope(3);
         let mut guard = self.lock_after_stroke_frames();
         let st = &mut *guard;
         if st.transform.is_some() {
             let (shown, all) = crate::log_notes::layers_shown(&st.doc);
             crate::trail::note(crate::trail::Act::TransformEnded, [i64::from(commit), shown as i64, all as i64]);
+            #[cfg(test)]
+            crate::stroke_wait::direct(st, 1);
             st.flush();
             let steps = |st: &State| st.canvas.as_deref().map_or(0, menrva_gpu::Canvas::steps_made);
             let before = steps(st);
             st.end_transform(commit);
+            #[cfg(test)]
+            crate::stroke_wait::direct(st, 2);
             st.flush();
             if commit && st.selection.is_some() {
                 let made = st.canvas.as_deref().and_then(menrva_gpu::Canvas::undo_step).filter(|_| steps(st) > before);

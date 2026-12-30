@@ -291,6 +291,8 @@ mod storage;
 pub mod stroke_lab;
 mod stroke_lag;
 mod stroke_sound;
+#[cfg(test)]
+mod stroke_wait;
 mod studio;
 mod studio_desk;
 mod surround;
@@ -1799,6 +1801,8 @@ impl State {
     /// undo or redo when the call returns.
     #[cfg_attr(test, track_caller)]
     fn flush(&mut self) {
+        #[cfg(test)]
+        let trace = stroke_wait::entering(self);
         // what filter layers run, before they are drawn
         self.give_layer_filters();
         if let (Some(canvas), Some(gpu)) = (self.canvas.as_mut(), self.gpu.as_ref()) {
@@ -1810,12 +1814,16 @@ impl State {
                 && let Some(owner) = self.frame_thread
                 && owner != std::thread::current().id()
             {
-                eprintln!(
-                    "flush at {} laid {} unshown stamps on {:?}, frame owner {owner:?}, age at entry {age:?}",
-                    std::panic::Location::caller(),
-                    canvas.laid_unshown() - before,
-                    std::thread::current().id(),
-                );
+                if stroke_wait::enabled() {
+                    trace.report(canvas.laid_unshown() - before, age);
+                } else {
+                    eprintln!(
+                        "flush at {} laid {} unshown stamps on {:?}, frame owner {owner:?}, age at entry {age:?}",
+                        std::panic::Location::caller(),
+                        canvas.laid_unshown() - before,
+                        std::thread::current().id(),
+                    );
+                }
             }
         }
     }
@@ -4025,7 +4033,11 @@ impl CanvasSession {
     fn clear_layer_locked(&self, st: &mut State) -> bool {
         let current = st.doc.current();
         st.finish_stroke();
+        #[cfg(test)]
+        stroke_wait::finished(st);
         st.settle_but_beside();
+        #[cfg(test)]
+        stroke_wait::settled(st);
         // a plugin's layer: the strokes the selection takes (every one, with nothing selected) go
         if st.plugin_layer_kind(current).is_some() {
             let ok = st.delete_taken_items(current);
@@ -4053,6 +4065,8 @@ impl CanvasSession {
             return false;
         }
         // the undo step keeps only what was painted, where the GPU can tell
+        #[cfg(test)]
+        stroke_wait::direct(st, 1);
         st.flush();
         let painted = match (st.canvas.as_ref(), st.gpu.as_ref()) {
             (Some(canvas), Some(gpu)) => canvas.painted_boxes(gpu, &[current]).pop().flatten(),
@@ -6222,6 +6236,8 @@ impl CanvasSession {
 
     pub fn clear_layer(&self) {
         self.keep_text_and_fill();
+        #[cfg(test)]
+        let _trace = stroke_wait::scope(2);
         let mut guard = self.lock_after_stroke_frames();
         let _ = self.clear_layer_locked(&mut guard);
     }
@@ -6304,17 +6320,26 @@ impl CanvasSession {
     #[track_caller]
     fn lock_after_stroke_frames(&self) -> parking_lot::MutexGuard<'_, State> {
         let here = std::thread::current().id();
-        let until = std::time::Instant::now() + FRAMES_LAY_MOST;
+        let start = std::time::Instant::now();
+        let until = start + FRAMES_LAY_MOST;
         loop {
             let st = self.shared.lock();
-            if st.stop
-                || st.frame_thread.is_none_or(|owner| owner == here)
-                || st.gpu.as_ref().is_none_or(menrva_gpu::Gpu::is_lost)
-                || !(st.paced_work_waiting() || st.stamps_for_frames())
-                || std::time::Instant::now() >= until
-            {
-                return st;
+            // Preserve the original short circuit. Rechecking the work or time
+            // after choosing an exit can give a different answer.
+            macro_rules! leave_if {
+                ($condition:expr, $reason:ident) => {
+                    if $condition {
+                        #[cfg(test)]
+                        stroke_wait::leave(&st, start, stroke_wait::Exit::$reason);
+                        return st;
+                    }
+                };
             }
+            leave_if!(st.stop, Stop);
+            leave_if!(st.frame_thread.is_none_or(|owner| owner == here), NoForeignFrame);
+            leave_if!(st.gpu.as_ref().is_none_or(menrva_gpu::Gpu::is_lost), NoUsableGpu);
+            leave_if!(!(st.paced_work_waiting() || st.stamps_for_frames()), NoReportedWork);
+            leave_if!(std::time::Instant::now() >= until, Deadline);
             // Let an already requested frame go ahead of this poll. The tool still checks
             // all work on its next lock, regardless of whether the loop took the turn.
             if st.needs_frame
