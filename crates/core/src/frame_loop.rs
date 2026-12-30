@@ -410,7 +410,7 @@ pub(crate) struct DrawLoops {
 
 // A retained observation keeps the identity distinct across replacement. Only the scope can retire it.
 #[derive(Clone)]
-struct Generation(Arc<std::thread::ThreadId>);
+pub(crate) struct Generation(Arc<std::thread::ThreadId>);
 
 impl Generation {
     fn same(&self, other: &Self) -> bool {
@@ -419,16 +419,29 @@ impl Generation {
 }
 
 #[must_use]
-struct DrawScope<'a> {
+pub(crate) struct DrawScope<'a> {
     loops: &'a DrawLoops,
     generation: Generation,
 }
 
 impl DrawLoops {
+    pub(crate) fn foreign(&self, owner: std::thread::ThreadId) -> Option<Generation> {
+        self.current.lock().as_ref().filter(|g| *g.0 == owner && owner != std::thread::current().id()).cloned()
+    }
+
     fn enter(&self) -> DrawScope<'_> {
         let generation = Generation(Arc::new(std::thread::current().id()));
         *self.current.lock() = Some(generation.clone());
         DrawScope { loops: self, generation }
+    }
+}
+
+impl DrawScope<'_> {
+    /// Only this draw loop can take a turn offered to it, and only while still registered.
+    pub(crate) fn accepts(&self, offer: &Generation) -> bool {
+        self.generation.same(offer)
+            && *offer.0 == std::thread::current().id()
+            && self.loops.current.lock().as_ref().is_some_and(|g| g.same(offer))
     }
 }
 
@@ -445,7 +458,7 @@ impl Drop for DrawScope<'_> {
 /// Draws frames into `screen` as they are asked for until the session says stop, or its device is
 /// lost while the canvas shows; `presented` is called after each frame is shown.
 pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presented: impl FnMut()) -> Ended {
-    let _scope = shared.draw_loops.enter();
+    let scope = shared.draw_loops.enter();
     // the format and colours the surface was last configured for, and whether it asked for wide
     // colour
     let mut configured: Option<(wgpu::TextureFormat, Profile)> = None;
@@ -645,7 +658,7 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
         let took;
         // the GPU it was sent to
         let sent_to;
-        shared.others_first();
+        shared.others_first(&scope);
         {
             let mut guard = shared.lock();
             // frames held since the image was asked for (the brush studio's pad being drawn again
@@ -939,6 +952,25 @@ mod lifetime_tests {
         assert!(loops.current.lock().as_ref().is_some_and(|g| g.same(&new)));
         drop(second);
         assert!(loops.current.lock().is_none());
+    }
+
+    #[test]
+    fn a_frame_turn_cannot_pass_to_another_loop_even_on_the_same_thread() {
+        let loops = DrawLoops::default();
+        let owner = std::thread::current().id();
+        let ask = || std::thread::scope(|s| s.spawn(|| loops.foreign(owner)).join().unwrap());
+        assert!(ask().is_none());
+        let first = loops.enter();
+        assert!(loops.foreign(owner).is_none());
+        let offer = ask().unwrap();
+        assert!(first.accepts(&offer));
+        let second = loops.enter();
+        assert!(!first.accepts(&offer));
+        assert!(!second.accepts(&offer));
+        drop(first);
+        assert!(second.accepts(&ask().unwrap()));
+        drop(second);
+        assert!(ask().is_none());
     }
 
     // The real loop can wait and stop, or find that no device was installed, before touching an image.

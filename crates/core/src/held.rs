@@ -54,7 +54,13 @@ struct Taken {
 #[derive(Default)]
 struct Turns {
     waiting: Vec<Instant>,
-    had: Option<(std::thread::ThreadId, Instant)>,
+    had: Option<RecentCall>,
+}
+
+struct RecentCall {
+    thread: std::thread::ThreadId,
+    last: Instant,
+    offered: Option<crate::frame_loop::Generation>,
 }
 
 impl Holder {
@@ -71,8 +77,9 @@ impl Holder {
             id,
             since,
         });
-        if let Some((_, last)) = self.turns.lock().had.as_mut().filter(|(had, _)| *had == id) {
-            *last = since;
+        if let Some(call) = self.turns.lock().had.as_mut().filter(|call| call.thread == id) {
+            call.last = since;
+            call.offered = None;
         }
     }
 
@@ -90,25 +97,38 @@ impl Holder {
             turns.waiting.swap_remove(at);
         }
         if since.elapsed() >= LONG_TURN {
-            turns.had = Some((std::thread::current().id(), Instant::now()));
+            turns.had = Some(RecentCall { thread: std::thread::current().id(), last: Instant::now(), offered: None });
         }
         taken
+    }
+
+    /// A tool polling for the next frame would renew its own priority every 4 ms.
+    /// Offer one turn from this caller's run of reads. Its next lock cancels any unused offer.
+    pub(crate) fn offer_frame(&self, loops: &crate::frame_loop::DrawLoops, owner: std::thread::ThreadId) {
+        let here = std::thread::current().id();
+        if let Some(call) = self.turns.lock().had.as_mut().filter(|call| call.thread == here) {
+            call.offered = loops.foreign(owner);
+        }
     }
 
     /// Whether the thread asking, about to take the lock again, is to let others go first: a call
     /// has waited long for it, or the thread of one that did takes it still, one call right after
     /// another.
-    pub(crate) fn others_due(&self) -> bool {
+    pub(crate) fn others_due(&self, scope: &crate::frame_loop::DrawScope<'_>) -> bool {
         let mut turns = self.turns.lock();
         if turns.waiting.iter().any(|since| since.elapsed() >= LONG_TURN) {
             return true;
         }
-        let Some((had, last)) = turns.had else { return false };
-        let still = had != std::thread::current().id() && last.elapsed() < NEXT_CALL;
-        if !still {
+        let Some(call) = turns.had.as_mut() else { return false };
+        if call.thread == std::thread::current().id() || call.last.elapsed() >= NEXT_CALL {
             turns.had = None;
+            return false;
         }
-        still
+        if call.offered.as_ref().is_some_and(|offer| scope.accepts(offer)) {
+            call.offered = None;
+            return false;
+        }
+        true
     }
 
     /// How long ago the lock was last taken (not knowing whether it has been let go since).

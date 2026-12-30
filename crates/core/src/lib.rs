@@ -2887,9 +2887,9 @@ impl Shared {
     /// something changes; with a frame begun between each two it waited for as many frames. Never
     /// while a stroke is drawn: its frames wait for nothing (and its input for none of them, put by
     /// for the next: see [`Shared::pen_waits_for_frames`]).
-    pub(crate) fn others_first(&self) {
+    pub(crate) fn others_first(&self, scope: &frame_loop::DrawScope<'_>) {
         let began = std::time::Instant::now();
-        while !self.pen_waits_for_frames() && self.holder.others_due() && began.elapsed() < OTHERS_MOST {
+        while !self.pen_waits_for_frames() && self.holder.others_due(scope) && began.elapsed() < OTHERS_MOST {
             #[cfg(test)]
             self.frames_held_back.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             std::thread::sleep(OTHERS_LOOK);
@@ -6303,6 +6303,14 @@ impl CanvasSession {
                 || std::time::Instant::now() >= until
             {
                 return st;
+            }
+            // Let an already requested frame go ahead of this poll. The tool still checks
+            // all work on its next lock, regardless of whether the loop took the turn.
+            if st.needs_frame
+                && !st.holding_frames
+                && let Some(owner) = st.frame_thread
+            {
+                self.shared.holder.offer_frame(&self.shared.draw_loops, owner);
             }
             drop(st);
             let left = until.saturating_duration_since(std::time::Instant::now());
