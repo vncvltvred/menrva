@@ -40,13 +40,17 @@ jobs:
       # Findings are reported to GitHub; let its ruleset choose alert severity.
       # Invalid rules, parse errors and failed analysis are not successful scans.
       - name: Scan repository
+        id: scan
         run: |
+          # Scanner output can contain source. Keep it private with the reports.
+          umask 077
           "$RUNNER_TEMP/semgrep-ce/bin/semgrep" scan \
             --config p/default --oss-only --metrics=off --disable-version-check \
             --strict --sarif --output "$RUNNER_TEMP/semgrep.sarif" \
-            --json-output "$RUNNER_TEMP/semgrep.json" .
+            --json-output "$RUNNER_TEMP/semgrep.json" . > "$RUNNER_TEMP/semgrep.log" 2>&1
 
       - name: Verify scan receipt
+        id: receipt
         run: python3 -B tools/check_semgrep_receipt.py "$RUNNER_TEMP/semgrep.json" "$RUNNER_TEMP/semgrep.sarif"
 
       - name: Upload Semgrep results to GitHub code scanning
@@ -55,3 +59,7 @@ jobs:
           sarif_file: ${{ runner.temp }}/semgrep.sarif
           category: semgrep-ce
           wait-for-processing: true
+
+      - name: Summarize Semgrep analysis errors
+        if: failure() && (steps.scan.outcome == 'failure' || steps.receipt.outcome == 'failure')
+        run: python3 -IB tools/summarize_semgrep_errors.py "$RUNNER_TEMP/semgrep.json"
