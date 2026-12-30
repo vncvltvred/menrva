@@ -10027,8 +10027,10 @@ mod tests {
 
     #[test]
     fn actual_desktop_restore_confirmation_refuses_the_replaced_earlier_version() {
-        let root = std::env::temp_dir().join(format!("menrva-desk-restore-stale-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let sandbox = std::env::temp_dir().join(format!("menrva-desk-restore-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sandbox);
+        // Like the app's layout, opener locks belong beside the Gallery, not in its catalog.
+        let root = sandbox.join("artworks");
         let store = ArtworkStore::open(root.to_string_lossy().into_owned());
         let dir = store.new_folder(None);
         {
@@ -10054,7 +10056,7 @@ mod tests {
             time: 0.,
             size: vec2(1200., 900.),
         };
-        shown.gallery.locks = root.join("fixture-locks");
+        shown.gallery.locks = sandbox.join("fixture-locks");
         shown.frame(Vec::new());
         let cell = shown.gallery.drawn_cells.iter().find(|(e, _)| entry_dir(e) == dir).unwrap().1;
         let at = Gallery::thumb_box(*cell).center();
@@ -10133,7 +10135,7 @@ mod tests {
         shown.frame(Vec::new());
         right_click(&mut shown);
         assert!(shown.gallery.restoring.is_some());
-        let lock_file = root.join("foreign-lock-path");
+        let lock_file = sandbox.join("foreign-lock-path");
         std::fs::write(&lock_file, b"existing foreign lock path").unwrap();
         shown.gallery.locks = lock_file.clone();
         shown.gallery.restore_alert = crate::alert::Alert::default();
@@ -10147,7 +10149,7 @@ mod tests {
         assert_eq!(std::fs::read(root.join("order.txt")).unwrap(), order);
 
         // A legitimate competing desktop opener is also refused.
-        shown.gallery.locks = root.join("fixture-locks");
+        shown.gallery.locks = sandbox.join("fixture-locks");
         shown.gallery.restore_alert = crate::alert::Alert::default();
         shown.frame(Vec::new());
         right_click(&mut shown);
@@ -10178,7 +10180,7 @@ mod tests {
         assert!(other.take(&dir, &shown.gallery.locks), "actual restore released its opener lock after completion");
         other.keep_only(&[]);
         drop(shown);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(sandbox).unwrap();
     }
 
     #[test]
