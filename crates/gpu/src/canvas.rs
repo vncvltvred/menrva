@@ -13894,7 +13894,7 @@ impl Canvas {
             let (_, shown) = shown_uniform((self.width, self.height), &target);
             let copy = self
                 .copy_for(&shown, traced, self.copies.fine)
-                .filter(|&c| self.copies_ready(gpu, &mut encoder, &mut uniforms, c));
+                .filter(|&c| self.copies_ready(gpu, &mut encoder, &mut uniforms, c, false));
             self.copies.read(copy);
             self.board_ready(gpu, board::Where::Display, &target, target.to_screen, target.size);
             self.display(gpu, &mut encoder, &mut uniforms, &target, predicted, glass, copy);
@@ -18912,7 +18912,7 @@ impl Canvas {
         let traced = self.trace.is_some() && target.traced;
         let copy = self
             .copy_for(&display_uniform, traced || other.is_some(), false)
-            .filter(|&c| self.copies_ready(gpu, encoder, uniforms, c));
+            .filter(|&c| self.copies_ready(gpu, encoder, uniforms, c, true));
         if other.is_none() {
             self.board_ready(gpu, board::Where::Panels, target, target.to_screen.then(shrink), size);
         }
@@ -19082,8 +19082,9 @@ impl Canvas {
         // (zoomed out, from copies of the composite where it has them, never finer ones, as it is
         // blurred: see `Copies`)
         let traced = self.trace.is_some() && target.traced;
-        let copy =
-            self.copy_for(&display_uniform, traced, false).filter(|&c| self.copies_ready(gpu, encoder, uniforms, c));
+        let copy = self
+            .copy_for(&display_uniform, traced, false)
+            .filter(|&c| self.copies_ready(gpu, encoder, uniforms, c, true));
         let canvas_size = (self.width, self.height);
         let (average, display_uniform) = match copy {
             Some(c) => (display_uniform.copies_average(canvas_size, c, false), display_uniform.reading(canvas_size, c)),

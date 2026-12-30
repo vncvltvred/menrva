@@ -274,6 +274,12 @@ impl State {
                     traced: true,
                 }),
             );
+            // Only this window knows whether its glass has closed. The
+            // normal view has already claimed any copies it needs this frame.
+            // Picks and projection may render without glass while it is open.
+            if backdrop.is_none() {
+                canvas.let_go_of_glass_copies();
+            }
             // caches still being remade: another frame soon, and the artwork isn't shown yet
             let busy = canvas.busy();
             let packing = canvas.packing();

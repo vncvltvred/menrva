@@ -655,6 +655,63 @@ fn glass_read_from_copies_shows_as_read_from_the_canvas_itself() {
     assert!(most <= 4, "{most} levels");
 }
 
+/// Glass-only copies go with the main window's last glass; a regular zoom
+/// keeps its copies, even ones first made for glass. The retained glass scene
+/// can reopen unchanged; when it changes, drawing makes the needed copy again.
+#[test]
+fn closing_glass_retires_only_its_copies_and_reopens_the_same_picture() {
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    let (canvas_size, size) = ((512u32, 384u32), (170u32, 143u32));
+    let target = screen(&gpu, size, wgpu::TextureFormat::Rgba8Unorm);
+    let (mut canvas, mut doc) = canvas_shown(&gpu, canvas_size, &drawing(canvas_size), From::Copies);
+    let shown = about((256.0, 192.0), 1.0, 0.0, size);
+    let panels = [[40.0, 10.0, 160.0, 135.0, 6.0, 1.0]];
+    let glass = Backdrop { regions: &panels, windows: &[], sigma: 100.0, window_sigma: 1.0 };
+    // Sigma100 clamps the glass shrink to 16 on either GPU class, choosing
+    // a level-four copy (32x24) while the regular 100% view reads none.
+    let copies = |canvas: &Canvas| {
+        canvas.textures().iter().filter(|texture| (texture.width(), texture.height()) == (32, 24)).count()
+    };
+    frame(&gpu, &mut canvas, &mut doc, &target, shown);
+    let before = copies(&canvas);
+    let ordinary = read(&gpu, &target);
+    frame_behind(&gpu, &mut canvas, &mut doc, &target, shown, Some(glass));
+    assert_eq!(copies(&canvas), before + 1);
+    assert_eq!(canvas.last_copies_read(), None);
+    let frosted = read(&gpu, &target);
+
+    // An offscreen view without glass is not authority to retire this
+    // window's glass. The window explicitly retires it after its close draw.
+    frame(&gpu, &mut canvas, &mut doc, &target, shown);
+    assert_eq!(copies(&canvas), before + 1);
+    canvas.let_go_of_glass_copies();
+    assert_eq!(copies(&canvas), before);
+    assert_eq!(apart(&ordinary, &read(&gpu, &target)), (0, 0));
+    frame_behind(&gpu, &mut canvas, &mut doc, &target, shown, Some(glass));
+    assert_eq!(apart(&frosted, &read(&gpu, &target)), (0, 0));
+
+    // A new glass scene requires the real copy again, and may have to rebuild
+    // the retired bind with it. A regular zoom then takes over its ownership.
+    let moved = about((257.0, 192.0), 1.0, 0.0, size);
+    frame_behind(&gpu, &mut canvas, &mut doc, &target, moved, Some(glass));
+    assert_eq!(copies(&canvas), before + 1);
+    let zoomed = about((257.0, 192.0), 1.0 / 16.0, 0.0, size);
+    let made = canvas.copied_pixels();
+    frame(&gpu, &mut canvas, &mut doc, &target, zoomed);
+    assert_eq!(canvas.last_copies_read(), Some((4, false)));
+    assert_eq!(canvas.copied_pixels(), made);
+    let zoom_picture = read(&gpu, &target);
+    canvas.let_go_of_glass_copies();
+    assert_eq!(copies(&canvas), before + 1);
+    frame(&gpu, &mut canvas, &mut doc, &target, shown);
+    canvas.let_go_of_glass_copies();
+    assert_eq!(copies(&canvas), before + 1, "a normal zoom's copy remains cached");
+    frame(&gpu, &mut canvas, &mut doc, &target, zoomed);
+    assert_eq!(canvas.copied_pixels(), made);
+    assert_eq!(apart(&zoom_picture, &read(&gpu, &target)), (0, 0));
+}
+
 /// A canvas the GPU has no room to copy smaller is shown from its composite, the same as without
 /// copies, no error left; and one whose memory is trimmed lets its copies go and shows the same, made
 /// again.

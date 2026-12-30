@@ -67,6 +67,8 @@ pub(super) struct Copies {
 struct Smaller {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
+    /// Made for frosted glass, never yet requested by an ordinary canvas view.
+    glass_only: bool,
     /// Kept apart, not as the rectangle about them all: a fill growing by a thin wedge changes the
     /// composite in rectangles all along it (#644).
     stale: Vec<IRect>,
@@ -110,6 +112,28 @@ impl Copies {
     pub(super) fn let_go(&mut self) {
         self.binds.clear();
         self.made.clear();
+    }
+
+    /// Glass has closed. Keep copies requested by a regular view, even those
+    /// first made for glass. Drop the binds that own the other views as well.
+    pub(super) fn let_go_of_glass(&mut self) {
+        if !self.made.iter().flatten().any(|copy| copy.glass_only) {
+            return;
+        }
+        let made = &self.made;
+        let glass_only = |level: u8| {
+            usize::from(level)
+                .checked_sub(1)
+                .and_then(|i| made.get(i))
+                .and_then(Option::as_ref)
+                .is_some_and(|copy| copy.glass_only)
+        };
+        self.binds.retain(|&(level, blend), _| !glass_only(level) && (!blend || !glass_only(level.saturating_add(1))));
+        for slot in &mut self.made {
+            if slot.as_ref().is_some_and(|copy| copy.glass_only) {
+                *slot = None;
+            }
+        }
     }
 
     /// The composite changed in `rect`: each copy made is made again there when next read.
@@ -222,6 +246,13 @@ impl DisplayUniform {
 }
 
 impl Canvas {
+    /// Lets go of composite copies used only for glass once the main window
+    /// has drawn without any panels or windows. A projected view, pick, or
+    /// other offscreen target must not call this to retire somebody else's glass.
+    pub fn let_go_of_glass_copies(&mut self) {
+        self.copies.let_go_of_glass();
+    }
+
     /// Shows the canvas zoomed out from copies of its composite (see the module's note) or not,
     /// whatever its GPU, 2 of a copy's pixels a target pixel at most, as on OpenGL ES: for tests and
     /// benches. Copies made go with `false`.
@@ -287,11 +318,12 @@ impl Canvas {
         encoder: &mut wgpu::CommandEncoder,
         uniforms: &mut UniformData,
         reading: (u8, bool),
+        glass_only: bool,
     ) -> bool {
         let (level, blend) = reading;
         let next = if blend { level.saturating_add(1) } else { level };
         for l in level.max(1)..=next {
-            if !self.copy_made(gpu, encoder, uniforms, l) {
+            if !self.copy_made(gpu, encoder, uniforms, l, glass_only) {
                 return false;
             }
         }
@@ -320,6 +352,7 @@ impl Canvas {
         encoder: &mut wgpu::CommandEncoder,
         uniforms: &mut UniformData,
         level: u8,
+        glass_only: bool,
     ) -> bool {
         let Some(index) = usize::from(level).checked_sub(1) else { return false };
         let size = (self.width, self.height);
@@ -342,10 +375,13 @@ impl Canvas {
                 return false;
             }
             if let Some(slot) = self.copies.made.get_mut(index) {
-                *slot = Some(Smaller { texture, view, stale: vec![full] });
+                *slot = Some(Smaller { texture, view, glass_only, stale: vec![full] });
             }
         }
         let Some(copy) = self.copies.made.get_mut(index).and_then(Option::as_mut) else { return false };
+        // An ordinary display request promotes a copy permanently; the
+        // next glass draw must not demote it or retire its bind later.
+        copy.glass_only &= glass_only;
         // the copy's pixels the changes reach: each covers n by n of the composite's
         let n = 1i32 << level;
         let up = |v: i32| v.saturating_add(n - 1).div_euclid(n);
