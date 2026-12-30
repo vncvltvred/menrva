@@ -4823,11 +4823,15 @@ fn one_line(
     colour: Color32,
     max_width: f32,
 ) -> crate::look::TextLayout {
+    crate::look::layout_job(ui.painter(), one_line_job(text, size, weight, colour, max_width))
+}
+
+fn one_line_job(text: &str, size: f32, weight: Weight, colour: Color32, max_width: f32) -> LayoutJob {
     let mut job = LayoutJob::default();
     let format = TextFormat { font_id: weight.font(size), color: colour, ..Default::default() };
     job.append(text, 0.0, format);
     job.wrap = TextWrapping { max_width, max_rows: 1, break_anywhere: true, overflow_character: Some('\u{2026}') };
-    crate::look::layout_job(ui.painter(), job)
+    job
 }
 
 /// The app's file the canvas sizes of New Canvas are kept in.

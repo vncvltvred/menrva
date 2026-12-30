@@ -606,7 +606,7 @@ pub use studio::{
 };
 pub use text::{TextAlignment, TextDraw, TextDrawn, TextHandle, TextInfo, TextPress, TextRunInfo, TextSide};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub use text_draw::{InterfaceRun, InterfaceText, draw_interface_text};
+pub use text_draw::{InterfaceRun, InterfaceText, InterfaceTextMetrics, draw_interface_text, measure_interface_text};
 pub use text_draw::{
     TextPicture, TextStyleFace, TextTypeface, add_system_text_fonts, add_text_font, add_text_font_file,
     draw_chosen_text, draw_chosen_text_phone, draw_text, import_text_font, set_text_family_alias, set_text_font_folder,

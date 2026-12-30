@@ -958,28 +958,15 @@ pub fn layout_no_wrap(painter: &Painter, text: String, font: FontId, ink: Color3
     layout(painter, text, font, ink, f32::INFINITY)
 }
 
-pub fn layout_job(painter: &Painter, job: LayoutJob) -> TextLayout {
+fn needs_native_shaping(job: &LayoutJob) -> bool {
     // Keep Arabic runs, Indic conjuncts and Thai marks together through font fallback.
-    if !job
-        .text
+    job.text
         .chars()
         .any(|ch| matches!(ch, '\u{0600}'..='\u{0a7f}' | '\u{0b80}'..='\u{0c7f}' | '\u{0e00}'..='\u{0e7f}' | '\u{fb50}'..='\u{feff}'))
-    {
-        return TextLayout::Galley(painter.layout_job(job));
-    }
-    let scale = painter.ctx().pixels_per_point();
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    job.hash(&mut hasher);
-    scale.to_bits().hash(&mut hasher);
-    let id = egui::Id::unique("shaped_interface_text");
-    let key = hasher.finish();
-    type Cache = HashMap<u64, TextLayout>;
-    if let Some(shaped) = painter.ctx().data_mut(|data| data.get_temp_mut_or_default::<Cache>(id).get(&key).cloned()) {
-        return shaped;
-    }
-    crate::text::fonts_ready();
-    let runs = job
-        .sections
+}
+
+fn interface_runs(job: &LayoutJob) -> Vec<menrva_core::InterfaceRun<'_>> {
+    job.sections
         .iter()
         .map(|section| {
             let format = &section.format;
@@ -998,12 +985,63 @@ pub fn layout_job(painter: &Painter, job: LayoutJob) -> TextLayout {
                 colour: format.color.to_srgba_unmultiplied(),
             }
         })
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+/// A bounded Finder caption must leave room for the actual raster padding
+/// at the current display density, on the actual device.
+pub fn native_text_width_limit(painter: &Painter, job: &LayoutJob) -> Option<f32> {
+    needs_native_shaping(job).then_some(
+        painter.ctx().input(|i| i.max_texture_side).saturating_sub(4) as f32 / painter.ctx().pixels_per_point(),
+    )
+}
+
+/// For natural-size fit probes, distinguish ordinary galleys from native
+/// shaping. A native refusal cannot become an unshaped fit.
+pub fn native_text_fits(painter: &Painter, job: &LayoutJob, width: f32, height: f32) -> Option<bool> {
+    if !needs_native_shaping(job) {
+        return None;
+    }
+    crate::text::fonts_ready();
+    let scale = painter.ctx().pixels_per_point();
+    let limit = painter.ctx().input(|i| i.max_texture_side);
+    Some(menrva_core::measure_interface_text(&interface_runs(job), scale, None, job.wrap.max_rows).is_some_and(
+        |metrics| {
+            metrics.size[0] <= width
+                && metrics.size[1] <= height
+                && metrics.pixels.into_iter().all(|side| side <= limit)
+        },
+    ))
+}
+
+pub fn layout_job(painter: &Painter, job: LayoutJob) -> TextLayout {
+    if !needs_native_shaping(&job) {
+        return TextLayout::Galley(painter.layout_job(job));
+    }
+    let scale = painter.ctx().pixels_per_point();
+    let limit = painter.ctx().input(|i| i.max_texture_side);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    job.hash(&mut hasher);
+    scale.to_bits().hash(&mut hasher);
+    limit.hash(&mut hasher);
+    let id = egui::Id::unique("shaped_interface_text");
+    let key = hasher.finish();
+    type Cache = HashMap<u64, TextLayout>;
+    if let Some(shaped) = painter.ctx().data_mut(|data| data.get_temp_mut_or_default::<Cache>(id).get(&key).cloned()) {
+        return shaped;
+    }
+    crate::text::fonts_ready();
+    let runs = interface_runs(&job);
     let centered = job.halign == egui::Align::Center;
     let width = job.wrap.max_width.is_finite().then_some(job.wrap.max_width);
     let Some(drawn) = menrva_core::draw_interface_text(&runs, scale, width, centered, job.wrap.max_rows) else {
         return TextLayout::Galley(painter.layout_job(job));
     };
+    // The native raster has its own limits; the actual graphics device
+    // can be smaller. Never offer an inadmissible image to egui.
+    if drawn.pixels.into_iter().any(|side| side > limit) {
+        return TextLayout::Galley(painter.layout_job(job));
+    }
     let image = egui::ColorImage::from_rgba_premultiplied(drawn.pixels, &drawn.rgba);
     let texture = painter.ctx().load_texture("shaped_interface_text", image, TextureOptions::LINEAR);
     #[cfg(test)]

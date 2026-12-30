@@ -342,15 +342,21 @@ fn row_detail_layout(
                 TextLayout::Shaped { .. } => true,
             }
     };
-    let full = layout(detail, width);
+    let native_fits = |caption: &str| {
+        let job = super::one_line_job(caption, DETAIL_SIZE, Weight::Regular, ink, f32::INFINITY);
+        crate::look::native_text_fits(ui.painter(), &job, width, ROW_HEIGHT - DETAIL_TOP)
+    };
+    let full_job = super::one_line_job(detail, DETAIL_SIZE, Weight::Regular, ink, width);
+    let full_width =
+        crate::look::native_text_width_limit(ui.painter(), &full_job).map_or(width, |limit| width.min(limit));
+    let full = layout(detail, full_width);
     let Some(parent) = parent else { return (full, false) };
-    // Ordinary egui galleys report elision directly. The native shaped
-    // layout instead reports only its rendered size; its one-line natural
-    // layout is the fit test (its native rasterizer already bounds pictures).
+    // Native natural-fit probes shape but never rasterize or allocate a texture.
+    // If native shaping refuses the size, an egui fallback is not fit evidence.
     let whole_fits = !parent.contains(['\r', '\n'])
-        && match &full {
-            TextLayout::Galley(_) => fits(&full),
-            TextLayout::Shaped { .. } => fits(&layout(detail, f32::INFINITY)),
+        && match native_fits(detail) {
+            Some(native) => native && matches!(&full, TextLayout::Shaped { .. }) && fits(&full),
+            None => fits(&full),
         };
     if whole_fits {
         return (full, false);
@@ -375,7 +381,14 @@ fn row_detail_layout(
     let candidate = |keep: usize| {
         let start = *starts.get(keep.checked_sub(1)?)?;
         let caption = format!("{dimensions}   ·   …{}", tail.get(start..)?);
+        let native = native_fits(&caption);
+        if native == Some(false) {
+            return None;
+        }
         let words = layout(&caption, f32::INFINITY);
+        if native == Some(true) && !matches!(&words, TextLayout::Shaped { .. }) {
+            return None;
+        }
         fits(&words).then_some(words)
     };
     if count == 0 {
@@ -3278,14 +3291,28 @@ mod tests {
             let full = format!("{dimensions}   ·   {parent}");
             let (layout, shortened) = row_detail_layout(ui, &full, dimensions, Some(&parent), ink, 320.0);
             assert!(shortened && layout.size().x <= 320.0);
+            assert!(matches!(&layout, crate::look::TextLayout::Shaped { .. }));
+            let full_job =
+                super::super::one_line_job(&full, DETAIL_SIZE, crate::look::Weight::Regular, ink, f32::INFINITY);
+            assert_eq!(
+                crate::look::native_text_fits(ui.painter(), &full_job, 320.0, ROW_HEIGHT - DETAIL_TOP),
+                Some(false)
+            );
             let caption = match layout {
                 crate::look::TextLayout::Galley(galley) => galley.text().to_owned(),
                 crate::look::TextLayout::Shaped { texture, .. } => {
                     let (words, ink) = crate::look::shaped_words(texture.id()).unwrap();
                     assert!(ink.is_positive());
+                    assert!(texture.size().into_iter().all(|side| side <= ui.ctx().input(|i| i.max_texture_side)));
                     words
                 }
             };
+            let caption_job =
+                super::super::one_line_job(&caption, DETAIL_SIZE, crate::look::Weight::Regular, ink, f32::INFINITY);
+            assert_eq!(
+                crate::look::native_text_fits(ui.painter(), &caption_job, 320.0, ROW_HEIGHT - DETAIL_TOP),
+                Some(true)
+            );
             let suffix = caption.strip_prefix("32 × 32   ·   …").unwrap();
             assert!(suffix.ends_with("خاتمة") && parent.ends_with(suffix));
             assert!(parent.grapheme_indices(true).any(|(at, _)| at == parent.len() - suffix.len()));

@@ -1071,19 +1071,23 @@ pub struct InterfaceText {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn draw_interface_text(
+pub struct InterfaceTextMetrics {
+    pub size: [f32; 2],
+    pub pixels: [usize; 2],
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn interface_buffer(
+    system: &mut FontSystem,
     runs: &[InterfaceRun<'_>],
     scale: f32,
     width: Option<f32>,
-    centered: bool,
     max_lines: usize,
-) -> Option<InterfaceText> {
+) -> Option<Buffer> {
     use cosmic_text::{Color, Ellipsize, EllipsizeHeightLimit, Wrap};
 
     let first = runs.first()?;
     let metrics = |run: &InterfaceRun<'_>| Metrics::new(run.size * scale, run.line_height * scale);
-    let mut guard = fonts();
-    let Fonts { system, glyphs, .. } = &mut *guard;
     let mut buffer = Buffer::new_empty(metrics(first));
     let width = width.map(|w| (w * scale).max(1.0));
     buffer.set_size(width, None);
@@ -1098,6 +1102,11 @@ pub fn draw_interface_text(
     });
     buffer.set_rich_text(runs, &attrs, Shaping::Advanced, Some(Align::Left));
     buffer.shape_until_scroll(system, false);
+    Some(buffer)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn interface_extent(buffer: &Buffer, scale: f32) -> Option<(InterfaceTextMetrics, f32)> {
     let mut wide: f32 = 0.0;
     let mut tall: f32 = 0.0;
     for line in buffer.layout_runs() {
@@ -1109,7 +1118,42 @@ pub fn draw_interface_text(
     if w == 0 || h == 0 || w > 4092 || h > 4092 || w * h > 2_000_000 {
         return None;
     }
-    let mut out = Picture::new(w + 4, h + 4);
+    Some((
+        InterfaceTextMetrics { size: [wide / scale, tall / scale], pixels: [(w + 4) as usize, (h + 4) as usize] },
+        wide,
+    ))
+}
+
+/// Actual native shaping, including the picture padding and raster admission,
+/// without allocating or painting the picture.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn measure_interface_text(
+    runs: &[InterfaceRun<'_>],
+    scale: f32,
+    width: Option<f32>,
+    max_lines: usize,
+) -> Option<InterfaceTextMetrics> {
+    let mut guard = fonts();
+    let buffer = interface_buffer(&mut guard.system, runs, scale, width, max_lines)?;
+    interface_extent(&buffer, scale).map(|(metrics, _)| metrics)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn draw_interface_text(
+    runs: &[InterfaceRun<'_>],
+    scale: f32,
+    width: Option<f32>,
+    centered: bool,
+    max_lines: usize,
+) -> Option<InterfaceText> {
+    use cosmic_text::Color;
+
+    let mut guard = fonts();
+    let Fonts { system, glyphs, .. } = &mut *guard;
+    let buffer = interface_buffer(system, runs, scale, width, max_lines)?;
+    let (metrics, wide) = interface_extent(&buffer, scale)?;
+    let [w, h] = metrics.pixels;
+    let mut out = Picture::new(w as u32, h as u32);
     for line in buffer.layout_runs() {
         let x = if centered { (wide - line.line_w) * 0.5 } else { 0.0 };
         for glyph in line.glyphs {
@@ -1121,11 +1165,7 @@ pub fn draw_interface_text(
             each_pixel(image, physical.x, physical.y, |x, y, coverage| out.over(x, y, ink, coverage * alpha));
         }
     }
-    Some(InterfaceText {
-        size: [wide / scale, tall / scale],
-        pixels: [(w + 4) as usize, (h + 4) as usize],
-        rgba: out.rgba,
-    })
+    Some(InterfaceText { size: metrics.size, pixels: metrics.pixels, rgba: out.rgba })
 }
 
 #[cfg(all(test, target_os = "windows"))]
