@@ -144,6 +144,7 @@ const IN_FLIGHT_WAIT_MOST: Duration = Duration::from_secs(2);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FlightProbeKind {
     NativeSubmit,
+    ModelQueue,
     ClearSubmit,
     PublishBook,
     MarkerRegister,
