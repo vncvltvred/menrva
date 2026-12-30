@@ -78,6 +78,7 @@ import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.nativePaint
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInWindow
@@ -1509,7 +1510,7 @@ private fun DrawScope.optionsShadow() {
     drawIntoCanvas { canvas ->
         val paint = androidx.compose.ui.graphics.Paint().apply {
             color = Color.Black.copy(alpha = 0.14f)
-            asFrameworkPaint().maskFilter = BlurMaskFilter(radius, BlurMaskFilter.Blur.NORMAL)
+            nativePaint.maskFilter = BlurMaskFilter(radius, BlurMaskFilter.Blur.NORMAL)
         }
         canvas.save()
         canvas.clipPath(outline, ClipOp.Difference)

@@ -14,6 +14,7 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativePaint
 import androidx.compose.ui.unit.dp
 import hex.vncvltvred.menrva.core.selectMarkSegments
 import hex.vncvltvred.menrva.tr
@@ -119,7 +120,7 @@ internal fun DrawScope.nodeShadow(at: Offset, radius: Float) {
     drawIntoCanvas { canvas ->
         val paint = Paint().apply {
             color = NodeShadow
-            asFrameworkPaint().maskFilter = BlurMaskFilter(1.dp.toPx(), BlurMaskFilter.Blur.NORMAL)
+            nativePaint.maskFilter = BlurMaskFilter(1.dp.toPx(), BlurMaskFilter.Blur.NORMAL)
         }
         canvas.drawCircle(at, radius + 0.5.dp.toPx(), paint)
     }
