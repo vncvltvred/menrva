@@ -1881,12 +1881,16 @@ mod document_tests {
             fixture.use_gpu(gpu.clone());
             fixture.show_in(65, 37);
             fixture.export_model_artwork(source, file.clone()).map_err(|e| format!("{e:?}"))?;
+            fixture.release_canvas();
         }
         assert_eq!(menrva_core::zip_file_kind(file.clone()), menrva_core::ZipKind::ModelArtwork);
         let destination = config.store.capture_new_artwork_destination(None).ok_or("no model import destination")?;
         let reservation = config.store.reserve_new_artwork_for_import(destination).map_err(|e| format!("{e:?}"))?;
+        let directory =
+            config.store.reserved_new_artwork_path(Arc::clone(&reservation)).ok_or("missing reservation")?;
         assert!(config.store.unpack_reserved_model_artwork(Arc::clone(&reservation), file));
         let review = config.store.capture_reserved_import_open(reservation).ok_or("model import not published")?;
+        assert_eq!(review.artwork().dir, directory);
         let limits = TargetLimits { max_edge: 65, max_bytes: 65 * 37 * 4 };
         let pool = StagingPool::new(2, 2 * 65 * 37 * 4);
         let (factory, mut actions) = studio_action_host::channel();
@@ -1915,6 +1919,8 @@ mod document_tests {
         let Ok(Event::Snapshot(initial)) = call(&mut worker, Command::Snapshot)? else {
             return Err("no initial snapshot".into());
         };
+        assert_eq!(initial.directory.as_deref(), Some(directory.as_str()));
+        assert!(!initial.dirty);
         let stamp = initial.stamp;
         let read = |worker: &mut NativeWorker<Task>,
                     view: &mut NativeViewport,
@@ -1937,6 +1943,7 @@ mod document_tests {
             Ok(Box::new(s.material_request(key, MaterialAction::SetHidden(true)).map_err(|e| format!("{e:?}"))?))
         };
         let first = read(&mut worker, &mut view, stamp)?;
+        assert_eq!(first.materials().count(), 2);
         let wrong = Command::ModelLayerAction(stamp, hide(&first, false)?, stage.permit(Settled));
         let Ok(Event::ModelLayerAction(refused)) = call(&mut worker, wrong)? else {
             return Err("missing foreign material refusal".into());
