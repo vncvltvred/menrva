@@ -34,6 +34,10 @@ def require(condition, message):
 
 
 def shard_of(name):
+    # One historically slow, consistently passing case moved from core 2 to core 1.
+    # All other names (including new and renamed cases) retain the original hash.
+    if name == "modes_open_tests::work_under_an_open_mode_keeps_what_the_mode_made":
+        return 1
     return int.from_bytes(hashlib.sha256(SALT + name.encode()).digest()[:8], "big") % SHARDS
 
 

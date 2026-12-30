@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Small deterministic tests for the CI core coverage gate, independent of native GPU work."""
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,30 @@ class ShardGateTest(unittest.TestCase):
         self.assertEqual(set.union(*assigned), set(names))
         self.assertEqual(sum(map(len, assigned)), len(names))
         self.assertTrue(all(assigned))
+
+    def test_single_named_override_preserves_original_partition(self):
+        moved = "modes_open_tests::work_under_an_open_mode_keeps_what_the_mode_made"
+        renamed = moved + "_renamed"
+        near_matches = [renamed, moved + "2", "prefix::" + moved]
+        ordinary = [f"module::case_{i}" for i in range(1000)] + near_matches
+
+        def old_shard(name):
+            return int.from_bytes(hashlib.sha256(b"menrva-core-ci-v1:22:" + name.encode()).digest()[:8], "big") % 4
+
+        self.assertEqual(SHARDS, 4)
+        self.assertEqual(old_shard(moved), 2)
+        self.assertEqual(shard_of(moved), 1)
+        self.assertTrue(all(old_shard(name) != 1 for name in near_matches))
+        for name in ordinary:
+            self.assertEqual(shard_of(name), old_shard(name))
+        for names in (ordinary, ordinary + [moved]):
+            assigned = [{n for n in names if shard_of(n) == i} for i in range(SHARDS)]
+            self.assertEqual(set.union(*assigned), set(names))
+            self.assertEqual(sum(map(len, assigned)), len(names))
+            self.assertTrue(all(assigned))
+            ignored = set(ordinary[::7]) | ({moved} if moved in names else set())
+            self.assertEqual(set.union(*(part & ignored for part in assigned)), ignored)
+            self.assertEqual(sum(len(part & ignored) for part in assigned), len(ignored))
 
     def test_complete_statuses_include_ignored(self):
         output = ("running 2 tests\ntest a ... ok\ntest b ... ignored, expected\n"
@@ -240,8 +265,11 @@ fn ignored_expected() { panic!("wrong text"); }
             self.assertEqual(json.loads(marker.read_text()), dict(lane="integration", commit="source", run_id="run"))
 
     def test_receipts_require_same_inventory_identity_and_exact_assignment(self):
+        moved = "modes_open_tests::work_under_an_open_mode_keeps_what_the_mode_made"
         names = sorted(f"module::case_{i}" for i in range(40))
         ignored = names[::7]
+        omitted = names[1]
+        names = sorted([*names, moved])
         records = [dict(shard=i, commit="source", run_id="run", exit_code=0, features=["actual"], inventory=names, ignored=ignored,
                         statuses={n: "ignored" if n in ignored else "ok" for n in names if shard_of(n) == i})
                    for i in range(SHARDS)]
@@ -261,9 +289,26 @@ fn ignored_expected() { panic!("wrong text"); }
             with patch.dict(os.environ, {"GITHUB_RUN_ATTEMPT": "2"}):
                 verify_receipts(directory)
 
+            self.assertEqual(records[1]["statuses"][moved], "ok")
+            self.assertNotIn(moved, records[2]["statuses"])
+            for mutation in ("old-placement", "duplicate-moved", "missing-moved", "ignored-moved", "failed-moved"):
+                changed = copy.deepcopy(records)
+                if mutation in ("old-placement", "missing-moved"):
+                    del changed[1]["statuses"][moved]
+                if mutation in ("old-placement", "duplicate-moved"):
+                    changed[2]["statuses"][moved] = "ok"
+                if mutation == "ignored-moved":
+                    changed[1]["statuses"][moved] = "ignored"
+                if mutation == "failed-moved":
+                    changed[1]["statuses"][moved] = "FAILED"
+                write(changed)
+                with self.subTest(mutation=mutation), self.assertRaisesRegex(GateError, "core shard"):
+                    verify_receipts(directory)
+            write(records)
+            verify_receipts(directory)
+
             # Every shard agrees and remains locally complete after losing this test.
             changed = copy.deepcopy(records)
-            omitted = names[1]
             for record in changed:
                 record["inventory"] = [n for n in names if n != omitted]
                 record["statuses"].pop(omitted, None)
