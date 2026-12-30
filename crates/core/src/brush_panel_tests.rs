@@ -811,17 +811,50 @@ const PAD_FRAMES: f64 = 40.0;
 /// How many pixels of the picture `pad` shows are inked (not as its corner is) in each of
 /// [`PAD_BANDS`]; none while it has no picture. What its last frame showed: nothing is laid here.
 fn pad_ink(pad: &CanvasSession) -> Option<[usize; 5]> {
+    observed_pad_ink(pad, None)
+}
+
+// Elapsed times share the watcher's origin. The wait counter is local to
+// this thread and overlaps the time spent getting the pixels.
+#[derive(Default)]
+struct InkLook {
+    start: Duration,
+    locked: Duration,
+    frame: u64,
+    open: bool,
+    queued: Duration,
+    pixels: Duration,
+    waited: Duration,
+    done: Duration,
+    ink: Option<usize>,
+}
+
+fn observed_pad_ink(pad: &CanvasSession, mut trace: Option<(Instant, &mut InkLook)>) -> Option<[usize; 5]> {
     // Queue the same whole-picture copy under the lock. Waiting for it there would
     // block the pen and the frame whose first ink we are timing. These test pads
     // fit in one readback strip. The wait and every pixel still count.
     let (read, w, h) = {
         let st = pad.shared.lock();
+        if let Some((began, look)) = &mut trace {
+            look.locked = began.elapsed();
+            look.frame = pad.activity().frames;
+            look.open = pad.shared.stroke_open.load(Ordering::Acquire);
+        }
         let canvas = st.canvas.as_ref()?;
         let (width, height) = canvas.size();
         let read = menrva_gpu::start_reading(st.gpu.as_ref()?, canvas.composite_texture(), width, height);
         (read, st.doc.width() as usize, st.doc.height() as f32)
     };
-    let pixels = read.pixels().ok()?;
+    if let Some((began, look)) = &mut trace {
+        look.queued = began.elapsed();
+        look.waited = menrva_gpu::gpu_waited_here();
+    }
+    let pixels = read.pixels();
+    if let Some((began, look)) = trace {
+        look.pixels = began.elapsed();
+        look.waited = menrva_gpu::gpu_waited_here().saturating_sub(look.waited);
+    }
+    let pixels = pixels.ok()?;
     let paper: [u8; 4] = pixels.get(..4)?.try_into().ok()?;
     let mut ink = [0; 5];
     for (row, line) in pixels.chunks_exact(w * 4).enumerate() {
@@ -880,21 +913,52 @@ fn pad_await_drawn(pad: &CanvasSession, what: &str) {
 /// A stroke across `pad` (`w` × `h`) in the band `band` of [`PAD_BANDS`], watched: the longest
 /// any of its calls waited, and how many frames and how long after it began its first ink showed.
 fn pad_stroke_watched(pad: &CanvasSession, w: f32, h: f32, band: usize) -> (Duration, u64, Duration) {
+    let mut trace =
+        matches!(std::env::var("PROCRAFT_PAD_INK_TRACE").as_deref(), Ok("1")).then(|| Vec::with_capacity(512));
+    let primer = trace.as_ref().map(|_| Instant::now());
     let base = pad_ink(pad).map_or(0, |ink| ink[band]);
     let (began, frames) = (Instant::now(), pad.activity().frames);
     std::thread::scope(|scope| {
         let watcher = scope.spawn(move || {
+            let mut dropped = 0u32;
             while began.elapsed() < Duration::from_secs(60) {
-                if pad_ink(pad).is_some_and(|ink| ink[band] > base + 20) {
+                let mut look = trace.as_mut().and_then(|rows| {
+                    if rows.len() == rows.capacity() {
+                        dropped += 1;
+                        return None;
+                    }
+                    rows.push(InkLook { start: began.elapsed(), ..InkLook::default() });
+                    rows.last_mut()
+                });
+                let ink = observed_pad_ink(pad, look.as_deref_mut().map(|row| (began, row)));
+                if let Some(row) = look {
+                    row.done = began.elapsed();
+                    row.ink = ink.map(|counts| counts[band]);
+                }
+                if ink.is_some_and(|ink| ink[band] > base + 20) {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
-            (pad.activity().frames - frames, began.elapsed())
+            ((pad.activity().frames - frames, began.elapsed()), trace, dropped)
         });
         let tried = pad_stroke(pad, w, h, PAD_BANDS[band]);
-        let (frames, after) = watcher.join().unwrap();
-        (tried, frames, after)
+        let ((count, after), trace, dropped) = watcher.join().unwrap();
+        if let (Some(primer), Some(rows)) = (primer, trace) {
+            let primer = began.saturating_duration_since(primer);
+            println!(
+                "pad ink {w}x{h} band={band} base={base} primer={primer:?} initial_frame={frames} \
+                 frames={count} elapsed={after:?} dropped={dropped}"
+            );
+            for row in rows {
+                let InkLook { start, locked, frame, open, queued, pixels, waited, done, ink } = row;
+                println!(
+                    "  start={start:?} locked={locked:?} frame={frame} open={open} queued={queued:?} \
+                     pixels={pixels:?} waited={waited:?} done={done:?} ink={ink:?}"
+                );
+            }
+        }
+        (tried, count, after)
     })
 }
 
