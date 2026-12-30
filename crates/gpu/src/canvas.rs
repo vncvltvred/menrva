@@ -20229,7 +20229,10 @@ impl Canvas {
         let mut targets = Vec::with_capacity(layers.len());
         for (i, id) in layers.iter().enumerate() {
             let layer = self.layers.get(id)?;
-            let region = row_end_region(layer_bounds.map_or(bounds, |each| bounds.intersect(each[i])));
+            let region = row_end_region(match layer_bounds {
+                Some(each) => bounds.intersect(*each.get(i)?),
+                None => bounds,
+            });
             let view =
                 |binding, view| wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(view) };
             let (layout, pipeline, entries) = match mask {
