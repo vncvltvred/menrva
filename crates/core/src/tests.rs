@@ -27695,23 +27695,53 @@ fn a_heavy_brushs_stamps_are_laid_a_frames_share_at_a_time_and_come_out_the_same
             view_formats: &[],
         });
         let view = target.create_view(&Default::default());
+        // Separate diagnostic only. Keep the existing flush timer and every draw and comparison.
+        let observe = std::env::var("MENRVA_HEAVY_BRUSH_DIAGNOSTICS").as_deref() == Ok("1");
+        let mut previous = None;
+        let mut peak = None;
+        let mut drained = [false; 3];
         let started = Instant::now();
         let mut slowest = Duration::ZERO;
         let mut slowest_frame = None;
         let mut ordinal = 0;
         let mut frame = |s: &CanvasSession| -> bool {
+            let before = observe.then(|| (Instant::now(), menrva_gpu::gpu_waited_here(), menrva_gpu::work_here()));
+            let mut context = None;
             let (more, note) = {
                 let mut st = s.shared.lock();
                 st.draw_frame(&view, format, (width, height), menrva_engine::profile::Profile::Srgb, started);
                 let more = st.needs_frame || st.canvas.as_ref().is_some_and(|c| c.lays_over_frames());
+                if observe {
+                    context = st.canvas.as_ref().map(|c| {
+                        (
+                            c.strokes_ended(),
+                            c.has_stroke(),
+                            c.dry_share_said(),
+                            c.last_ms(),
+                            c.kept_up(),
+                            c.paced_spent().1,
+                        )
+                    });
+                }
                 (more, st.canvas.as_ref().map(|c| c.last_render()))
             };
+            let entering = observe.then(menrva_gpu::gpu_waited_here);
             let t = Instant::now();
             gpu.flush();
             let elapsed = t.elapsed();
             if elapsed > slowest {
                 slowest = elapsed;
                 slowest_frame = Some((ordinal, note));
+                if let (Some((began, waited, work)), Some(entering)) = (before, entering) {
+                    let pre_wait = entering.saturating_sub(waited);
+                    let flush_wait = menrva_gpu::gpu_waited_here().saturating_sub(entering);
+                    let work = menrva_gpu::work_here().since(work);
+                    peak =
+                        Some((ordinal, t.duration_since(began), pre_wait, flush_wait, work, previous, context, more));
+                }
+            }
+            if observe {
+                previous = note;
             }
             ordinal += 1;
             more
@@ -27739,11 +27769,29 @@ fn a_heavy_brushs_stamps_are_laid_a_frames_share_at_a_time_and_come_out_the_same
             s.stroke_end(vec![at(111)]);
             for _ in 0..2000 {
                 if !frame(&s) {
+                    if observe {
+                        drained[n as usize] = true;
+                    }
                     break;
                 }
             }
         }
         println!("{name} {pace:?} slowest flush {slowest:?}, frame (0 = initial) and last render {slowest_frame:?}");
+        if let Some((frame, pre, pre_wait, flush_wait, work, prior, context, more)) = peak {
+            // Wait times are nested wall times. Thread work includes the empty flush submission.
+            println!(
+                "HEAVY {name} {pace:?} frame={frame} pre_flush_ns={} pre_wait_ns={} flush_ns={} flush_wait_ns={} \
+                 submissions={} passes={} stamp_work={} prior={prior:?} \
+                 (ended,open,dry,last_estimate_ms,kept,uploaded)={context:?} more={more} drained={drained:?}",
+                pre.as_nanos(),
+                pre_wait.as_nanos(),
+                slowest.as_nanos(),
+                flush_wait.as_nanos(),
+                work.submissions,
+                work.passes,
+                work.stamps,
+            );
+        }
         let (most, _) = s.shared.lock().canvas.as_ref()?.dry_laid_most();
         let current = s.layers().iter().find(|l| l.current).map_or(0, |l| l.id);
         Some((layer_rgba(&s, current), most, slowest))
