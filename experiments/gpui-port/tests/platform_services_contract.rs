@@ -380,14 +380,33 @@ mod core_boundary {
         let (mut owner, token) = CanvasInputOwner::new(Arc::clone(&session), 2, 2).map_err(rejected)?;
         let canvas = Canvas { session: &session, token, saved: None };
         let mut gate = Gate::default();
+        assert!(!session.info().can_undo);
         let picture = bind(&mut gate, canvas.document(), clipboard_payload(&root)?)?;
         let edits = session.edits();
         assert!(matches!(canvas.paste_external(picture)?, Placement::Layer(_)));
         assert_ne!(session.edits(), edits);
+        // The initial paste queues the write and its undo step. Reading the canvas
+        // can lay that step, advancing edits even though copy does not add an edit.
+        // Keep the original lease's revision check: no stale bytes are deliverable.
+        let before_copy = canvas.document();
+        let inserted_revision = session.info().revision;
+        let first = canvas.copy_png(bind(&mut gate, before_copy, CopySource::Canvas)?)?;
+        let settled = canvas.document();
+        assert_eq!(session.info().revision, inserted_revision);
+        assert_eq!(first.check(&settled), if before_copy == settled { Ok(()) } else { Err(Stale) });
+        drop(first);
+        assert!(!gate.busy());
+
+        // A new admission and real encoding from the settled document, never
+        // a stale payload with a replacement revision or an OS clipboard submission.
         let now = canvas.document();
+        assert_eq!(now, settled);
         let copy = canvas.copy_png(bind(&mut gate, now, CopySource::Canvas)?)?;
         copy.check(&canvas.document())?;
+        assert_eq!(canvas.document(), now);
         drop(copy); // No OS clipboard submission.
+        assert!(!gate.busy());
+        assert!(session.info().can_undo);
         for cancel in [true, false] {
             let now = canvas.document();
             let destination = bind(&mut gate, now, Destination::new(target.clone())?)?;
@@ -415,6 +434,21 @@ mod core_boundary {
             assert_eq!(canvas.document(), now);
             assert!(canvas.document().dirty());
         }
+        // Staging and copying have not added a second undo step. Inspect real
+        // layer pixels and undo the one external insertion after both stage cases.
+        let layer = session.copy_layer().ok_or(Error::NoImage)?;
+        let (painted, tail) = layer.rgba.as_chunks::<4>();
+        assert!(tail.is_empty());
+        assert_eq!((layer.width, layer.height, painted.len()), (64, 64, 64 * 64));
+        assert!(painted.iter().any(|px| px[3] != 0));
+        assert!(session.undo().is_some());
+        let undone = session.copy_layer().ok_or(Error::NoImage)?;
+        let (clear, tail) = undone.rgba.as_chunks::<4>();
+        assert!(tail.is_empty());
+        assert_eq!((undone.width, undone.height, clear.len()), (64, 64, 64 * 64));
+        assert!(clear.iter().all(|px| px[3] == 0));
+        assert!(!session.info().can_undo);
+        assert!(session.info().can_redo);
         detach(&mut owner, token, &session)?;
         session.release_canvas();
         Ok(())
