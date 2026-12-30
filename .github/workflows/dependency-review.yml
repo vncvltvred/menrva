@@ -1,0 +1,45 @@
+name: Dependency Review
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  dependency-review:
+    name: Dependency Review
+    # Only a real JSON Boolean false is review-ready; a skipped draft is not
+    # qualification. Keep this advisory check non-required during rollout.
+    if: ${{ toJSON(github.event.pull_request.draft) == 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      # Inline configuration uses the GitHub API and the event's base/head SHAs.
+      # No checkout, project execution, or write permissions are needed.
+      - name: Review dependency changes (advisory)
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          vulnerability-check: 'true'
+          fail-on-scopes: runtime, development, unknown
+          warn-only: 'true'
+          license-check: 'false'
+          show-openssf-scorecard: 'false'
+          comment-summary-in-pr: never
+          retry-on-snapshot-warnings: 'true'
+          retry-on-snapshot-warnings-timeout: '120'
+
+      # GitHub's action may proceed after its snapshot retry expires, and
+      # warning mode is not a vulnerability gate. Keep this check non-required
+      # until actual graph coverage and snapshot completeness are qualified.
+      - name: Record coverage limitations
+        if: ${{ always() }}
+        run: |
+          printf '%s\n' '### Advisory dependency review coverage' \
+            'This check reports known vulnerabilities in changes visible to GitHub Dependency Graph.' \
+            'A successful check does not establish complete graph coverage or absence of vulnerabilities.' \
+            'Cargo lockfile and resolved Android variant coverage must be verified before enforcement.' \
+            'Missing or incomplete snapshots remain unqualified; the action may proceed after retries expire.' \
+            >> "$GITHUB_STEP_SUMMARY"
