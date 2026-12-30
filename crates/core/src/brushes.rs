@@ -354,6 +354,7 @@ fn preview_device_is_current(st: &crate::State, gpu: &menrva_gpu::Gpu) -> bool {
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PreviewOwnerPoint {
+    StudioAdmitted(u64),
     Waiting,
     PackedDecoded,
     DiskDecoded,
@@ -421,6 +422,36 @@ fn fit_sample_pixels(rgba: Vec<u8>, width: u32, height: u32) -> Option<Vec<u8>> 
 /// Held by the brush studio's ask for its sample stroke while it waits for its turn and draws it
 /// (see [`CanvasSession::studio_preview`]).
 static STUDIO_PREVIEW_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A burst test can hold the actual serial drawing turn until every competing
+/// request has incremented the real per-session admission counter.
+#[cfg(test)]
+pub(crate) fn studio_preview_turn_for_test() -> std::sync::MutexGuard<'static, ()> {
+    STUDIO_PREVIEW_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Observe the actual admission number alongside the ordinary preview result
+/// on this test's worker, without substituting its native renderer.
+#[cfg(test)]
+pub(crate) fn studio_preview_admission_for_test(
+    session: &CanvasSession,
+    width: u32,
+    height: u32,
+) -> (u64, Option<ThumbnailImage>) {
+    let admitted = std::rc::Rc::new(std::cell::Cell::new(None));
+    let receipt = admitted.clone();
+    PREVIEW_OWNER_PROBE.with(|probe| {
+        assert!(probe.borrow().is_none());
+        *probe.borrow_mut() = Some(Box::new(move |point| {
+            if let PreviewOwnerPoint::StudioAdmitted(ask) = point {
+                assert!(receipt.replace(Some(ask)).is_none());
+            }
+        }));
+    });
+    let image = session.studio_preview(width, height);
+    PREVIEW_OWNER_PROBE.with(|probe| *probe.borrow_mut() = None);
+    (admitted.get().expect("actual Studio request admission"), image)
+}
 
 /// Whether a sample stroke the GPU couldn't draw has been said in the log.
 static PREVIEW_FAILURE_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1133,6 +1164,8 @@ impl CanvasSession {
             return None;
         }
         let ask = self.shared.studio_previews.fetch_add(1, SeqCst).wrapping_add(1);
+        #[cfg(test)]
+        preview_owner_point(PreviewOwnerPoint::StudioAdmitted(ask));
         let _turn = STUDIO_PREVIEW_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if retired() || self.shared.studio_previews.load(SeqCst) != ask {
             return None;

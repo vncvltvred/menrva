@@ -23700,19 +23700,44 @@ fn a_studio_slider_swept_draws_only_the_newest_sample_stroke_and_stays_quick() {
     assert!(*drawn >= 1, "{drawn} {last}");
     // 41 asks let go together, quicker than any GPU draws a stroke: the newest alone is drawn (the
     // first to take its turn too, should it have taken it before the others had asked)
+    use std::sync::atomic::Ordering::SeqCst;
+    // A barrier alone only releases workers before their requests arrive.
+    // On a busy host, some workers can be scheduled after a whole draw.
+    // Hold the real drawing turn until all 41 have actually registered.
+    let turn = crate::brushes::studio_preview_turn_for_test();
+    let first = s.shared.studio_previews.load(SeqCst);
+    let newest_ask = first.wrapping_add(41);
     let gate = std::sync::Arc::new(std::sync::Barrier::new(41));
     let at_once: Vec<_> = (0..41)
         .map(|_| {
             let (asker, gate) = (std::sync::Arc::clone(&s), std::sync::Arc::clone(&gate));
             std::thread::spawn(move || {
                 gate.wait();
-                asker.studio_preview(1060, 324).is_some()
+                crate::brushes::studio_preview_admission_for_test(&asker, 1060, 324)
             })
         })
         .collect();
-    let burst = at_once.into_iter().map(|h| h.join().unwrap_or(false)).filter(|&d| d).count();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while s.shared.studio_previews.load(SeqCst) != newest_ask && std::time::Instant::now() < until {
+        std::thread::yield_now();
+    }
+    let registered = s.shared.studio_previews.load(SeqCst);
+    // Release the real turn even when registration timed out, before joining.
+    drop(turn);
+    let results: Vec<_> = at_once.into_iter().map(|h| h.join().expect("real Studio request worker")).collect();
+    assert_eq!(registered, newest_ask, "not all 41 asks were admitted together");
+    let mut asks: Vec<_> = results.iter().map(|(ask, _)| ask.wrapping_sub(first)).collect();
+    asks.sort_unstable();
+    assert_eq!(asks, (1..=41).collect::<Vec<_>>());
+    let burst = results.iter().filter(|(_, image)| image.is_some()).count();
     eprintln!("41 asked at once: {burst} drawn");
     assert!((1..=2).contains(&burst), "{burst} of 41 asked at once drawn");
+    assert_eq!(burst, 1, "all 41 requests were admitted before the drawing turn");
+    let (ask, image) = results.into_iter().find_map(|(ask, image)| image.map(|image| (ask, image))).unwrap();
+    assert_eq!(ask, newest_ask, "only the actual newest request may return its sample");
+    assert_eq!((image.width, image.height), (1060, 324));
+    assert_eq!(image.rgba.len(), 1060 * 324 * 4);
+    assert!(image.rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0), "the sample really shows a stroke");
     // nothing piles up: done within two strokes' time of the last step, or (on a machine busy
     // enough to slow every stroke) at least four times sooner than the old way, timed alongside
     assert!(
