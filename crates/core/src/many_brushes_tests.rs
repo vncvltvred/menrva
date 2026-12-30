@@ -164,7 +164,8 @@ fn previews_of_many_brushes(gpu: &Gpu, count: usize, side: usize, free: Option<u
     assert_eq!(brushes.len(), count);
     let _ = gpu.wait();
     let before = reserved(gpu);
-    let before_report = gpu.device.generate_allocator_report();
+    let trace = matches!(std::env::var("PROCRAFT_PREVIEW_ALLOCATIONS").as_deref(), Ok("1"));
+    let before_report = if trace { gpu.device.generate_allocator_report() } else { None };
     let sources = || {
         let st = s.shared.lock();
         let draws = &st.drawn_previews;
@@ -206,8 +207,7 @@ fn previews_of_many_brushes(gpu: &Gpu, count: usize, side: usize, free: Option<u
     let total = started.elapsed();
     crate::device::MEMORY_FREE.with(|m| m.set(None));
     let at_end = peak.load(Ordering::Relaxed);
-    let open_report = gpu.device.generate_allocator_report();
-    let open = sources();
+    let open = trace.then(|| (gpu.device.generate_allocator_report(), sources()));
     // the library closed
     s.let_go_of_previews();
     let _ = gpu.wait();
@@ -216,15 +216,17 @@ fn previews_of_many_brushes(gpu: &Gpu, count: usize, side: usize, free: Option<u
     sampler.join().unwrap();
     let after = mb(reserved(gpu));
     let held = blocks_held(gpu);
-    let closed_report = gpu.device.generate_allocator_report();
     let closed = sources();
-    eprintln!(
-        "{drawn} of {count} returned; (renderer admissions, packed hits, disk hits, artwork ID, preview ID): \
-         before={initial:?} open={open:?} closed={closed:?}"
-    );
-    report_preview_memory("before", before_report.as_ref());
-    report_preview_memory("open", open_report.as_ref());
-    report_preview_memory("closed", closed_report.as_ref());
+    if let Some((open_report, open)) = open {
+        let closed_report = gpu.device.generate_allocator_report();
+        eprintln!(
+            "{drawn} of {count} returned; (renderer admissions, packed hits, disk hits, artwork ID, preview ID): \
+             before={initial:?} open={open:?} closed={closed:?}"
+        );
+        report_preview_memory("before", before_report.as_ref());
+        report_preview_memory("open", open_report.as_ref());
+        report_preview_memory("closed", closed_report.as_ref());
+    }
     assert!(closed.3.is_some() && closed.3 == initial.3, "artwork stays open");
     assert!(closed.4.is_none(), "preview canvas released");
     drop(s);
