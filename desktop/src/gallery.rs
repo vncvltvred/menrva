@@ -7044,7 +7044,9 @@ mod tests {
         shown.whole(Vec::new());
         shown.whole(Vec::new());
         let cell = shown.gallery.drawn_cells.iter().find(|(e, _)| entry_dir(e) == stack).map(|(_, c)| *c).unwrap();
-        shown.click(cell.center());
+        let at = cell.center();
+        shown.whole(vec![Event::PointerMoved(at), Shown::button(at, true)]);
+        shown.whole(vec![Shown::button(at, false)]);
         assert_eq!(shown.gallery.folder().as_deref(), Some(stack));
         // Only advance the pre-existing native transition, not input state.
         if let Some((_, since)) = shown.gallery.opening_stack.as_mut() {
@@ -7065,8 +7067,16 @@ mod tests {
         let (a, b) = (child("A"), child("B"));
         let cell = shown.gallery.drawn_cells.iter().find(|(e, _)| entry_dir(e) == a).map(|(_, c)| *c).unwrap();
         let distance = (cell.center().x - 8.0).clamp(30.0, 120.0);
-        shown.drag(cell.center(), vec2(-distance, 0.0));
-        shown.settle();
+        let from = cell.center();
+        let by = vec2(-distance, 0.0);
+        shown.whole(vec![Event::PointerMoved(from), Shown::button(from, true)]);
+        for k in 1..=6 {
+            shown.whole(vec![Event::PointerMoved(from + by * (k as f32 / 6.0))]);
+        }
+        shown.whole(vec![Shown::button(from + by, false)]);
+        for _ in 0..40 {
+            shown.whole(Vec::new());
+        }
         assert_eq!(shown.gallery.swiped.as_deref(), Some(a.as_str()));
         (a, b)
     }
