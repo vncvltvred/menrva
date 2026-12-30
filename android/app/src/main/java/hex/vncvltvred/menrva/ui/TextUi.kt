@@ -456,7 +456,7 @@ private fun TextStyleSheet(vm: CanvasViewModel, info: TextInfo, width: Dp, room:
                 } else if (page == 1) {
                     DesignCard(vm, info, Modifier.fillMaxWidth())
                 } else {
-                    AttributesCard(vm, info, Modifier.fillMaxWidth(), wide = maxWidth >= 340.dp)
+                    AttributesCard(vm, info, Modifier.fillMaxWidth(), wide = this@BoxWithConstraints.maxWidth >= 340.dp)
                 }
             }
         }

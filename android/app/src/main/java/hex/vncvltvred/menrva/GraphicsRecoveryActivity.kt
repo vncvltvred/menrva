@@ -21,6 +21,7 @@ import android.widget.TextView
 class GraphicsRecoveryActivity : Activity() {
     private lateinit var modes: RadioGroup
     private lateinit var defer: CheckBox
+    private lateinit var compatible: CheckBox
     private val choices = mutableMapOf<Int, RecoveryBackend>()
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
@@ -30,6 +31,7 @@ class GraphicsRecoveryActivity : Activity() {
         val stored = GraphicsRecovery.read(this)
         val initial = if (savedInstanceState == null) stored else RecoveryConfig.decode(
             savedInstanceState.getString("backend"), savedInstanceState.getBoolean("defer"),
+            savedInstanceState.getBoolean("conservative-compute"),
         )
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -65,13 +67,31 @@ class GraphicsRecoveryActivity : Activity() {
             isChecked = initial.deferWarmup
         }
         body.addView(defer)
+        compatible = CheckBox(this).apply {
+            text = tr("GPU compatibility profile (conservative rendering)")
+            minHeight = dp(48)
+            isChecked = initial.conservativeCompute
+        }
+        body.addView(compatible)
+        body.addView(paragraph(tr("Still GPU-rendered. Uses simpler graphics paths to avoid some driver failures; some features or performance may be reduced. The graphics backend and warm-up choices stay independent. Enabling this setting does not change saved artwork.")))
+        val suggestion = paragraph(tr("This graphics profile has recorded repeated driver crashes on the current system. Consider the GPU compatibility profile; it will not be enabled unless you select it."))
+        fun refreshSuggestion() {
+            val backend = choices[modes.checkedRadioButtonId]
+            suggestion.visibility = if (!compatible.isChecked && backend != null &&
+                GraphicsRecovery.recommendCompatibility(this, backend)
+            ) View.VISIBLE else View.GONE
+        }
+        body.addView(suggestion)
+        modes.setOnCheckedChangeListener { _, _ -> refreshSuggestion() }
+        compatible.setOnCheckedChangeListener { _, _ -> refreshSuggestion() }
+        refreshSuggestion()
         val status = paragraph(tr("Changes take effect on the next fresh app process. Save any open work before restarting."))
         body.addView(Button(this).apply {
             text = tr("Save recovery settings")
             setOnClickListener {
                 val selected = choices[modes.checkedRadioButtonId] ?: return@setOnClickListener
                 val saved = runCatching {
-                    GraphicsRecovery.save(this@GraphicsRecoveryActivity, RecoveryConfig(selected, defer.isChecked))
+                    GraphicsRecovery.save(this@GraphicsRecoveryActivity, RecoveryConfig(selected, defer.isChecked, compatible.isChecked))
                 }.getOrDefault(false)
                 status.text = if (saved) {
                     tr("Saved. Close the app, then force stop it from App info and reopen the normal app. Do not clear storage.")
@@ -98,6 +118,7 @@ class GraphicsRecoveryActivity : Activity() {
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString("backend", choices[modes.checkedRadioButtonId]?.key)
         outState.putBoolean("defer", defer.isChecked)
+        outState.putBoolean("conservative-compute", compatible.isChecked)
         super.onSaveInstanceState(outState)
     }
 }

@@ -120,7 +120,9 @@ class PhoneSurfacesReachTest {
         assertTrue(watch.contains("failure?.let { showNotice(it, warning = true) }"))
         assertTrue(watch.contains("material?.let { materialRecoveryMessage = it }"))
         assertFalse(watch.contains("listOfNotNull(failure, material)"))
-        assertTrue(viewModel.contains("materialRecoveryMessage = null\n        session = s"))
+        val start = viewModel.substringAfter("private fun start(s: CanvasSession,", "").substringBefore("\n    }", "")
+        val attach = listOf("materialRecoveryMessage = null", "invalidateGalleryListing()", "session = s")
+        assertTrue(start.lineSequence().map { it.trim() }.windowed(attach.size).contains(attach))
         assertTrue(source("CanvasInfoUi.kt").contains("materialCustodyRows(session.materialCustodyStatus())"))
     }
 

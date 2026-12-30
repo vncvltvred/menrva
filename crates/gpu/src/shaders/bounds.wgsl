@@ -87,22 +87,35 @@ fn ends_out(first: i32, last: i32) -> vec4<f32> {
     return vec4<f32>(f32(f & 255u), f32(f >> 8u), f32(l & 255u), f32(l >> 8u)) / 255.0;
 }
 
+// Search from both edges. Once the first occupied pixel is known, no pixel
+// between it and the last can change the result. A singleton is read once.
 @fragment
 fn fs_row_ends(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let y = i32(pos.x);
     let start = i32(pos.y) * STRETCH;
     let end = min(start + STRETCH, i32(textureDimensions(layer).x));
-    var first = -1;
-    var last = -1;
-    for (var x = start; x < end; x++) {
-        if (as_byte(textureLoad(layer, vec2<i32>(x, y), 0).a) > 0u) {
-            if (first < 0) {
-                first = x - start;
-            }
-            last = x - start;
+    var first = start;
+    for (; first < end; first++) {
+        // RGBA8Unorm, as in fs_rows.
+        if (textureLoad(layer, vec2<i32>(first, y), 0).a > 0.0) {
+            break;
         }
     }
-    return ends_out(first, last);
+    if (first == end) {
+        return vec4<f32>(0.0);
+    }
+    var last = end - 1;
+    for (; last > first; last--) {
+        if (textureLoad(layer, vec2<i32>(last, y), 0).a > 0.0) {
+            break;
+        }
+    }
+    return ends_out(first - start, last - start);
+}
+
+fn selected_pixel(p: vec2<i32>) -> bool {
+    let a = as_byte(textureLoad(layer, p, 0).a);
+    return a != 0u && a * as_byte(textureLoad(other, p, 0).r) >= 128u;
 }
 
 @fragment
@@ -110,18 +123,20 @@ fn fs_row_ends_masked(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f3
     let y = i32(pos.x);
     let start = i32(pos.y) * STRETCH;
     let end = min(start + STRETCH, i32(textureDimensions(layer).x));
-    var first = -1;
-    var last = -1;
-    for (var x = start; x < end; x++) {
-        let p = vec2<i32>(x, y);
-        let a = as_byte(textureLoad(layer, p, 0).a);
-        let m = as_byte(textureLoad(other, p, 0).r);
-        if (a * m >= 128u) {
-            if (first < 0) {
-                first = x - start;
-            }
-            last = x - start;
+    var first = start;
+    for (; first < end; first++) {
+        if (selected_pixel(vec2<i32>(first, y))) {
+            break;
         }
     }
-    return ends_out(first, last);
+    if (first == end) {
+        return vec4<f32>(0.0);
+    }
+    var last = end - 1;
+    for (; last > first; last--) {
+        if (selected_pixel(vec2<i32>(last, y))) {
+            break;
+        }
+    }
+    return ends_out(first - start, last - start);
 }

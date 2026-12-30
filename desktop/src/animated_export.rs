@@ -260,8 +260,8 @@ impl AnimatedExport {
                     return;
                 }
             };
-            let making = self.making.take().unwrap();
-            if !making.cancelled.load(Ordering::Relaxed)
+            if let Some(making) = self.making.take()
+                && !making.cancelled.load(Ordering::Relaxed)
                 && making.settings == self.settings()
                 && making.source.still_current(session)
             {
@@ -918,16 +918,36 @@ mod tests {
         let session = CanvasSession::new(24, 24);
         assert!(session.prepare_offscreen(), "actual native animation GPU required");
         assert!(session.set_name("Same animation".into())); // i18n: literal — fixture title
+        // A new artwork already has one empty frame. Unlike insert_image, insert_frame
+        // adds a layer even when the initial layer is empty.
+        let initial = session.animation_frames();
+        assert_eq!(initial.len(), 1);
+        let empty = initial[0];
+        let mut inserted = Vec::new();
         for color in [[255, 0, 0, 255], [0, 0, 255, 255]] {
-            session
-                .insert_frame(menrva_core::ThumbnailImage { width: 24, height: 24, rgba: color.repeat(24 * 24) }, false)
-                .unwrap();
+            inserted.push(
+                session
+                    .insert_frame(
+                        menrva_core::ThumbnailImage { width: 24, height: 24, rgba: color.repeat(24 * 24) },
+                        false,
+                    )
+                    .unwrap(),
+            );
         }
+        assert_ne!(inserted[0], inserted[1]);
+        assert!(!inserted.contains(&empty));
+        assert_eq!(session.animation_frames(), [empty, inserted[0], inserted[1]]);
+        let blank = session.animation_frame(0, true, 0).unwrap();
+        assert_eq!((blank.width, blank.height), (24, 24));
+        assert_eq!(blank.rgba.len(), 24 * 24 * 4);
+        assert!(blank.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 0));
+        assert!(session.delete_layer(empty));
+        assert_eq!(session.animation_frames(), inserted);
         assert_eq!(session.animation_frame_count(), 2);
         let ordinary_frames: Vec<Vec<u8>> =
             (0..2).map(|i| session.animation_frame(i, false, 0).unwrap().rgba).collect();
-        assert!(ordinary_frames[0].chunks_exact(4).all(|p| p == [255, 0, 0, 255]));
-        assert!(ordinary_frames[1].chunks_exact(4).all(|p| p == [0, 0, 255, 255]));
+        assert!(ordinary_frames[0].as_chunks::<4>().0.iter().all(|p| *p == [255, 0, 0, 255]));
+        assert!(ordinary_frames[1].as_chunks::<4>().0.iter().all(|p| *p == [0, 0, 255, 255]));
 
         let source = AnimationSource::capture(&session);
         let other = CanvasSession::new(24, 24);

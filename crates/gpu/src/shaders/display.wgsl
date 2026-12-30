@@ -303,23 +303,27 @@ fn smaller_row(middle: vec2<f32>, size: vec2<f32>, x: Pairs, at: f32) -> vec4<f3
     return a + textureSampleLevel(smaller, smp, (vec2<f32>(x.at.y, at) + middle) / size, 0.0) * x.weight.y;
 }
 
-// A copy's pixel (at `pos`, drawn into it) as the average of the n by n composite pixels it
-// covers (du.m0.x, even; du.m0.y half of it), those past the composite's sides taken as the ones
-// at its sides, as the display reads them. Read two by two: a tap where four pixels meet takes
-// their average.
+// A copy's pixel (at pos, drawn into it) as the average of the n by n composite pixels it
+// covers (du.m0.x, even), those past the composite's sides taken as the ones at its sides.
+// Sum the actual encoded RGBA8 texels, without a sampler's possible intermediate rounding
+// of the two filtering axes. Round once, ties to even, so half-byte means do not systematically
+// brighten a copy. COPIES_MOST is 10: at most 1024^2 * 255 fits in each u32 lane.
 @fragment
 fn fs_reduce(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let taps = max(i32(du.m0.y), 1);
-    let size = vec2<f32>(textureDimensions(composite));
-    let first = floor(pos.xy) * du.m0.x + vec2<f32>(1.0);
-    var sum = vec4<f32>(0.0);
-    for (var j = 0; j < taps; j++) {
-        for (var i = 0; i < taps; i++) {
-            let at = first + vec2<f32>(f32(i), f32(j)) * 2.0;
-            sum += textureSampleLevel(composite, smp, at / size, 0.0);
+    let n = max(i32(du.m0.x), 2);
+    let edge = vec2<i32>(textureDimensions(composite)) - vec2<i32>(1);
+    let first = vec2<i32>(pos.xy) * n;
+    var sum = vec4<u32>(0u);
+    for (var j = 0; j < n; j++) {
+        for (var i = 0; i < n; i++) {
+            let at = min(first + vec2<i32>(i, j), edge);
+            sum += vec4<u32>(round(textureLoad(composite, at, 0) * 255.0));
         }
     }
-    return sum / f32(taps * taps);
+    let count = vec4<u32>(u32(n * n));
+    let quotient = sum / count;
+    let rounded = (sum + (count - vec4<u32>(1u)) / vec4<u32>(2u) + (quotient & vec4<u32>(1u))) / count;
+    return vec4<f32>(rounded) / 255.0;
 }
 
 // ---- the canvas kept as the screen shows it (see `kept_view.rs`) ------------------------------
@@ -369,6 +373,15 @@ fn fs_border(i: Out) -> @location(0) vec4<f32> {
 fn study_neutral_y(v: f32) -> f32 {
     return v * (1.1914 + v * (-0.22533 + v * (0.23352 + v * (-0.020484 + v * 0.00081939)))) / 100.0;
 }
+// One guarded bisection step; the maximum four steps are written out so display
+// specialization never retains a dynamic fragment loop.
+fn study_neutral_step(y: f32, n: u32, bounds: vec2<u32>) -> vec2<u32> {
+    if (bounds.x >= bounds.y) { return bounds; }
+    let mid = (bounds.x + bounds.y) / 2u;
+    let boundary = study_neutral_y(10.0 * (f32(mid) + 0.5) / f32(n - 1u));
+    if (y >= boundary) { return vec2<u32>(mid + 1u, bounds.y); }
+    return vec2<u32>(bounds.x, mid);
+}
 fn studied(rgb: vec3<f32>, mode: u32) -> vec3<f32> {
     if (mode == 0u || mode > 9u) { return rgb; }
     let lin = srgb_to_linear(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)));
@@ -376,15 +389,12 @@ fn studied(rgb: vec3<f32>, mode: u32) -> vec3<f32> {
     if (mode <= 3u) {
         let n = select(select(11u, 5u, mode == 2u), 3u, mode == 1u);
         let y = dot(lin, vec3<f32>(0.2126390058715104, 0.7151686787677560, 0.0721923153607337));
-        var lo = 0u;
-        var hi = n - 1u;
-        for (var i = 0u; i < 4u; i++) {
-            if (lo >= hi) { break; }
-            let mid = (lo + hi) / 2u;
-            let boundary = study_neutral_y(10.0 * (f32(mid) + 0.5) / f32(n - 1u));
-            if (y >= boundary) { lo = mid + 1u; } else { hi = mid; }
-        }
-        changed = vec3<f32>(study_neutral_y(10.0 * f32(lo) / f32(n - 1u)));
+        var bounds = vec2<u32>(0u, n - 1u);
+        bounds = study_neutral_step(y, n, bounds);
+        bounds = study_neutral_step(y, n, bounds);
+        bounds = study_neutral_step(y, n, bounds);
+        bounds = study_neutral_step(y, n, bounds);
+        changed = vec3<f32>(study_neutral_y(10.0 * f32(bounds.x) / f32(n - 1u)));
     } else {
         // Machado et al. (2009) tabulated 0.5 and 1.0 linear-sRGB
         // matrices. Tritan anomaly is not complete S-cone loss.

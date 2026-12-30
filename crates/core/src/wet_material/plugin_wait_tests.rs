@@ -84,7 +84,8 @@ fn pending(s: &CanvasSession) -> PendingProof {
         view: p.view,
     }
 }
-fn queue(s: &CanvasSession) -> (Vec<[u64; 7]>, Option<Vec<[u64; 7]>>, usize) {
+type QueueSnapshot = (Vec<[u64; 7]>, Option<Vec<[u64; 7]>>, usize);
+fn queue(s: &CanvasSession) -> QueueSnapshot {
     let bits = |p: &PenSample| {
         [
             u64::from(p.x.to_bits()),

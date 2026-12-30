@@ -583,6 +583,7 @@ mod tests {
         let uptake_before = panel.uptake.evidence();
         let rheology_before = panel.thixotropy.evidence();
         let channel_before = panel.channel_energy.evidence();
+        assert!(channel_before.is_some());
         let population_before = panel.flocculation.evidence().clone();
         let counterflow_before = panel.counterflow.evidence();
         let contact_line_before = panel.contact_line.evidence();
@@ -595,6 +596,7 @@ mod tests {
         let harmonic_leveling_before = panel.harmonic_leveling.evidence();
         let hygroelastic_before = panel.hygroelastic.evidence();
         let curvature_before = panel.curvature.evidence();
+        assert!(curvature_before.is_some());
         let marangoni_before = panel.marangoni.evidence();
         let shrinkage_before = panel.shrinkage.evidence();
         let specimen_before = panel.specimen_bending.evidence();

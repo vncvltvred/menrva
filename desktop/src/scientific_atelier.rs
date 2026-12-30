@@ -138,10 +138,12 @@ fn equal_cuts(n: u32) -> Vec<f32> {
 /// not multiplication by a rounded reciprocal.
 const fn equal_cuts_array<const N: usize>() -> [f32; N] {
     let mut cuts = [0.; N];
+    let mut remaining = cuts.as_mut_slice();
     let mut i = 0;
-    while i < N {
-        cuts[i] = (i + 1) as f32 / (N + 1) as f32;
+    while let Some((cut, rest)) = remaining.split_first_mut() {
+        *cut = (i + 1) as f32 / (N + 1) as f32;
         i += 1;
+        remaining = rest;
     }
     cuts
 }
@@ -253,10 +255,11 @@ fn compute_with_full<const REUSE: bool>(
     // report already owns the exact base summary for this same rectangle.
     // A failed full report is not an answer for a potentially valid subset.
     let summary = |r: RegionBox| {
-        if REUSE && r == whole {
-            if let Ok(report) = &full {
-                return Ok(analysis::RegionSummary { included: report.included, contrasts: report.contrasts });
-            }
+        if REUSE
+            && r == whole
+            && let Ok(report) = &full
+        {
+            return Ok(analysis::RegionSummary { included: report.included, contrasts: report.contrasts });
         }
         #[cfg(test)]
         REGION_SUMMARY_ADMISSIONS.with(|probe| {
@@ -662,10 +665,10 @@ impl Atelier {
         // occurs unless the exact source actually changed or Refresh is used.
         if self.last_probe.elapsed() >= Duration::from_millis(250) {
             self.last_probe = Instant::now();
-            if let Some(snapshot) = &self.snapshot {
-                if session.scientific_stamp(self.source).ok().as_ref() != Some(&snapshot.stamp) {
-                    self.queue(true);
-                }
+            if let Some(snapshot) = &self.snapshot
+                && session.scientific_stamp(self.source).ok().as_ref() != Some(&snapshot.stamp)
+            {
+                self.queue(true);
             }
         }
         if self.queued && Instant::now() >= self.next_try && self.tab.uses_snapshot() {
@@ -927,7 +930,9 @@ impl Atelier {
         }
         ui.horizontal_wrapped(|ui| {
             ui.label(tr("Linear-Y intervals (not Munsell value)"));
-            for (_slot, (n, fixed)) in INTERVAL_PRESETS.into_iter().enumerate() {
+            #[cfg(test)]
+            let mut slots = 0..INTERVAL_PRESETS.len();
+            for (n, fixed) in INTERVAL_PRESETS {
                 let cuts = if BORROWED {
                     std::borrow::Cow::Borrowed(fixed)
                 } else {
@@ -944,7 +949,7 @@ impl Atelier {
                 #[cfg(test)]
                 PRESET_WORK.with(|probe| {
                     if let Some(mut work) = probe.get() {
-                        work.controls[_slot] = Some((response.id, response.rect));
+                        work.controls[slots.next().unwrap()] = Some((response.id, response.rect));
                         if BORROWED && response.clicked() {
                             work.vectors += 1;
                         }
@@ -961,11 +966,11 @@ impl Atelier {
             ui.label(tr("Custom internal cuts"));
             ui.add(egui::TextEdit::singleline(&mut self.custom).desired_width(190.).char_limit(160));
             let cuts = custom_cuts(&self.custom);
-            if ui.add_enabled(cuts.is_some(), egui::Button::new(tr("Apply cuts"))).clicked() {
-                if let Some(cuts) = cuts {
-                    self.config.cuts = cuts;
-                    self.queue(false);
-                }
+            if ui.add_enabled(cuts.is_some(), egui::Button::new(tr("Apply cuts"))).clicked()
+                && let Some(cuts) = cuts
+            {
+                self.config.cuts = cuts;
+                self.queue(false);
             }
         });
     }
@@ -1100,10 +1105,10 @@ impl Atelier {
         };
         mark(ui.painter(), a, "A", Color32::from_rgb(248, 190, 93));
         mark(ui.painter(), b, "B", Color32::from_rgb(108, 218, 242));
-        if response.drag_started() {
-            if let Some(pos) = response.interact_pointer_pos() {
-                self.drag = Some(Drag { start: pos, end: pos });
-            }
+        if response.drag_started()
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            self.drag = Some(Drag { start: pos, end: pos });
         }
         if let Some(drag) = &mut self.drag {
             if let Some(pos) = response.interact_pointer_pos() {
@@ -1278,7 +1283,7 @@ fn picture(ui: &mut Ui, t: &TextureHandle, max_w: f32, max_h: f32, sense: Sense)
     (rect, response)
 }
 fn histogram(ui: &mut Ui, weights: &[u64; 256]) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width().min(700.).max(1.), 100.), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width().clamp(1., 700.), 100.), Sense::hover());
     let max = weights.iter().copied().max().unwrap_or(0).max(1) as f32;
     let ink = ui.visuals().text_color();
     for (i, &weight) in weights.iter().enumerate() {
@@ -1458,7 +1463,7 @@ mod tests {
         // path without requiring GPU capture. This copy is not an export receipt.
         let mut premult = source.clone();
         premult.encoding = Encoding::SrgbPremultipliedRgba8;
-        for p in premult.pixels.rgba.chunks_exact_mut(4) {
+        for p in premult.pixels.rgba.as_chunks_mut::<4>().0 {
             let alpha = p[3] as u16;
             for code in &mut p[..3] {
                 *code = ((u16::from(*code) * alpha + 127) / 255) as u8;
@@ -1543,15 +1548,66 @@ mod tests {
             .map(TextureHandle::id)
             .collect()
     }
+    // A painter-free fixture owns the actual upload/free commands alongside the
+    // shapes. Retain each ordered update, including the atlas and non-study textures.
+    #[derive(PartialEq)]
+    struct TextureReceipt {
+        set: std::collections::HashMap<egui::TextureId, Vec<egui::epaint::ImageDelta>>,
+        free: std::collections::HashSet<egui::TextureId>,
+    }
+
+    impl std::fmt::Debug for TextureReceipt {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("TextureReceipt").field("uploads", &self.set.len()).field("free", &self.free).finish()
+        }
+    }
+
+    struct ObservedFrame {
+        output: egui::FullOutput,
+        textures_delta: TextureReceipt,
+    }
+
+    impl std::ops::Deref for ObservedFrame {
+        type Target = egui::FullOutput;
+
+        fn deref(&self) -> &Self::Target {
+            &self.output
+        }
+    }
+
+    impl ObservedFrame {
+        fn take(mut output: egui::FullOutput) -> Self {
+            let set = std::mem::take(&mut output.textures_delta.set)
+                .into_iter()
+                .map(|(id, updates)| (id, updates.into_iter().collect()))
+                .collect();
+            let free = std::mem::take(&mut output.textures_delta.free).into_iter().collect();
+            assert!(output.textures_delta.is_empty());
+            let textures_delta = TextureReceipt { set, free };
+            assert!(textures_delta.set.values().all(|updates| !updates.is_empty()));
+            assert!(!textures_delta.free.contains(&egui::TextureId::default()));
+            Self { output, textures_delta }
+        }
+
+        fn initial_atlas(&self) {
+            let updates = &self.textures_delta.set[&egui::TextureId::default()];
+            let first = &updates[0];
+            assert!(first.is_whole());
+            let egui::ImageData::Color(image) = &first.image;
+            assert_eq!(image.pixels.first(), Some(&egui::Color32::WHITE));
+        }
+    }
+
     fn atelier_read_frame(
         ctx: &Context,
         a: &mut Atelier,
         session: &Arc<CanvasSession>,
         events: Vec<egui::Event>,
         time: &mut f64,
-    ) -> egui::FullOutput {
+    ) -> ObservedFrame {
+        let first = *time == 0.;
         *time += 1. / 60.;
-        ctx.run_ui(
+        let out = ObservedFrame::take(ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400., 1800.))),
                 time: Some(*time),
@@ -1561,14 +1617,18 @@ mod tests {
             |ui| {
                 assert!(!a.show(ui.ctx(), session, None));
             },
-        )
+        ));
+        if first {
+            out.initial_atlas();
+        }
+        out
     }
     fn atelier_wait(
         ctx: &Context,
         a: &mut Atelier,
         session: &Arc<CanvasSession>,
         time: &mut f64,
-        mut seen: impl FnMut(&egui::TexturesDelta),
+        mut seen: impl FnMut(&TextureReceipt),
     ) {
         let start = Instant::now();
         loop {
@@ -1672,11 +1732,11 @@ mod tests {
         assert_eq!(former.data.compare.map(bits), now.work.data.compare.map(bits));
         let fresh_ctx = Context::default();
         let mut fresh = None;
-        let delta = fresh_ctx
-            .run_ui(egui::RawInput::default(), |ui| {
-                fresh = Some(Textures::of(ui.ctx(), &former));
-            })
-            .textures_delta;
+        let frame = ObservedFrame::take(fresh_ctx.run_ui(egui::RawInput::default(), |ui| {
+            fresh = Some(Textures::of(ui.ctx(), &former));
+        }));
+        frame.initial_atlas();
+        let delta = &frame.textures_delta;
         let fresh = fresh.unwrap();
         let fresh = Ready { work: former, textures: fresh };
         for (id, initial) in atelier_texture_ids(&fresh).iter().zip(&images) {
@@ -1850,7 +1910,7 @@ mod tests {
             let ids = match tab {
                 Tab::Ground => a.ground.fixture_texture_ids(),
                 Tab::Structure => a.structure.fixture_texture_ids(),
-                _ => unreachable!(),
+                _ => panic!("not a source-owned scientific child"),
             };
             if !ids.is_empty() {
                 return ids;
@@ -2146,7 +2206,7 @@ mod tests {
         }
         let draw = |ctx: &Context, a: &mut Atelier, owned: bool, time, width, events| {
             PRESET_WORK.with(|probe| probe.set(Some(PresetWork::default())));
-            let output = ctx.run_ui(
+            let output = ObservedFrame::take(ctx.run_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 400.))),
                     time: Some(time),
@@ -2160,7 +2220,7 @@ mod tests {
                         a.settings(ui);
                     }
                 },
-            );
+            ));
             let count = PRESET_WORK.with(|probe| probe.replace(None)).unwrap();
             (output, count)
         };
@@ -2169,6 +2229,11 @@ mod tests {
             time += 1. / 60.;
             let (a, wa) = draw(&old_ctx, old, true, time, width, events.clone());
             let (b, wb) = draw(&new_ctx, new, false, time, width, events);
+            if time == 1. / 60. {
+                a.initial_atlas();
+                b.initial_atlas();
+            }
+            assert_eq!(a.textures_delta, b.textures_delta);
             assert_eq!(wa.controls, wb.controls);
             assert_eq!(
                 a.shapes, b.shapes,
@@ -2436,18 +2501,19 @@ mod tests {
         invalid.levels[0].coverage.truncate(3);
         let compare = |r: &Report, calls: [usize; 2]| {
             let level = r.levels.first().unwrap();
-            let output: [(egui::FullOutput, egui::TextureId, usize, TextureHandle); 2] = std::array::from_fn(|i| {
+            let output: [(ObservedFrame, egui::TextureId, usize, TextureHandle); 2] = std::array::from_fn(|i| {
                 let ctx = Context::default();
                 ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(1).unwrap());
                 let mut texture = None;
                 BAND_GRAY_ENCODINGS.with(|n| n.set(0));
-                let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let out = ObservedFrame::take(ctx.run_ui(egui::RawInput::default(), |ui| {
                     texture = Some(if i == 0 {
                         band_texture_uncached(ui.ctx(), level, r)
                     } else {
                         band_texture(ui.ctx(), level, r)
                     });
-                });
+                }));
+                out.initial_atlas();
                 let texture = texture.unwrap();
                 (out, texture.id(), BAND_GRAY_ENCODINGS.with(std::cell::Cell::get), texture)
             });

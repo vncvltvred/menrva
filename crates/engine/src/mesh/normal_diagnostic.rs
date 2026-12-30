@@ -129,7 +129,7 @@ pub fn analyze(side: u32, rgba: &[u8]) -> Result<Report, Error> {
     for y in 0..angular_side {
         let row = centre(y, angular_side, side) * side as usize;
         for x in 0..angular_side {
-            let p = &pixels[row + centre(x, angular_side, side)];
+            let p = pixels.get(row + centre(x, angular_side, side)).ok_or(Error::ByteLength)?;
             if zero_direction(p) {
                 angular_zero_samples += 1;
                 continue;
@@ -145,13 +145,14 @@ pub fn analyze(side: u32, rgba: &[u8]) -> Result<Report, Error> {
             length_min = length_min.min(decoded_length);
             length_max = length_max.max(decoded_length);
             length_sum += decoded_length;
-            tilt_histogram[((tilt / 15.0) as usize).min(TILT_BINS - 1)] += 1;
+            let tilt_bin = ((tilt / 15.0) as usize).min(TILT_BINS - 1);
+            *tilt_histogram.get_mut(tilt_bin).ok_or(Error::Dimensions)? += 1;
             if tangent / length < pole {
                 azimuth_indeterminate += 1;
             } else {
                 let azimuth = y.atan2(x).to_degrees().rem_euclid(360.0);
                 let bin = ((azimuth + 22.5) / 45.0) as usize % AZIMUTH_BINS;
-                azimuth_histogram[bin] += 1;
+                *azimuth_histogram.get_mut(bin).ok_or(Error::Dimensions)? += 1;
             }
             for (sum, numerator) in sum_unit.iter_mut().zip([x, y, z]) {
                 *sum += numerator / length;

@@ -118,11 +118,18 @@ impl Shown {
         let mut halfway = Vec::new();
         for i in 1..60 {
             self.s.stroke_add(vec![at(i)]);
+            let advance = (i == 30).then(|| {
+                let st = self.s.shared.lock();
+                assert!(!self.s.shared.input_waiting());
+                let screen = &st.scene.as_ref().unwrap().screen.as_ref().unwrap().1;
+                screen.stroke_stamps_queued().then(|| (screen.id(), screen.composites()))
+            });
             if i % 5 == 0 {
                 self.frame();
             }
-            if i == 30 {
+            if let Some(advance) = advance {
                 self.frame();
+                super::settle_model_preview_for_test(&self.s, &self.gpu, advance);
                 halfway = self.textures();
                 if turned {
                     self.turn(0.5);
@@ -384,7 +391,7 @@ fn actual_model_flat_uv_refuses_oil_stores_but_keeps_ordinary_paint() {
     s.stroke_end(vec![sample(208., 150., 116.)]);
     let painted = actual();
     assert_ne!(painted.0, before.0);
-    assert!(painted.0.chunks_exact(4).any(|p| p[3] > 0));
+    assert!(painted.0.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
     assert!(painted.1 > before.1);
     assert_eq!(gpu.errors(), 0);
     eprintln!("MODEL OIL ADMISSION NATIVE EXECUTED: real shown and flat model refusal, ordinary UV paint intact");
@@ -521,7 +528,7 @@ fn actual_model_albedo_scientific_texture_owner_and_view_independence() {
     assert_eq!(a.encoding, Encoding::SrgbPremultipliedRgba8);
     assert_eq!(a.source_dimensions, [64, 64]);
     assert_eq!(a.pixels.rgba, shown.textures().first().unwrap().clone());
-    assert!(a.pixels.rgba.chunks_exact(4).all(|p| p == [180, 31, 57, 255]));
+    assert!(a.pixels.rgba.as_chunks::<4>().0.iter().all(|p| *p == [180, 31, 57, 255]));
     assert_eq!(s.edits(), before);
     assert_eq!(s.profile(), profile);
     assert_eq!(s.color(), colour);
@@ -547,7 +554,7 @@ fn actual_model_albedo_scientific_texture_owner_and_view_independence() {
     let b = capture();
     assert_eq!(b.stamp.model_texture_set(), Some(1));
     assert_ne!(a.stamp, b.stamp);
-    assert!(b.pixels.rgba.chunks_exact(4).all(|p| p == [17, 93, 201, 255]));
+    assert!(b.pixels.rgba.as_chunks::<4>().0.iter().all(|p| *p == [17, 93, 201, 255]));
     assert_eq!(b.pixels.rgba, shown.textures().first().unwrap().clone());
     // Actual ordinary projected pen reaches the selected set, not invented UVs.
     // Find a real point belonging to its visible mesh through the native hit owner.
@@ -677,17 +684,40 @@ fn painting_a_model_draws_only_what_changed_of_its_textures() {
         shown.s.stroke_begin(PointerKind::Stylus, vec![sample(300.0, 400.0, 0.0)]);
         shown.frame();
         let before = shown.texels_drawn();
+        let mut advance = None;
         for i in 1..=20 {
             shown.s.stroke_add(vec![sample(300.0 + 12.0 * i as f32, 400.0, 16.0 * f64::from(i))]);
+            if i == 20 {
+                let st = shown.s.shared.lock();
+                assert!(!shown.s.shared.input_waiting());
+                let screen = &st.scene.as_ref().unwrap().screen.as_ref().unwrap().1;
+                advance = screen.stroke_stamps_queued().then(|| (screen.id(), screen.composites()));
+            }
             shown.frame();
         }
-        let moving = (shown.texels_drawn() - before) / 20;
+        let moved = shown.texels_drawn();
+        let moving = (moved - before) / 20;
+        // A frame can still owe a previous Color or material projection. Finish
+        // the last input at its actual landing, then show and prove its albedo.
+        super::settle_model_preview_for_test(&shown.s, &shown.gpu, advance);
         shown.frame();
+        {
+            let mut st = shown.s.shared.lock();
+            let canvas = st.canvas.as_deref().unwrap();
+            assert!(canvas.waiting_to_composite().is_empty());
+            let active = super::ModelCompositeBinding::of(canvas, true);
+            let scene = st.scene.as_mut().unwrap();
+            scene.resolve_albedo_frame(&shown.gpu, true);
+            assert!(scene.albedo_proved());
+            assert_eq!(scene.composites_shown.get(scene.current).and_then(|row| row[0]), Some(active));
+        }
         let before = shown.texels_drawn();
         for _ in 0..5 {
             shown.frame();
         }
-        let still = (shown.texels_drawn() - before) / 5;
+        // Assert the full delta. Averaging first would hide one to four texels.
+        let still = shown.texels_drawn() - before;
+        eprintln!("texels completing the preview and its display frame: {}", before - moved);
         shown.s.stroke_end(vec![sample(540.0, 400.0, 400.0)]);
         shown.frame();
         (moving, still)
@@ -698,9 +728,9 @@ fn painting_a_model_draws_only_what_changed_of_its_textures() {
     eprintln!(
         "texels drawn a frame: {:.2} M moving, {:.2} M still; before {:.1} M, {:.1} M",
         now.0 as f64 / 1e6,
-        now.1 as f64 / 1e6,
+        now.1 as f64 / 5e6,
         before.0 as f64 / 1e6,
-        before.1 as f64 / 1e6
+        before.1 as f64 / 5e6
     );
     assert!(now.0 > 0 && now.0 * 10 < before.0, "{now:?} {before:?}");
     assert_eq!(now.1, 0);

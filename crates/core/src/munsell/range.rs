@@ -35,12 +35,12 @@ impl Key {
     pub fn valid(self) -> bool {
         self.min_value <= self.max_value
             && self.max_value <= 100
-            && self.min_value % 10 == 0
-            && self.max_value % 10 == 0
+            && self.min_value.is_multiple_of(10)
+            && self.max_value.is_multiple_of(10)
             && self.min_chroma <= self.max_chroma
             && self.max_chroma <= MAX_CHROMA
-            && self.min_chroma % 2 == 0
-            && self.max_chroma % 2 == 0
+            && self.min_chroma.is_multiple_of(2)
+            && self.max_chroma.is_multiple_of(2)
             && self.hue_radius <= 20
             && self.hue_center.map_or(self.hue_radius == 20, |h| h < 40)
     }

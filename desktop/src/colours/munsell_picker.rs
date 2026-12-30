@@ -237,9 +237,7 @@ impl MunsellPicker {
     }
 
     fn keyboard(&mut self, ui: &Ui, grid: Id) -> Option<u32> {
-        let Some(index) = self.candidate else {
-            return None;
-        };
+        let index = self.candidate?;
         if !ui.memory(|m| m.has_focus(grid.with(index))) {
             return None;
         }
@@ -780,8 +778,7 @@ mod tests {
             (Context::default(), crate::look::Look::default(), crate::colour_drop::ColourDrop::default());
         crate::look::install_fonts(&ctx);
         let session = CanvasSession::new(64, 64);
-        let mut colours = Colours::default();
-        colours.mode = Mode::Munsell;
+        let mut colours = Colours { mode: Mode::Munsell, ..Colours::default() };
         let neutral = menrva_core::munsell::lookup_notation("N 5/").unwrap();
         let shared = chips()[neutral].rgb;
         let layer = session.layers().iter().find(|l| l.current && l.kind == menrva_core::LayerType::Paint).unwrap().id;
@@ -973,9 +970,13 @@ mod tests {
         // IDs; closing/reopening did not resurrect the old stages.
         colours.floating = Some(pos2(250., 150.));
         colours.panel_shown(false);
+        // This test observes the floating widget's interaction, not painting.
+        // Keep any real backend texture commands from each frame; the
+        // already-warmed font atlas need not emit an update on every frame.
+        let mut floating_textures = Vec::new();
         let mut floating = |c: &mut Colours| {
             step += 1;
-            ctx.run_ui(
+            let mut output = ctx.run_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 850.))),
                     time: Some(f64::from(step) / 60.),
@@ -984,7 +985,13 @@ mod tests {
                 |ui| {
                     let _ = c.show_floating(ui.ctx(), &mut look, &session, &mut Vec::new());
                 },
-            )
+            );
+            floating_textures.push((
+                std::mem::take(&mut output.textures_delta.set),
+                std::mem::take(&mut output.textures_delta.free),
+            ));
+            assert!(output.textures_delta.is_empty());
+            output
         };
         let _ = floating(&mut colours);
         let _ = floating(&mut colours);
@@ -999,6 +1006,7 @@ mod tests {
         assert!(!colours.munsell.study.open);
         assert_eq!(session.info().opacity, opacity);
         assert_eq!(colours.palettes.list(), palette);
+        assert_eq!(floating_textures.len(), 3, "every floating frame's texture commands observed");
         eprintln!("NATIVE MUNSELL MASK BRUSH BACKGROUND OWNER STAGES, REAL DOCKED AND FLOATING FOCUS CUSTODY EXECUTED");
     }
 
@@ -1012,8 +1020,7 @@ mod tests {
         let second = CanvasSession::new(64, 64);
         assert!(first.set_new_profile(Profile::Srgb.name().to_owned()));
         assert!(second.set_new_profile(Profile::DisplayP3.name().to_owned()));
-        let mut colours = Colours::default();
-        colours.mode = Mode::Munsell;
+        let mut colours = Colours { mode: Mode::Munsell, ..Colours::default() };
         let neutral = menrva_core::munsell::lookup_notation("N 5/").unwrap();
         let shared = chips()[neutral].rgb;
         colours.set_rgb(&first, shared);

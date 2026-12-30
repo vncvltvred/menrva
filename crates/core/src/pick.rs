@@ -6,6 +6,44 @@ use menrva_gpu::{Readback, Target, start_reading, wgpu};
 
 use crate::CanvasSession;
 
+/// Software Vulkan can hold even a single native submit behind a large earlier
+/// batch. The queue's submission-count throttle alone cannot see that delay.
+/// Keep the actual canvas and device that the read was about to use.
+pub(crate) struct SoftwareRead {
+    gpu: menrva_gpu::Gpu,
+    canvas: u64,
+}
+
+impl SoftwareRead {
+    pub(crate) fn capture(st: &crate::State) -> Option<Self> {
+        let canvas = st.canvas.as_ref()?.id();
+        let gpu = st.gpu.as_ref()?;
+        let info = gpu.adapter.get_info();
+        (info.backend == wgpu::Backend::Vulkan && info.device_type == wgpu::DeviceType::Cpu)
+            .then(|| Self { gpu: gpu.clone(), canvas })
+    }
+
+    pub(crate) fn still(&self, st: &crate::State) -> bool {
+        st.canvas.as_ref().is_some_and(|canvas| canvas.id() == self.canvas)
+            && st.gpu.as_ref().is_some_and(|gpu| gpu.same_device(&self.gpu) && !gpu.is_lost())
+    }
+
+    /// Outside State, give just the work already sent a head start. New frames
+    /// cannot extend this prefix. On timeout the original read still has to
+    /// submit, map and validate its own pixels.
+    pub(crate) fn wait(&self) {
+        let gpu = &self.gpu;
+        if gpu.idle() {
+            return;
+        }
+        let until = std::time::Instant::now() + crate::GPU_BEHIND_MOST;
+        let sent = gpu.sent();
+        while !gpu.is_lost() && std::time::Instant::now() < until && !gpu.finished(&sent) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+}
+
 /// What the eyedropper sees.
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct Pick {
@@ -90,7 +128,13 @@ impl CanvasSession {
         // the canvas let go: the GPU finishes the frames' work first (a weak GPU's, a large share of
         // a second), and touches and frames would wait on the canvas all that while; so is the GPU's
         // backlog that the read's own submissions would wait for in its hold, first
-        let queue = self.shared.lock().gpu.as_ref().map(|gpu| gpu.queue.clone());
+        let (queue, software) = {
+            let st = self.shared.lock();
+            (st.gpu.as_ref().map(|gpu| gpu.queue.clone()), SoftwareRead::capture(&st))
+        };
+        if let Some(source) = &software {
+            source.wait();
+        }
         if let Some(queue) = queue {
             queue.catch_up();
         }
@@ -100,6 +144,9 @@ impl CanvasSession {
         let (window, colour, unpremultiply, from_picture, layer_window) = {
             let mut guard = self.shared.lock();
             let st = &mut *guard;
+            if software.as_ref().is_some_and(|source| !source.still(st)) {
+                return None;
+            }
             if st.scene_shown() {
                 return st.scene_pick(x, y, side);
             }

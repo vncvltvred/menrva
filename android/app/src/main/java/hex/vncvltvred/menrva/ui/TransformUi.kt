@@ -58,6 +58,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.drawscope.rotateRad
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.nativePaint
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
@@ -507,7 +508,7 @@ internal fun MenuPopover(arrowX: Dp, left: Dp, bottom: Dp, width: Dp = MenuWidth
                     drawIntoCanvas { canvas ->
                         val shadow = Paint().apply {
                             color = Pc.PopoverShadow
-                            asFrameworkPaint().maskFilter = BlurMaskFilter(Pc.PopoverShadowRadius.toPx(), BlurMaskFilter.Blur.NORMAL)
+                            nativePaint.maskFilter = BlurMaskFilter(Pc.PopoverShadowRadius.toPx(), BlurMaskFilter.Blur.NORMAL)
                         }
                         canvas.drawPath(outline, shadow)
                     }

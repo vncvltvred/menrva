@@ -574,6 +574,23 @@ class MiniViewModel(app: Application) : AndroidViewModel(app) {
     var cursor by mutableStateOf<BrushCursorAt?>(null)
         private set
 
+    // The picker and its tab outlive a rotation, like a palette name being typed in it.
+    internal var backgroundPick by mutableStateOf<BackgroundPick?>(null)
+        private set
+
+    internal fun pickBackground(s: CanvasSession) {
+        if (session !== s || panel != Panel.Layers || backgroundPick != null) return
+        val bg = s.background()
+        backgroundPick = BackgroundPick(s, rgbOf(listOf(bg.r, bg.g, bg.b)))
+    }
+
+    internal fun endBackgroundPick(pick: BackgroundPick) {
+        if (backgroundPick !== pick) return
+        backgroundPick = null
+        if (pick.tab == ColourTab.Palettes) palettes.finishActiveRename()
+        if (pick.finish(session)) changed()
+    }
+
     /** The panel open over the canvas, if any. Edits close on actual transitions, not view disposal. */
     private var shownPanel by mutableStateOf<Panel?>(null)
     var panel: Panel?
@@ -582,6 +599,7 @@ class MiniViewModel(app: Application) : AndroidViewModel(app) {
             val closesStudio = shownPanel == Panel.Studio && value != Panel.Studio
             val closesPaletteRename = shownPanel == Panel.Colours && value != Panel.Colours
             if (closesPaletteRename) palettes.finishActiveRename()
+            if (value != Panel.Layers) backgroundPick?.let(::endBackgroundPick)
             shownPanel = value
             if (closesStudio) studioVisits.current(session)?.let {
                 if (finishStudioVisit(it, StudioExit.PanelClose)) libraryChanged()
@@ -805,6 +823,49 @@ class MiniViewModel(app: Application) : AndroidViewModel(app) {
         gallerySwipeOwner.dispatch(shown) {
             alert = null
             choice()
+        }
+    }
+
+    private val dropPrefs = app.getSharedPreferences("transform", android.content.Context.MODE_PRIVATE)
+    internal fun dropThreshold() = dropPrefs.getFloat("dropThreshold", 0.5f).takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0.5f
+
+    private var dropJob: Job? = null
+    internal var pouring by mutableStateOf(false)
+        private set
+
+    internal fun canDrop(s: CanvasSession): Boolean =
+        session === s && screen is MiniScreen.Canvas && inFront && !busy && !leaving && !pouring &&
+            !canvasTouching() && !text.editing && !guideEditing && !replaying && crop == null &&
+            !shapeEditing && transformBox == null && playingPlace == null && !copyPasteOpen && !quick.open &&
+            menu == null && alert == null && notice == null && !canvasInfoOpen && !frameOptionsOpen &&
+            !animationSettingsOpen && plugins.panel == null && plugins.drawnPanel == null && plugins.webPanel == null &&
+            texturesFor == null && colourFor == null && !delaysOpen && !brushScalingOpen && !pluginBrowse.windowOpen &&
+            picking == null && exports.progress == null && exports.pdfFor == null && exports.animated == null &&
+            (panel == null || closesAtCanvasTouch(panel))
+
+    /** A lift, never a cancellation. Keep the drop and wait for any plugin before another edit or save. */
+    internal fun dropColour(s: CanvasSession, at: Offset, rgb: Int, threshold: Float) {
+        if (!canDrop(s) || panel != null) return
+        s.whyUnpainted()?.let { say(tr("ColorDrop"), dropBlocked(it)); return }
+        if (s.layers().any { it.current && it.text }) return askRasterize()
+        pouring = true
+        dropJob = viewModelScope.launch {
+            try {
+                val kept = withContext(Dispatchers.Default + kotlinx.coroutines.NonCancellable) {
+                    pourColour(s, at, rgb, threshold)
+                }
+                if (kept && session === s) {
+                    dropPrefs.edit().putFloat("dropThreshold", threshold).apply()
+                    changed()
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                Log.e(TAG, "ColorDrop", failure)
+                if (session === s) tell(tr("something went wrong"))
+            } finally {
+                pouring = false
+            }
         }
     }
 
@@ -2334,6 +2395,9 @@ class MiniViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun undo() {
+        if (pouring) return
+        // A plugin can request Undo with Layers still open. A late Done must not replay the preview.
+        backgroundPick?.let(::endBackgroundPick)
         val s = session ?: return
         if (text.editing) {
             // a change to the box's width goes back a step at a time; otherwise the edit is kept and
@@ -2355,6 +2419,8 @@ class MiniViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun redo() {
+        if (pouring) return
+        backgroundPick?.let(::endBackgroundPick)
         if (text.editing) {
             if (!text.stepBox(undo = false)) text.end(true)
             return
@@ -3099,7 +3165,7 @@ class MiniViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Whether the app is in front (started): away, the open canvas draws nothing, its autosave rests and its strokes go unheard. */
-    var inFront = true
+    var inFront by mutableStateOf(true)
         private set
 
     /** Plays the open artwork's strokes while a plugin makes their sound, the canvas shows and the app is in front; stops otherwise. */
@@ -3128,7 +3194,10 @@ class MiniViewModel(app: Application) : AndroidViewModel(app) {
         // (the system may end the app while it is away: its brushes and their sliders are kept too)
         if (!front) keepBrushes.changed(s)
         val dir = (screen as? MiniScreen.Canvas)?.dir ?: return
-        if (!front) viewModelScope.launch { told(withContext(Dispatchers.IO) { runCatching { s.save(dir) }.exceptionOrNull() }) }
+        if (!front) viewModelScope.launch {
+            dropJob?.join()
+            if (session === s) told(withContext(Dispatchers.IO) { runCatching { s.save(dir) }.exceptionOrNull() })
+        }
     }
 
     /** The open artwork's failed saves, told once until one works again. */
@@ -3150,6 +3219,7 @@ class MiniViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Back: an open panel closes; else the canvas saves and goes back to the gallery. False on the gallery (the app goes). */
     fun back(): Boolean {
+        if (pouring) return true
         // what is open over the canvas closes first, the newest first
         if (menu != null || alert != null) {
             if (alert != null) alert = null else menu = null
@@ -3204,7 +3274,7 @@ class MiniViewModel(app: Application) : AndroidViewModel(app) {
      * session let go, [after].
      */
     private fun leaveSaving(canvas: MiniScreen.Canvas, s: CanvasSession, after: (() -> Unit)? = null) {
-        if (leaving) return
+        if (leaving || pouring) return
         stopPlaying()
         leaving = true
         viewModelScope.launch {
@@ -3235,6 +3305,7 @@ class MiniViewModel(app: Application) : AndroidViewModel(app) {
      * for the other interface to open. A save that fails asks first, as Back does.
      */
     fun leaveForSwitch(then: (String?) -> Unit) {
+        backgroundPick?.let(::endBackgroundPick)
         val canvas = screen as? MiniScreen.Canvas ?: return then(null)
         val s = session ?: return leaveCanvas(canvas, null) { then(canvas.dir) }
         leaveSaving(canvas, s) { then(canvas.dir) }
@@ -3350,6 +3421,7 @@ class MiniViewModel(app: Application) : AndroidViewModel(app) {
     var canvasTouching: () -> Boolean = { false }
 
     override fun onCleared() {
+        backgroundPick?.finish(session)
         retireFilterLayerSettingsRequest()
         closeGallerySwipePopup(gallerySwipeOwner.shown)
         palettePicks.abandon()
@@ -3360,7 +3432,11 @@ class MiniViewModel(app: Application) : AndroidViewModel(app) {
         val s = session ?: return
         studioVisits.current(s)?.let { finishStudioVisit(it, StudioExit.Teardown) }
         val dir = (screen as? MiniScreen.Canvas)?.dir ?: return
-        runCatching { s.save(dir) }.onFailure { Log.e(TAG, "saving the artwork", it) }
+        fun save() {
+            runCatching { s.save(dir) }.onFailure { Log.e(TAG, "saving the artwork", it) }
+        }
+        val pending = dropJob
+        if (pending == null || pending.isCompleted) save() else pending.invokeOnCompletion { save() }
     }
 
     private companion object {

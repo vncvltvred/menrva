@@ -520,7 +520,8 @@ impl CanvasSession {
             return st.guide_info();
         }
         let before = st.guide_step();
-        st.doc.guide.looks[kind as usize] = next;
+        let Some(look) = st.doc.guide.looks.get_mut(kind as usize) else { return st.guide_info() };
+        *look = next;
         st.doc.guide.set_up |= st.doc.guide.on;
         st.guide_changed(before, going(name));
         st.revision += 1;

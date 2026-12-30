@@ -100,6 +100,31 @@ fn blocks_held(gpu: &Gpu) -> String {
     blocks.join("; ")
 }
 
+/// Each block's index is local to this snapshot. Labels can repeat, including for
+/// the artwork, and the allocated byte count excludes free space in the block.
+fn report_preview_memory(phase: &str, report: Option<&wgpu::AllocatorReport>) {
+    let Some(report) = report else {
+        eprintln!("{phase}: allocator report unavailable");
+        return;
+    };
+    let mut by_resource = std::collections::BTreeMap::<&str, (usize, u64)>::new();
+    for allocation in &report.allocations {
+        let entry = by_resource.entry(allocation.name.as_str()).or_default();
+        entry.0 += 1;
+        entry.1 += allocation.size;
+    }
+    eprintln!(
+        "{phase}: reserved={} allocated={} by label (count, bytes)={by_resource:?}",
+        report.total_reserved_bytes, report.total_allocated_bytes
+    );
+    for (index, block) in report.blocks.iter().enumerate() {
+        let live = report.allocations.get(block.allocations.clone()).expect("allocator block range");
+        let mut entries: Vec<_> = live.iter().map(|a| (a.offset, a.size, a.name.as_str())).collect();
+        entries.sort_unstable();
+        eprintln!("{phase}: block {index} bytes={} (offset, bytes, label)={entries:?}", block.size);
+    }
+}
+
 /// What drawing the sample strokes of many brushes of their own came to (see
 /// [`previews_of_many_brushes`]).
 struct PreviewRun {
@@ -139,6 +164,16 @@ fn previews_of_many_brushes(gpu: &Gpu, count: usize, side: usize, free: Option<u
     assert_eq!(brushes.len(), count);
     let _ = gpu.wait();
     let before = reserved(gpu);
+    let trace = matches!(std::env::var("PROCRAFT_PREVIEW_ALLOCATIONS").as_deref(), Ok("1"));
+    let before_report = if trace { gpu.device.generate_allocator_report() } else { None };
+    let sources = || {
+        let st = s.shared.lock();
+        let draws = &st.drawn_previews;
+        let artwork = st.canvas.as_ref().map(|canvas| canvas.id());
+        let preview = st.preview.as_ref().map(|(canvas, _, _)| canvas.id());
+        (draws.missed, draws.found, draws.from_disk, artwork, preview)
+    };
+    let initial = sources();
     let peak = std::sync::Arc::new(AtomicU64::new(before));
     let stop = std::sync::Arc::new(AtomicBool::new(false));
     let sampler = {
@@ -172,6 +207,7 @@ fn previews_of_many_brushes(gpu: &Gpu, count: usize, side: usize, free: Option<u
     let total = started.elapsed();
     crate::device::MEMORY_FREE.with(|m| m.set(None));
     let at_end = peak.load(Ordering::Relaxed);
+    let open = trace.then(|| (gpu.device.generate_allocator_report(), sources()));
     // the library closed
     s.let_go_of_previews();
     let _ = gpu.wait();
@@ -180,6 +216,19 @@ fn previews_of_many_brushes(gpu: &Gpu, count: usize, side: usize, free: Option<u
     sampler.join().unwrap();
     let after = mb(reserved(gpu));
     let held = blocks_held(gpu);
+    let closed = sources();
+    if let Some((open_report, open)) = open {
+        let closed_report = gpu.device.generate_allocator_report();
+        eprintln!(
+            "{drawn} of {count} returned; (renderer admissions, packed hits, disk hits, artwork ID, preview ID): \
+             before={initial:?} open={open:?} closed={closed:?}"
+        );
+        report_preview_memory("before", before_report.as_ref());
+        report_preview_memory("open", open_report.as_ref());
+        report_preview_memory("closed", closed_report.as_ref());
+    }
+    assert!(closed.3.is_some() && closed.3 == initial.3, "artwork stays open");
+    assert!(closed.4.is_none(), "preview canvas released");
     drop(s);
     let _ = std::fs::remove_dir_all(&dir);
     PreviewRun { drawn, first_peak, peak: mb(at_end), after, held, longest_stroke, longest_piece, full_kept, total }

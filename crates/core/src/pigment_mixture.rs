@@ -468,7 +468,7 @@ impl TinyWeightedSum {
         let Some(index) = self.0.iter().rposition(|&word| word != 0) else {
             return Ok(0.);
         };
-        let top = index * 64 + 63 - self.0[index].leading_zeros() as usize;
+        let top = index * 64 + 63 - self.0.get(index).ok_or(Error::Coefficient)?.leading_zeros() as usize;
         // At least 1074 low bits are below the smallest binary64
         // quantum. Near the normal seam, retain the appropriate 53
         // significand bits instead. The admitted range keeps the
@@ -478,16 +478,17 @@ impl TinyWeightedSum {
         if shift >= 52 {
             return Err(Error::Coefficient);
         }
-        let bit = |i: usize| (self.0[i / 64] >> (i % 64)) & 1;
+        let bit = |i: usize| self.0.get(i / 64).map(|word| (word >> (i % 64)) & 1).ok_or(Error::Coefficient);
         let mut significand = 0_u64;
         for i in (cut..=top).rev() {
-            significand = (significand << 1) | bit(i);
+            significand = (significand << 1) | bit(i)?;
         }
         let halfway = cut - 1;
         let word = halfway / 64;
         let mask = (1_u64 << (halfway % 64)) - 1;
-        let sticky = self.0[..word].iter().any(|&x| x != 0) || self.0[word] & mask != 0;
-        if bit(halfway) != 0 && (sticky || significand & 1 != 0) {
+        let sticky = self.0.get(..word).ok_or(Error::Coefficient)?.iter().any(|&x| x != 0)
+            || self.0.get(word).ok_or(Error::Coefficient)? & mask != 0;
+        if bit(halfway)? != 0 && (sticky || significand & 1 != 0) {
             significand += 1;
         }
         // Integer significand and chosen power-of-two spacing are
@@ -499,7 +500,7 @@ impl TinyWeightedSum {
 fn tiny_weighted_band(
     ordinary: f64,
     components: &[Constituent],
-    coefficient: impl Fn(&Coefficients) -> f64,
+    coefficient: impl Fn(&Coefficients) -> Option<f64>,
 ) -> Result<f64, Error> {
     // Preserve the actual ordinary multiplication/addition sequence
     // unchanged. Only reconsider channels near the subnormal range
@@ -507,17 +508,23 @@ fn tiny_weighted_band(
     // normal seam, or zero.
     // MAX_PORTIONS × minimum normal is an upper bound for the sum of
     // wholly subnormal products; the gate also covers its normal seam.
-    if ordinary > MAX_PORTIONS as f64 * f64::MIN_POSITIVE
-        || !components.iter().any(|c| {
-            let k = coefficient(c.pigment.coefficients());
-            k > 0. && c.volume_fraction * k <= f64::MIN_POSITIVE
-        })
-    {
+    if ordinary > MAX_PORTIONS as f64 * f64::MIN_POSITIVE {
+        return Ok(ordinary);
+    }
+    let mut vulnerable = false;
+    for c in components {
+        let k = coefficient(c.pigment.coefficients()).ok_or(Error::Coefficient)?;
+        if k > 0. && c.volume_fraction * k <= f64::MIN_POSITIVE {
+            vulnerable = true;
+            break;
+        }
+    }
+    if !vulnerable {
         return Ok(ordinary);
     }
     let mut scaled = TinyWeightedSum::default();
     for c in components {
-        scaled.product(c.volume_fraction, coefficient(c.pigment.coefficients()))?;
+        scaled.product(c.volume_fraction, coefficient(c.pigment.coefficients()).ok_or(Error::Coefficient)?)?;
     }
     scaled.finish()
 }
@@ -563,9 +570,9 @@ impl Mixture {
         }
         // Independently recover only vulnerable K/S channels after all
         // positive, normalized fractions and component receipts are fixed.
-        for i in 0..N {
-            k[i] = tiny_weighted_band(k[i], &components, |c| c.k[i])?;
-            s[i] = tiny_weighted_band(s[i], &components, |c| c.s[i])?;
+        for (i, (k, s)) in k.iter_mut().zip(&mut s).enumerate() {
+            *k = tiny_weighted_band(*k, &components, |c| c.k.get(i).copied())?;
+            *s = tiny_weighted_band(*s, &components, |c| c.s.get(i).copied())?;
         }
         // A convex combination can exceed its endpoint only by roundoff.
         for x in k.iter_mut().chain(&mut s) {
@@ -931,6 +938,32 @@ pub fn d65_display_reference(sample: RelativeResponse) -> Result<DisplayReferenc
     })
 }
 
+/// Four original authored virtual K/S spectra, not measured paint or named
+/// actual pigments. One shared source for the Pigment Lab and optional
+/// illustrative live oil palette. Index order is stable: short, long,
+/// broad scatter, middle absorber. Consumers must map their material slots
+/// explicitly and never treat these arrays as CIE matching functions.
+pub fn authored_virtual_coefficients(index: usize) -> Option<(&'static str, Coefficients)> {
+    let name = *[
+        "Virtual short-band return",
+        "Virtual long-band return",
+        "Virtual broad scatter",
+        "Virtual middle-band absorber",
+    ]
+    .get(index)?;
+    let g = |n: f64, center: f64, width: f64| (-0.5 * ((n - center) / width).powi(2)).exp();
+    let terms = wavelengths().map(|n| {
+        let n = f64::from(n);
+        match index {
+            0 => (0.2 + 3.2 * g(n, 630., 70.), 0.65 + 0.55 * g(n, 460., 85.)),
+            1 => (0.12 + 3.5 * g(n, 440., 75.), 0.9 + 0.5 * g(n, 590., 100.)),
+            2 => (0.035 + 0.05 * g(n, 410., 45.), 4.3 + 1.2 * g(n, 550., 120.)),
+            _ => (0.15 + 2.8 * g(n, 545., 65.), 0.42 + 0.25 * g(n, 690., 90.)),
+        }
+    });
+    Some((name, Coefficients::new(terms.map(|(k, _)| k), terms.map(|(_, s)| s)).ok()?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1146,7 +1179,7 @@ mod tests {
         for (k, s) in [(0., 0.), (2., 0.), (0., 4.), (0.25, 3.5), (1e6, 1e6), (1e-12, 1e6)] {
             for thickness in [0., 1e-9, 0.01, 1., MAX_THICKNESS] {
                 let f = film(&coeff(k, s), thickness, &ground).unwrap();
-                for i in 0..N {
+                for (i, &ground_value) in ground.iter().enumerate() {
                     let b = f.bands[i];
                     near(b.reflectance + b.transmittance + b.absorption, 1., 2e-11);
                     near(f.reflectance[i] + f.film_absorption[i] + f.backing_absorption[i], 1., 8e-11);
@@ -1163,7 +1196,7 @@ mod tests {
                         .all(|v| (0.0..=1.0).contains(&v))
                     );
                     if thickness == 0. || k == 0. && s == 0. {
-                        near(f.reflectance[i], ground[i], 1e-12);
+                        near(f.reflectance[i], ground_value, 1e-12);
                     }
                     if s == 0. {
                         near(b.reflectance, 0., 1e-12);
@@ -1536,30 +1569,4 @@ mod tests {
         assert!(intense.linear_srgb.iter().any(|v| *v < 0. || *v > 1.));
         assert!(d65_display_reference(RelativeResponse { white, object: [1000., 1., 1.] }).is_err());
     }
-}
-
-/// Four original authored virtual K/S spectra, not measured paint or named
-/// actual pigments. One shared source for the Pigment Lab and optional
-/// illustrative live oil palette. Index order is stable: short, long,
-/// broad scatter, middle absorber. Consumers must map their material slots
-/// explicitly and never treat these arrays as CIE matching functions.
-pub fn authored_virtual_coefficients(index: usize) -> Option<(&'static str, Coefficients)> {
-    let name = *[
-        "Virtual short-band return",
-        "Virtual long-band return",
-        "Virtual broad scatter",
-        "Virtual middle-band absorber",
-    ]
-    .get(index)?;
-    let g = |n: f64, center: f64, width: f64| (-0.5 * ((n - center) / width).powi(2)).exp();
-    let terms = wavelengths().map(|n| {
-        let n = f64::from(n);
-        match index {
-            0 => (0.2 + 3.2 * g(n, 630., 70.), 0.65 + 0.55 * g(n, 460., 85.)),
-            1 => (0.12 + 3.5 * g(n, 440., 75.), 0.9 + 0.5 * g(n, 590., 100.)),
-            2 => (0.035 + 0.05 * g(n, 410., 45.), 4.3 + 1.2 * g(n, 550., 120.)),
-            _ => (0.15 + 2.8 * g(n, 545., 65.), 0.42 + 0.25 * g(n, 690., 90.)),
-        }
-    });
-    Some((name, Coefficients::new(terms.map(|(k, _)| k), terms.map(|(_, s)| s)).ok()?))
 }

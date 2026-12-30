@@ -351,8 +351,9 @@ pub(super) fn verify_first_save_reference(
     let mut output = vec![0; remaining.min(VERIFY_FILE_WINDOW as u64) as usize];
     while remaining != 0 {
         let n = remaining.min(output.len() as u64) as usize;
-        source.file.read_exact(&mut output[..n])?;
-        hash.update(&output[..n]);
+        let part = output.get_mut(..n).ok_or(NativeBackupError::Limit)?;
+        source.file.read_exact(part)?;
+        hash.update(part);
         remaining -= n as u64;
     }
     source.finish_exact(size)?;
@@ -379,8 +380,9 @@ pub(super) fn verify_named_board_bytes(path: &Path, expected: &[u8]) -> Result<c
     owner.verify()?;
     let mut output = vec![0; expected.len().min(VERIFY_FILE_WINDOW)];
     for chunk in expected.chunks(VERIFY_FILE_WINDOW) {
-        source.file.read_exact(&mut output[..chunk.len()])?;
-        if &output[..chunk.len()] != chunk {
+        let part = output.get_mut(..chunk.len()).ok_or(NativeBackupError::Limit)?;
+        source.file.read_exact(part)?;
+        if part != chunk {
             return Err(NativeBackupError::Changed);
         }
     }
@@ -469,7 +471,8 @@ fn exact_png_zlib_with_window(
     let bad = || invalid("saved layer zlib stream length or checksum");
     for _ in 0..65_536 {
         let head = bytes.get(at..at.checked_add(8).ok_or_else(bad)?).ok_or_else(bad)?;
-        let len = u32::from_be_bytes(head[..4].try_into().unwrap()) as usize;
+        let (length, kind) = head.split_first_chunk::<4>().ok_or_else(bad)?;
+        let len = u32::from_be_bytes(*length) as usize;
         let start = at + 8;
         let end = start.checked_add(len).ok_or_else(bad)?;
         let next = end.checked_add(4).ok_or_else(bad)?;
@@ -478,20 +481,20 @@ fn exact_png_zlib_with_window(
             return Err(bad());
         }
         at = next;
-        if &head[4..8] == b"IDAT" {
+        if kind == b"IDAT" {
             seen = true;
             while !input.is_empty() {
                 if ended {
                     return Err(bad());
                 }
                 let room = output.len().min(expected + 1 - written);
-                let result = inflate(&mut state, input, &mut output[..room], MZFlush::None);
+                let result = inflate(&mut state, input, output.get_mut(..room).ok_or_else(bad)?, MZFlush::None);
                 observed(output.len(), result.bytes_consumed, result.bytes_written, false);
                 written = written.checked_add(result.bytes_written).ok_or_else(bad)?;
                 if written > expected || result.bytes_consumed > input.len() || result.bytes_written > room {
                     return Err(bad());
                 }
-                input = &input[result.bytes_consumed..];
+                input = input.get(result.bytes_consumed..).ok_or_else(bad)?;
                 match result.status {
                     Ok(MZStatus::StreamEnd) => {
                         ended = true;
@@ -503,7 +506,7 @@ fn exact_png_zlib_with_window(
                     _ => return Err(bad()),
                 }
             }
-        } else if &head[4..8] == b"IEND" {
+        } else if kind == b"IEND" {
             if !seen || len != 0 || at != bytes.len() {
                 return Err(bad());
             }
@@ -511,7 +514,7 @@ fn exact_png_zlib_with_window(
             // finish must actually reach the complete Adler-checked end.
             while !ended {
                 let room = output.len().min(expected + 1 - written);
-                let result = inflate(&mut state, &[], &mut output[..room], MZFlush::Finish);
+                let result = inflate(&mut state, &[], output.get_mut(..room).ok_or_else(bad)?, MZFlush::Finish);
                 observed(output.len(), result.bytes_consumed, result.bytes_written, true);
                 written = written.checked_add(result.bytes_written).ok_or_else(bad)?;
                 if written > expected || result.bytes_consumed != 0 || result.bytes_written > room {
@@ -1363,10 +1366,10 @@ impl Part {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn link_opened_proc(&self, leaf: &std::ffi::OsStr) -> std::io::Result<()> {
         use rustix::fs::{AtFlags, CWD, linkat};
-        use std::os::fd::AsRawFd;
-        let proc_fd = format!("/proc/self/fd/{}", self.file.as_raw_fd());
-        linkat(CWD, proc_fd.as_str(), &self.parent.directory, leaf, AtFlags::SYMLINK_FOLLOW)
-            .map_err(std::io::Error::from)
+        crate::device::with_proc_fd_path(&self.file, |path| {
+            linkat(CWD, path, &self.parent.directory, leaf, AtFlags::SYMLINK_FOLLOW)
+        })
+        .map_err(std::io::Error::from)
     }
     fn publish_new(&self, leaf: &std::ffi::OsStr, seal: &fs::Metadata) -> Result<()> {
         self.parent.verify_stamped_leaf(&self.leaf, &self.file, seal)?;
@@ -1688,10 +1691,7 @@ fn create_verified_file(root: &Path, name: &str, data: &[u8]) -> Result<()> {
             Ok(()) => (),
             Err(e)
                 if e.kind() == std::io::ErrorKind::AlreadyExists
-                    && fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_dir()) =>
-            {
-                ()
-            }
+                    && fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_dir()) => {}
             Err(e) => return Err(e.into()),
         }
     }
@@ -2721,7 +2721,7 @@ mod strict_archive_tests {
         let held = root.join("held-verified.pcbak");
         let replaced = std::cell::RefCell::new(None);
         let result = export_saved_native_backup(&source, &target, &|| false, &|p| {
-            if p >= 0.94 && p < 1.0 && replaced.borrow().is_none() {
+            if (0.94..1.0).contains(&p) && replaced.borrow().is_none() {
                 // Each earlier progress callback is before the independent
                 // ZIP read. This is the last one, after actual file checks.
                 let stage = fs::read_dir(&root)
@@ -2750,7 +2750,7 @@ mod strict_archive_tests {
         assert_eq!(fs::read(&stage).unwrap(), b"foreign stage sentinel");
         let final_taken = root.join("newly-taken.pcbak");
         let result = export_saved_native_backup(&source, &final_taken, &|| false, &|p| {
-            if p >= 0.94 && p < 1.0 {
+            if (0.94..1.0).contains(&p) {
                 fs::write(&final_taken, b"foreign final sentinel").unwrap();
             }
         });

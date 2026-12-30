@@ -69,10 +69,12 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -166,8 +168,16 @@ fun infoButtonsX(width: Dp): Triple<Dp, Dp, Dp> {
     return Triple(cancel - InfoSize.ImportPitch, cancel, done)
 }
 
-/** A rail cell's top: page [i]'s, under a [safeTop] safe area. */
-fun infoCellTop(i: Int, safeTop: Dp): Dp = safeTop + InfoSize.CellTop + InfoSize.CellPitch * i
+/**
+ * A rail cell's top under the safe area. The measured first cell would start one point
+ * above the scroll content; keep its whole hit target inside the viewport at scroll zero.
+ */
+fun infoCellTop(i: Int, safeTop: Dp): Dp = safeTop + (InfoSize.CellTop + InfoSize.CellPitch * i).coerceAtLeast(0.dp)
+
+/** Offset and size are rounded separately by Compose, so reserve their exact pixel sum. */
+internal fun infoRailHeight(density: Density): Dp = with(density) {
+    (infoCellTop(InfoPage.entries.lastIndex, 0.dp).roundToPx() + InfoSize.CellHeight.roundToPx()).toDp()
+}
 
 /** Each row's top, for cards of [groups] rows each, the first from [top]; rows [row] tall. */
 fun infoRowTops(groups: List<Int>, top: Dp, row: Dp = InfoSize.Row): List<Dp> {
@@ -295,7 +305,7 @@ internal fun CanvasInfoRail(
             if (scroll.viewportSize > 0) requesters[page.ordinal].bringIntoView()
         }
         Box(Modifier.fillMaxSize().verticalScroll(scroll).selectableGroup()) {
-            Box(Modifier.fillMaxWidth().height(infoCellTop(InfoPage.entries.lastIndex, 0.dp) + InfoSize.CellHeight)) {
+            Box(Modifier.fillMaxWidth().height(infoRailHeight(LocalDensity.current))) {
                 InfoPage.entries.forEachIndexed { i, p ->
                     val chosen = p == page
                     val (glyph, side) = INFO_GLYPHS[i]

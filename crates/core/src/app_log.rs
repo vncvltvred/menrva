@@ -211,10 +211,23 @@ fn without_offset(function: &str) -> &str {
 /// write cut short never leaves half a log where one was.
 #[uniffi::export]
 pub fn write_log_to_share(dir: String, to: String) -> bool {
+    write_shared_log(Path::new(&to), || shared_log(Path::new(&dir)))
+}
+
+/// Android logs remain app-wide; only the active graphics profile's own record
+/// belongs in their diagnostic header. No arbitrary record path or adapter query.
+#[cfg(target_os = "android")]
+#[uniffi::export]
+pub fn write_android_log_to_share(dir: String, to: String, backend: u8, conservative_compute: bool) -> bool {
+    let dir = Path::new(&dir);
+    let Some(profile) = android_log_profile(backend, conservative_compute) else { return false };
+    write_shared_log(Path::new(&to), || shared_android_log(dir, &profile))
+}
+
+fn write_shared_log(to: &Path, make_text: impl FnOnce() -> String) -> bool {
     // what waits to be told goes in first: the last actions, the odd strokes, the drawing's pace
     crate::log_notes::tell_what_waits("as the log is shared");
-    let text = shared_log(Path::new(&dir));
-    let to = Path::new(&to);
+    let text = make_text();
     if let Some(folder) = to.parent() {
         let _ = fs::create_dir_all(folder);
     }
@@ -285,14 +298,63 @@ pub(crate) fn keep_ended_in(dir: &Path, ended: &[u32]) {
 /// The log to share, from `dir` (see [`write_log_to_share`]), with what could name the person left
 /// out once more: the logs were written so, but a log from another version may not have been.
 fn shared_log(dir: &Path) -> String {
+    shared_log_in(dir, dir, None, |index| Some(menrva_gpu::Gpu::backend_name(index)))
+}
+
+#[cfg(any(target_os = "android", test))]
+struct AndroidLogProfile {
+    label: &'static str,
+    record_directory: Option<&'static str>,
+    forced_backend: Option<&'static str>,
+}
+
+/// These are the six fixed destinations shared with Android's RecoveryConfig,
+/// never a user-provided relative directory.
+#[cfg(any(target_os = "android", test))]
+fn android_log_profile(backend: u8, conservative_compute: bool) -> Option<AndroidLogProfile> {
+    let (label, record_directory, forced_backend) = match (backend, conservative_compute) {
+        (0, false) => ("Automatic, ordinary", None, None), // i18n: literal (diagnostic profile identity)
+        (1, false) => ("OpenGL ES, ordinary", Some("gpu-recovery-gl"), Some("OpenGL ES")), // i18n: literal (diagnostic profile identity)
+        (2, false) => ("Vulkan, ordinary", Some("gpu-recovery-vulkan"), Some("Vulkan")), // i18n: literal (diagnostic profile identity)
+        (0, true) => ("Automatic, compatibility", Some("gpu-recovery-compat-auto"), None), // i18n: literal (diagnostic profile identity)
+        (1, true) => ("OpenGL ES, compatibility", Some("gpu-recovery-compat-gl"), Some("OpenGL ES")), // i18n: literal (diagnostic profile identity)
+        (2, true) => ("Vulkan, compatibility", Some("gpu-recovery-compat-vulkan"), Some("Vulkan")), // i18n: literal (diagnostic profile identity)
+        _ => return None,
+    };
+    Some(AndroidLogProfile { label, record_directory, forced_backend })
+}
+
+#[cfg(any(target_os = "android", test))]
+fn shared_android_log(dir: &Path, profile: &AndroidLogProfile) -> String {
+    let record_dir = profile.record_directory.map(|folder| dir.join(folder));
+    let record_dir = record_dir.as_deref().unwrap_or(dir);
+    shared_log_in(dir, record_dir, Some(profile.label), |index| {
+        // A forced backend has only index zero. Automatic order is device-dependent;
+        // the recorded index and the real GPU line below are enough, without probing it.
+        (index == 0).then_some(profile.forced_backend).flatten().map(str::to_owned)
+    })
+}
+
+fn shared_log_in(
+    dir: &Path,
+    record_dir: &Path,
+    profile_label: Option<&str>,
+    backend_name: impl Fn(usize) -> Option<String>,
+) -> String {
     use std::fmt::Write as _;
     let read = |name: &str| fs::read(dir.join(name)).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
     let (now, before) = (read(LOG), read(PREVIOUS_LOG));
     // a run that closed while it opened an artwork, unless that is the run before
     let run_before = before.as_deref().and_then(|b| process_of(b.as_bytes()));
     let crashed = read(CRASHED_LOG).filter(|c| process_of(c.as_bytes()) != run_before);
-    let record = read(crate::device::RECORD).map(|r| r.trim().to_owned()).filter(|r| !r.is_empty());
+    let record = fs::read(record_dir.join(crate::device::RECORD))
+        .ok()
+        .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
+        .filter(|r| !r.is_empty());
     let mut out = String::from("Menrva's log\n\n");
+    if let Some(label) = profile_label {
+        let _ = writeln!(out, "GPU recovery profile: {label}");
+    }
     // "<backend> trying|made|drew", on a second line the build it was kept for, and after it what
     // the GPU's drivers' crashes came to and the pipeline a try is making
     let record = match record {
@@ -302,7 +364,8 @@ fn shared_log(dir: &Path) -> String {
             let build = lines.next().map(str::trim).filter(|b| !b.is_empty());
             let rest: Vec<&str> = lines.map(str::trim).filter(|l| !l.is_empty()).collect();
             let shown = match first.split_whitespace().next().and_then(|b| b.parse::<usize>().ok()) {
-                Some(backend) => format!("{first} (backend {backend} is {})", menrva_gpu::Gpu::backend_name(backend)),
+                Some(backend) => backend_name(backend)
+                    .map_or_else(|| first.clone(), |name| format!("{first} (backend {backend} is {name})")),
                 None => first,
             };
             let shown = match build {
@@ -320,7 +383,7 @@ fn shared_log(dir: &Path) -> String {
         "Vulkan here ({}, {}): {}",
         crate::device::lost::LOST_RECORD,
         crate::device::start_crash::NOTE,
-        crate::device::lost::vulkan_noted(dir)
+        crate::device::lost::vulkan_noted(record_dir)
     );
     for (run, log) in [("this run", &now), ("the run before", &before)] {
         let _ = writeln!(out, "GPU, {run}: {}", log.as_deref().and_then(gpu_line).unwrap_or("not in its log"));
@@ -1384,6 +1447,64 @@ mod tests {
         assert!(text.starts_with("  at frame0(f.kt:0)\n") && text.ends_with(" KB more left out ...]\n"));
         // neither text nor a record
         assert_eq!(trace_text(vec![8, 1, 0xff]), "(a trace of 3 bytes the app can't read)");
+    }
+
+    #[test]
+    fn android_shared_log_reads_only_the_active_record_and_app_wide_logs_without_backend_probing() {
+        let dir = folder("android-profile-share");
+        fs::write(dir.join(LOG), "process 1\napp-wide current log\n").unwrap();
+        fs::write(dir.join(PREVIOUS_LOG), "process 2\napp-wide previous log\n").unwrap();
+        let expected = [
+            (0, false, None, "Automatic, ordinary"),
+            (1, false, Some("gpu-recovery-gl"), "OpenGL ES, ordinary"),
+            (2, false, Some("gpu-recovery-vulkan"), "Vulkan, ordinary"),
+            (0, true, Some("gpu-recovery-compat-auto"), "Automatic, compatibility"),
+            (1, true, Some("gpu-recovery-compat-gl"), "OpenGL ES, compatibility"),
+            (2, true, Some("gpu-recovery-compat-vulkan"), "Vulkan, compatibility"),
+        ];
+        for (backend, conservative, folder, label) in expected {
+            let profile = android_log_profile(backend, conservative).unwrap();
+            assert_eq!(profile.record_directory, folder);
+            assert_eq!(profile.label, label);
+            let record_dir = folder.map_or_else(|| dir.clone(), |folder| dir.join(folder));
+            fs::create_dir_all(&record_dir).unwrap();
+            fs::write(record_dir.join(crate::device::RECORD), format!("0 trying\n{label} record")).unwrap();
+            if folder.is_some() {
+                fs::write(record_dir.join(LOG), "must not share a profile-local log").unwrap();
+            }
+        }
+        crate::device::lost::left_known(&dir, "ordinary-build");
+        crate::device::lost::left_known(&dir.join("gpu-recovery-compat-vulkan"), "compatibility-build");
+        for (backend, conservative, _, label) in expected {
+            let profile = android_log_profile(backend, conservative).unwrap();
+            let text = shared_android_log(&dir, &profile);
+            assert!(text.contains(&format!("GPU recovery profile: {label}")));
+            assert!(text.contains(&format!("{label} record")));
+            let expected_backend = match backend {
+                1 => "0 trying (backend 0 is OpenGL ES)",
+                2 => "0 trying (backend 0 is Vulkan)",
+                _ => "0 trying, kept",
+            };
+            assert!(text.contains(expected_backend));
+            assert!(text.contains("app-wide current log") && text.contains("app-wide previous log"));
+            assert!(!text.contains("must not share a profile-local log"));
+            assert_eq!(text.contains("ordinary-build"), backend == 0 && !conservative);
+            assert_eq!(text.contains("compatibility-build"), backend == 2 && conservative);
+            for (_, _, _, other) in expected {
+                if other != label {
+                    assert!(!text.contains(&format!("{other} record")));
+                }
+            }
+        }
+        // Before any GPU has made a record, do not fall back to another profile's record.
+        fs::remove_file(dir.join("gpu-recovery-compat-gl").join(crate::device::RECORD)).unwrap();
+        let profile = android_log_profile(1, true).unwrap();
+        let text = shared_android_log(&dir, &profile);
+        assert!(text.contains("GPU start record (gpu-start.txt): none"));
+        assert!(!text.contains("Automatic, ordinary record"));
+        assert!(text.contains("app-wide current log"));
+        assert!(android_log_profile(3, true).is_none() && android_log_profile(u8::MAX, false).is_none());
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 
     #[test]

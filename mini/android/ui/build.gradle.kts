@@ -11,7 +11,9 @@ plugins {
 // nothing here may belong to one app (no app ID, launcher, version or signing).
 android {
     namespace = "hex.vncvltvred.menrva.mini"
-    compileSdk = 37
+    compileSdk {
+        version = release(37) { minorApiLevel = 1 }
+    }
 
     defaultConfig {
         minSdk = 26
@@ -35,6 +37,7 @@ android {
  */
 val sharedFromApp = listOf(
     "hex/vncvltvred/menrva/I18n.kt",
+    "hex/vncvltvred/menrva/GraphicsRecovery.kt",
     "hex/vncvltvred/menrva/GallerySaveContract.kt",
     "hex/vncvltvred/menrva/canvas/JoinedTouch.kt",
     "hex/vncvltvred/menrva/canvas/PenKeys.kt",
@@ -65,9 +68,11 @@ val sharedFromApp = listOf(
     // the one plugin store both interfaces use, and how plugins reach the system (files, folders, the network)
     "hex/vncvltvred/menrva/canvas/Plugins.kt",
     "hex/vncvltvred/menrva/canvas/SystemFolders.kt",
+    "hex/vncvltvred/menrva/canvas/SystemFolderReplacement.kt",
     "hex/vncvltvred/menrva/canvas/AndroidPluginPlatform.kt",
     "hex/vncvltvred/menrva/canvas/PluginFilePicks.kt",
     "hex/vncvltvred/menrva/canvas/PluginFileHands.kt",
+    "hex/vncvltvred/menrva/canvas/PluginFileSave.kt",
     // the row of small buttons of a plugin's panel
     "hex/vncvltvred/menrva/ui/PanelButtons.kt",
     // taps on a slider's knob: a double-tap takes it back to its start

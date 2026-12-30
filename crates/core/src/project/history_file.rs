@@ -771,7 +771,9 @@ fn typed_material_timeline(h: &HistoryKept, size: (u32, u32)) -> bool {
                         let (prior, next) = if undo { (b, a) } else { (a, b) };
                         prior.cohorts().is_none() && next.cohorts().is_some()
                     });
-                    let nonempty = |raw: &[Vec<u8>]| raw.iter().any(|p| p.chunks_exact(4).any(|q| q[..3] != [0, 0, 0]));
+                    let nonempty = |raw: &[Vec<u8>]| {
+                        raw.iter().any(|p| p.as_chunks::<4>().0.iter().any(|&[r, g, b, _]| [r, g, b] != [0; 3]))
+                    };
                     if newly_aged && !undo && nonempty(&raw) {
                         return None;
                     }
@@ -787,9 +789,11 @@ fn typed_material_timeline(h: &HistoryKept, size: (u32, u32)) -> bool {
                         if !restored.as_it_is.is_empty() || restored.rows.len() != n {
                             return None;
                         }
-                        changed |= restored.rows != raw[i];
-                        raw[i] = restored.rows;
-                        counts[i] += 1;
+                        let plane = raw.get_mut(i)?;
+                        let count = counts.get_mut(i)?;
+                        changed |= restored.rows != *plane;
+                        *plane = restored.rows;
+                        *count = count.checked_add(1)?;
                     }
                     if counts.iter().any(|&v| v != counts[0]) {
                         return None;
@@ -2340,7 +2344,7 @@ impl Capture {
         // remains in its independent PCSTORE even if history cannot fit.
         let mut room = most();
         let (chosen, material_table) = loop {
-            let chosen = now.choose(room, &size_of);
+            let chosen = now.choose(room, size_of);
             match chosen_material_table(&now, chosen) {
                 Ok(table) => {
                     let needed = table.bytes() as u64;
@@ -3098,7 +3102,7 @@ mod tests {
         FLUSHED.take();
         let mut written = make();
         assert!(written.write(path.clone(), b"new step").is_err());
-        assert_eq!(FLUSHED.take(), [path.clone()]);
+        assert_eq!(FLUSHED.take(), std::slice::from_ref(&path));
         assert!(!path.exists());
         assert_eq!(disk.refused(), 2);
         assert!(written.take_back().is_ok());

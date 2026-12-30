@@ -57,7 +57,7 @@ jobs:
       - name: Report actual native qualification
         if: always()
         run: |
-          receipt="${{ runner.temp }}/menrva-mini/qualification.txt"
+          receipt="$RUNNER_TEMP/menrva-mini/qualification.txt"
           if [ -s "$receipt" ]; then
             cat "$receipt" >>"$GITHUB_STEP_SUMMARY"
           else

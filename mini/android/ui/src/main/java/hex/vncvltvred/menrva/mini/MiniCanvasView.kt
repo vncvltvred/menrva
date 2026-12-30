@@ -106,6 +106,7 @@ class MiniCanvasView(context: Context, private val session: CanvasSession) : Sur
     var transforming: () -> Boolean = { false }
 
     private var attached = false
+    private var attachedDensity = 0f
     private var fitted = false
 
     /** Pointers the screen took for palms: the shared touches never see them. */
@@ -123,6 +124,14 @@ class MiniCanvasView(context: Context, private val session: CanvasSession) : Sur
         holder.addCallback(this)
     }
 
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val density = resources.displayMetrics.density
+        if (!attached || density == attachedDensity) return
+        session.setDisplayScale(density)
+        attachedDensity = density
+    }
+
     override fun surfaceCreated(holder: SurfaceHolder) = Unit
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
@@ -138,7 +147,8 @@ class MiniCanvasView(context: Context, private val session: CanvasSession) : Sur
         }
         try {
             session.attachWindow(id.toULong(), width.toUInt(), height.toUInt())
-            session.setDisplayScale(resources.displayMetrics.density)
+            attachedDensity = resources.displayMetrics.density
+            session.setDisplayScale(attachedDensity)
             attached = true
             if (!fitted) {
                 session.fitView()

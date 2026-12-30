@@ -37,11 +37,13 @@ pub struct MunsellStudySample {
 }
 
 fn munsell_coordinate(hue: Option<u8>, value_tenths: u8, chroma: u8) -> bool {
-    let value = value_tenths <= 100 && value_tenths % 10 == 0;
+    let value = value_tenths <= 100 && value_tenths.is_multiple_of(10);
     value
         && match hue {
             None => chroma == 0,
-            Some(h) => h < 40 && (10..=90).contains(&value_tenths) && (2..=38).contains(&chroma) && chroma % 2 == 0,
+            Some(h) => {
+                h < 40 && (10..=90).contains(&value_tenths) && (2..=38).contains(&chroma) && chroma.is_multiple_of(2)
+            }
         }
 }
 
@@ -156,24 +158,22 @@ impl MunsellStudyIdentity {
                     NextHue { .. } => 1,
                     _ => 20,
                 };
-                anchor.valid()
-                    && self.samples.len() == 2
-                    && self.samples.first() == Some(anchor)
-                    && anchor.hue.is_some_and(|h| self.samples[1].hue == Some((h + offset) % 40))
-                    && self.samples[1].value_tenths == anchor.value_tenths
-                    && self.samples[1].chroma == anchor.chroma
+                let [first, second] = self.samples.as_slice() else { return false };
+                first == anchor
+                    && anchor.hue.is_some_and(|h| second.hue == Some((h + offset) % 40))
+                    && second.value_tenths == anchor.value_tenths
+                    && second.chroma == anchor.chroma
             }
-            NeutralAtValue { anchor } => {
-                anchor.valid()
-                    && self.samples.first() == Some(anchor)
-                    && if anchor.hue.is_none() {
-                        self.samples.len() == 1
-                    } else {
-                        self.samples.len() == 2
-                            && self.samples[1].hue.is_none()
-                            && self.samples[1].value_tenths == anchor.value_tenths
-                    }
-            }
+            NeutralAtValue { anchor } => match self.samples.as_slice() {
+                [only] => only == anchor && anchor.hue.is_none(),
+                [first, neutral] => {
+                    first == anchor
+                        && anchor.hue.is_some()
+                        && neutral.hue.is_none()
+                        && neutral.value_tenths == anchor.value_tenths
+                }
+                _ => false,
+            },
             Path { path, anchor, steps, hue_travel, value, chroma, .. } => {
                 anchor.valid()
                     && anchor.hue.is_some()
@@ -209,7 +209,7 @@ impl MunsellStudyIdentity {
                                     d.min(40 - d) <= *hue_radius
                                 }),
                             })
-                            && !self.samples[..i].contains(sample)
+                            && !self.samples.iter().take(i).any(|earlier| earlier == sample)
                     })
             }
         }

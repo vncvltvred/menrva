@@ -30,6 +30,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativePaint
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
@@ -203,7 +204,7 @@ fun StudioSlider(name: String, value: Float, text: String, both: Boolean, onChan
             drawIntoCanvas { canvas ->
                 val paint = Paint().apply { color = c.accent }
                 val blur = s.shadowSigma?.let { blurRadiusFor(it.toPx()) } ?: StudioSliderSize.ShadowBlur.toPx()
-                paint.asFrameworkPaint().setShadowLayer(blur, 0f, 0f, s.shadow.toArgb())
+                paint.nativePaint.setShadowLayer(blur, 0f, 0f, s.shadow.toArgb())
                 canvas.drawRoundRect(left, y - thumb.height / 2f, left + thumb.width, y + thumb.height / 2f, corner, corner, paint)
             }
         }

@@ -437,7 +437,7 @@ fn node_with_byte_table<const TABLE: bool>(
             }
         });
         let table = &*SRGB8_LINEAR;
-        [r, g, b].map(|v| table[usize::from(v)])
+        [r, g, b].map(|v| table.get(usize::from(v)).copied().unwrap_or_else(|| decode(f64::from(v) / 255.)))
     } else {
         // For partial premultiplication this is an encoded value divided
         // by its own actual alpha, not a byte-grid lookup or rounded code.

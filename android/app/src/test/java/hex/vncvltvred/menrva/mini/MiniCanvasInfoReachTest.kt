@@ -67,6 +67,11 @@ class MiniCanvasInfoReachTest {
                 }
             }
         }
+        val first = compose.onNodeWithContentDescription(InfoPage.About.label)
+        val railTop = with(compose.density) { 24.dp.roundToPx().toFloat() }
+        first.assertIsSelected().fullyBetween(24.dp.px(), 200.dp.px())
+        // A partially clipped first target can never be fully revealed at scroll zero.
+        assertTrue(first.fetchSemanticsNode().positionInRoot.y >= railTop)
         // Selecting the last rail cell requires actual semantics scrolling on this short viewport.
         val last = compose.onNodeWithContentDescription(InfoPage.Statistics.label)
         last.performScrollTo().performClick()
@@ -75,9 +80,9 @@ class MiniCanvasInfoReachTest {
         compose.onNodeWithTag("last-row").performScrollTo().fullyBetween((24.dp + InfoSize.RowsTop).px() - 8.dp.px(), 200.dp.px())
         last.fullyBetween(24.dp.px(), 200.dp.px())
         assertEquals(InfoPage.Statistics, page)
-        val first = compose.onNodeWithContentDescription(InfoPage.About.label)
         first.performScrollTo().performClick()
-        first.assertIsSelected()
+        first.assertIsSelected().fullyBetween(24.dp.px(), 200.dp.px())
+        assertTrue(first.fetchSemanticsNode().positionInRoot.y >= railTop)
         assertEquals(InfoPage.About, page)
     }
 

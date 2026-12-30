@@ -80,7 +80,7 @@ fn run(p: Option<Arc<crate::spectral_palette::Palette>>) {
         assert!(before.visible.iter().all(|&v| v == 0), "ideal spectral binder is clear, not absent");
     } else {
         assert!(
-            before.visible.chunks_exact(4).any(|p| p[3] > 0),
+            before.visible.as_chunks::<4>().0.iter().any(|p| p[3] > 0),
             "intentional legacy virtual binder sheen remains visible"
         );
     }
@@ -98,7 +98,7 @@ fn run(p: Option<Arc<crate::spectral_palette::Palette>>) {
     assert!(s.select_layer_contents(id));
     let _ = actual(&s, id);
     let alpha = s.shared.lock().selection.as_ref().map(|m| m.data.clone()).unwrap_or_else(|| vec![0; 64 * 64]);
-    assert_eq!(alpha, before.visible.chunks_exact(4).map(|p| p[3]).collect::<Vec<_>>());
+    assert_eq!(alpha, before.visible.as_chunks::<4>().0.iter().map(|p| p[3]).collect::<Vec<_>>());
     if bound {
         // The ordinary selection owner removes an empty alpha mask.
         assert!(!s.has_selection());
@@ -113,7 +113,9 @@ fn run(p: Option<Arc<crate::spectral_palette::Palette>>) {
     let selected = s.copy_layer().unwrap();
     let expected = before
         .visible
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .zip(alpha.iter())
         .flat_map(|(p, &a)| {
             let a = u16::from(a);

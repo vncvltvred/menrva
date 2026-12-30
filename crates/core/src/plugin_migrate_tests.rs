@@ -7,6 +7,8 @@
 //!   puts in each place make a digest. `plugin_migrate_goldens.txt` holds the digests the app made
 //!   before version 2 came in: a change in any is a change in what a plugin does. They are the same
 //!   on every machine (the interpreter has no floating point of its own to differ by).
+//!   The bundled CPU fixtures also require the exact current digests in
+//!   `plugin_migrate_current_cpu.txt`, as well as the narrowly projected historical digests.
 //! - **On the GPU** (`plugin_migrate_gpu.txt`): each plugin on draws a stroke, runs its actions,
 //!   applies its filters, adds its layers and draws with its brushes on a small artwork, and the
 //!   pixels make a digest. A GPU and its driver may round otherwise, so these are compared only on
@@ -17,6 +19,9 @@
 //!   what an update or a downgrade does to them. Both leave what they made for the next run.
 //! - `PROCRAFT_GOLDENS_OUT=<folder>` writes the digests made and the text they are made of there,
 //!   to compare one version's with another's.
+//! - `MENRVA_MIGRATION_WITNESS_DIR=<folder>` writes the three bundled-only CPU comparisons'
+//!   full text and digests to separate folders, including the interpreter subprocess. This lets
+//!   CI investigate a mismatched historic golden without changing it or capturing other tests.
 //! - `PROCRAFT_THIRD_PARTY_PLUGINS=<folder>`: each plugin file in it (made outside this repository,
 //!   never committed) imports and runs, or is refused with words to show; nothing panics.
 
@@ -413,10 +418,205 @@ fn goldens(file: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
+type CpuManifest<'a> = BTreeMap<&'a str, &'a str>;
+
+// Unlike the GPU and opt-in reporting manifests, these two CPU references are
+// required and must cover every configuration in its original order.
+fn cpu_manifest<'a, 'b>(
+    text: &'a str,
+    mut names: impl Iterator<Item = &'b str>,
+) -> Result<CpuManifest<'a>, &'static str> {
+    if !text.ends_with('\n') {
+        return Err("CPU golden missing final newline");
+    }
+    let mut out = BTreeMap::new();
+    for line in text.split_terminator('\n').filter(|line| !line.starts_with('#') && !line.is_empty()) {
+        let (name, sum) = line.split_once(' ').ok_or("malformed CPU golden")?;
+        if names.next() != Some(name)
+            || sum.len() != 64
+            || !sum.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || out.insert(name, sum).is_some()
+        {
+            return Err("CPU golden inventory, order or digest differs");
+        }
+    }
+    if names.next().is_some() {
+        return Err("missing CPU golden");
+    }
+    Ok(out)
+}
+
+fn cpu_expectations(
+    configurations: &[(String, Vec<&'static str>, bool)],
+) -> (CpuManifest<'static>, CpuManifest<'static>) {
+    let names = || configurations.iter().map(|(name, _, _)| name.as_str());
+    (
+        cpu_manifest(include_str!("plugin_migrate_goldens.txt"), names()).expect("historical CPU goldens"),
+        cpu_manifest(include_str!("plugin_migrate_current_cpu.txt"), names()).expect("current CPU goldens"),
+    )
+}
+
+const VECTOR_CARD: &str = "card io.github.artcraftandroid.vector-layers \"Vector layers\" ";
+const KRITA_ENGINE: &str =
+    r#"("io.github.artcraftandroid.krita-brushes", 0, "io.github.artcraftandroid.krita-brushes.krita")"#;
+const GIH_ENGINE: &str =
+    r#"("io.github.artcraftandroid.krita-brushes", 1, "io.github.artcraftandroid.krita-brushes.gimp_pipe")"#;
+
+// The historical CPU comparison predates the vector card's 1.2.27 and the
+// additive Krita GIH engine. Require both exact present-day changes rather
+// than deleting their lines or generally ignoring versions/registrations.
+fn historical_cpu_projection(name: &str, text: &str) -> Result<String, &'static str> {
+    let krita_on = matches!(
+        name,
+        "krita-brushes/as-it-comes" | "krita-brushes/every-switch" | "all/as-they-come" | "all/every-switch"
+    );
+    let pair = format!("{KRITA_ENGINE}, {GIH_ENGINE}");
+    let mut vector = false;
+    let mut engines = false;
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        if let Some(card) = line.strip_prefix(VECTOR_CARD) {
+            if vector {
+                return Err("duplicate vector card");
+            }
+            let rest = card.strip_prefix("1.2.27 ").ok_or("unexpected current vector version")?;
+            vector = true;
+            out.push_str(VECTOR_CARD);
+            out.push_str("1.2.26 ");
+            out.push_str(rest);
+        } else if line.starts_with("engines ") {
+            if engines || !line.starts_with("engines [") || !line.ends_with("]\n") {
+                return Err("malformed or duplicate engine registry");
+            }
+            engines = true;
+            if krita_on {
+                if line.matches(KRITA_ENGINE).count() != 1
+                    || line.matches(GIH_ENGINE).count() != 1
+                    || line.matches(pair.as_str()).count() != 1
+                {
+                    return Err("expected exact additive Krita GIH engine");
+                }
+                out.push_str(&line.replacen(pair.as_str(), KRITA_ENGINE, 1));
+            } else {
+                if line.contains(KRITA_ENGINE) || line.contains(GIH_ENGINE) {
+                    return Err("disabled Krita engine registered");
+                }
+                out.push_str(line);
+            }
+        } else {
+            out.push_str(line);
+        }
+    }
+    if !vector || !engines {
+        return Err("missing vector card or engine registry");
+    }
+    Ok(out)
+}
+
+// The current reference was recorded byte-for-byte in all three CPU fixture
+// scopes (bundled default, bundled interpreter and imported by hand). Require
+// it AND the projection to the unmodified historical reference. The original
+// emitted text/digest is still used for repeated runs and witness files.
+fn compare_cpu_goldens(
+    name: &str,
+    sum: &str,
+    text: &str,
+    historical: &CpuManifest<'_>,
+    current: &CpuManifest<'_>,
+) -> Result<(), String> {
+    let old = historical.get(name).ok_or("missing historical CPU reference")?;
+    let now = current.get(name).ok_or("missing current CPU reference")?;
+    let projected = sha256(historical_cpu_projection(name, text)?.as_bytes());
+    if projected != *old {
+        return Err(format!("historical projection {projected}, expected {old}"));
+    }
+    if sum != *now {
+        return Err(format!("current digest {sum}, expected {now}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn cpu_migration_projection_admits_only_the_exact_documented_additions() {
+    let name = "krita-brushes/as-it-comes";
+    let vector = format!("{VECTOR_CARD}1.2.27 File [Hooks]\n");
+    let registry = format!("engines [{KRITA_ENGINE}, {GIH_ENGINE}]\n");
+    let raw = format!("{vector}other output\n{registry}");
+    let historic = format!("{VECTOR_CARD}1.2.26 File [Hooks]\nother output\nengines [{KRITA_ENGINE}]\n");
+    let current_sum = sha256(raw.as_bytes());
+    let historical_sum = sha256(historic.as_bytes());
+    let old = BTreeMap::from([(name, historical_sum.as_str())]);
+    let now = BTreeMap::from([(name, current_sum.as_str())]);
+    assert_eq!(historical_cpu_projection(name, &raw).as_deref(), Ok(historic.as_str()));
+    assert!(compare_cpu_goldens(name, &current_sum, &raw, &old, &now).is_ok());
+    assert!(compare_cpu_goldens(name, &historical_sum, &raw, &old, &now).is_err());
+    assert!(compare_cpu_goldens("unknown", &current_sum, &raw, &old, &now).is_err());
+
+    for malformed in [
+        raw.replace("1.2.27 ", "1.2.26 "),
+        raw.replace("1.2.27 ", "1.2.28 "),
+        raw.replace(&vector, ""),
+        format!("{vector}{raw}"),
+        raw.replace(&registry, ""),
+        format!("{raw}{registry}"),
+        raw.replace(&format!(", {GIH_ENGINE}"), ""),
+        raw.replace(GIH_ENGINE, &format!("{GIH_ENGINE}, {GIH_ENGINE}")),
+        raw.replace(&format!("{KRITA_ENGINE}, {GIH_ENGINE}"), &format!("{GIH_ENGINE}, {KRITA_ENGINE}")),
+        raw.replace(GIH_ENGINE, &GIH_ENGINE.replace(", 1,", ", 2,")),
+    ] {
+        assert!(historical_cpu_projection(name, &malformed).is_err());
+    }
+    let unrelated = raw.replace("other output", "changed output");
+    assert!(compare_cpu_goldens(name, &sha256(unrelated.as_bytes()), &unrelated, &old, &now).is_err());
+    let reordered = format!("other output\n{vector}{registry}");
+    assert!(compare_cpu_goldens(name, &sha256(reordered.as_bytes()), &reordered, &old, &now).is_err());
+    let extra = raw.replace("engines [", "engines [(\"foreign\", 0, \"foreign.key\"), ");
+    assert!(compare_cpu_goldens(name, &sha256(extra.as_bytes()), &extra, &old, &now).is_err());
+    assert!(historical_cpu_projection("none", &raw).is_err());
+    let disabled = format!("{vector}other output\nengines []\n");
+    assert_eq!(
+        historical_cpu_projection("none", &disabled).unwrap(),
+        format!("{VECTOR_CARD}1.2.26 File [Hooks]\nother output\nengines []\n")
+    );
+}
+
+#[test]
+fn cpu_migration_manifests_require_the_exact_order_and_complete_inventory() {
+    let sum = "a".repeat(64);
+    let good = format!("first {sum}\nsecond {sum}\n");
+    let names = || ["first", "second"].into_iter();
+    assert!(cpu_manifest(&good, names()).is_ok());
+    for bad in [
+        format!("second {sum}\nfirst {sum}\n"),
+        format!("first {sum}\n"),
+        format!("{good}third {sum}\n"),
+        format!("first {sum}\nfirst {sum}\n"),
+        good.replace(&sum, &"A".repeat(64)),
+        good.trim_end_matches('\n').to_owned(),
+    ] {
+        assert!(cpu_manifest(&bad, names()).is_err());
+    }
+}
+
 /// Where `PROCRAFT_GOLDENS_OUT` asks the digests and their texts to go.
 fn goldens_out() -> Option<PathBuf> {
     let dir = PathBuf::from(std::env::var_os("PROCRAFT_GOLDENS_OUT")?);
     std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+/// The dedicated CI witness directory for just the CPU built-in plugin fixtures.
+fn migration_witness_dir(by_hand: bool) -> Option<PathBuf> {
+    let root = PathBuf::from(std::env::var_os("MENRVA_MIGRATION_WITNESS_DIR")?);
+    let scope = if by_hand {
+        "imported-by-hand"
+    } else if std::env::var("CRAFT_PLUGIN_ENGINE").as_deref() == Ok("interpreter") {
+        "bundled-interpreter"
+    } else {
+        "bundled-default"
+    };
+    let dir = root.join(scope);
+    std::fs::create_dir_all(&dir).expect("create bundled migration witness directory");
     Some(dir)
 }
 
@@ -454,11 +654,12 @@ pub(crate) fn turned_on(dir: &str, on: &[&str], switches: bool) -> Arc<Plugins> 
 
 #[test]
 fn each_plugin_the_app_comes_with_answers_as_it_did_before_version_2() {
-    let kept = goldens("plugin_migrate_goldens.txt");
-    let out = goldens_out();
+    let configurations = configurations();
+    let (historical, current) = cpu_expectations(&configurations);
+    let out = migration_witness_dir(false).or_else(goldens_out);
     let mut made = String::new();
     let mut differ = Vec::new();
-    for (name, on, switches) in configurations() {
+    for (name, on, switches) in configurations {
         let dir = store(&format!("golden-{}", name.replace('/', "-")));
         let plugins = turned_on(&dir, &on, switches);
         let (sum, text) = digest(&plugins);
@@ -477,10 +678,8 @@ fn each_plugin_the_app_comes_with_answers_as_it_did_before_version_2() {
         if let Some(out) = &out {
             std::fs::write(out.join(format!("{}.txt", name.replace('/', "-"))), &text).unwrap();
         }
-        if let Some(was) = kept.get(&name)
-            && *was != sum
-        {
-            differ.push(name.clone());
+        if let Err(why) = compare_cpu_goldens(&name, &sum, &text, &historical, &current) {
+            differ.push(format!("{name}: {why}"));
         }
         drop(plugins);
         let _ = std::fs::remove_dir_all(&dir);
@@ -490,9 +689,6 @@ fn each_plugin_the_app_comes_with_answers_as_it_did_before_version_2() {
     }
     println!("{made}");
     assert!(differ.is_empty(), "these answer otherwise than before: {differ:?}");
-    if !kept.is_empty() {
-        assert_eq!(kept.len(), configurations().len(), "a golden for each configuration");
-    }
 }
 
 /// The same goldens, every plugin's module run on the interpreter (as on the iPad) where the
@@ -522,9 +718,12 @@ fn each_plugin_the_app_comes_with_answers_the_same_on_the_interpreter() {
 /// alone, exactly as when the app adds them.
 #[test]
 fn each_plugin_the_app_comes_with_answers_the_same_imported_by_hand_as_any_file() {
-    let kept = goldens("plugin_migrate_goldens.txt");
+    let configurations = configurations();
+    let (historical, current) = cpu_expectations(&configurations);
+    let witness = migration_witness_dir(true);
+    let mut made = String::new();
     let mut differ = Vec::new();
-    for (name, on, switches) in configurations() {
+    for (name, on, switches) in configurations {
         let dir = store(&format!("imported-{}", name.replace('/', "-")));
         let plugins = Plugins::with_store(dir.clone());
         for (file, bytes) in crate::bundled::BUNDLED {
@@ -541,14 +740,21 @@ fn each_plugin_the_app_comes_with_answers_the_same_imported_by_hand_as_any_file(
             }
         }
         let (sum, text) = digest(&plugins);
-        if kept.get(&name) != Some(&sum) {
+        if let Some(out) = &witness {
+            let _ = writeln!(made, "{name} {sum}");
+            std::fs::write(out.join(format!("{}.txt", name.replace('/', "-"))), &text).unwrap();
+        }
+        if let Err(why) = compare_cpu_goldens(&name, &sum, &text, &historical, &current) {
             if let Some(out) = goldens_out() {
                 std::fs::write(out.join(format!("{}-by-hand.txt", name.replace('/', "-"))), &text).unwrap();
             }
-            differ.push(name.clone());
+            differ.push(format!("{name}: {why}"));
         }
         drop(plugins);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    if let Some(out) = &witness {
+        std::fs::write(out.join("goldens.txt"), &made).unwrap();
     }
     assert!(differ.is_empty(), "imported by hand, these answer otherwise: {differ:?}");
 }

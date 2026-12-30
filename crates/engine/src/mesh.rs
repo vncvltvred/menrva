@@ -743,9 +743,12 @@ pub fn read_mtl(mtl: &str) -> Vec<Material> {
                 }
                 // Do not reinterpret XYZ, spectral, malformed or out-of-range
                 // Kd as an RGB multiplier merely because the old reader found numbers.
-                m.obj_diffuse_tint =
-                    (rest.len() == 3 && f.len() == 3 && f.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)))
-                        .then(|| [f[0], f[1], f[2]]);
+                m.obj_diffuse_tint = match f.as_slice() {
+                    &[r, g, b] if rest.len() == 3 && f.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)) => {
+                        Some([r, g, b])
+                    }
+                    _ => None,
+                };
             }
             "Pr" | "roughness" => m.roughness = number(),
             "Pm" | "metallic" => m.metallic = number(),
@@ -1021,6 +1024,8 @@ newmtl b
             ("Kd xyz .5 .25 .8\nmap_Kd color.png", None),
             ("Kd spectral curve.rfl .5\nmap_Kd color.png", None),
             ("Kd .5 bogus .25 .8\nmap_Kd color.png", None),
+            ("Kd .5 .25 .8\nmap_Kd color.png\nKd .5 .25", None),
+            ("Kd .5 .25 .8 .9\nmap_Kd color.png", None),
             ("Kd .5 .25 2\nmap_Kd color.png", None),
             ("Kd .5 NaN .8\nmap_Kd color.png", None),
             ("Kd .5 .25 .8", None),

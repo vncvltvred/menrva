@@ -1,6 +1,6 @@
 # ibisPaint brushes
 
-A plugin for Menrva and ToonCraft (using the historical compatibility IDs) (one file, a version 2 plugin naming both in its manifest's
+A plugin for ProCraft and ToonCraft (one file, a version 2 plugin naming both in its manifest's
 `apps`) that is a brush engine behind the `brush_engine` door (see the guide's "Brush engines of
 its own"). Brushes are shared as pictures of QR codes; this plugin reads those pictures, draws the
 brushes the way the app that made them draws them, has a brush studio of its own, and can save a
@@ -8,7 +8,7 @@ brush as a QR code picture again. It comes with the app, off.
 
 ## Trying it out
 
-1. Turn it on: Actions › Plugins in Menrva, Settings › Plugins in ToonCraft.
+1. Turn it on: Actions › Plugins in ProCraft, Settings › Plugins in ToonCraft.
 2. Get a brush's QR code as a picture (PNG, JPEG, WebP, GIF or BMP). A screenshot or a photo works
    if the code is sharp and whole; several codes in one picture all come in.
 3. In the brush library, tap **+**, import, and pick the picture. Each code becomes a brush, named
@@ -18,7 +18,7 @@ brush as a QR code picture again. It comes with the app, off.
 5. If something looks wrong, tell us: the picture you imported, what you drew, and a screenshot of
    the same stroke in the app the brush came from if you have one.
 
-With the plugin off, Menrva still reads the codes itself, on its own round brush: thickness,
+With the plugin off, ProCraft still reads the codes itself, on its own round brush: thickness,
 opacity, spacing, pressure and its curves, tapered ends, jitter and colour jitter, and speed on
 thickness. It says once per import when a brush uses something only the plugin draws (Watercolor,
 Double, timed ends, opacity by speed, blur, particles, blend modes, pictures). ToonCraft reads the

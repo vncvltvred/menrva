@@ -274,6 +274,12 @@ impl State {
                     traced: true,
                 }),
             );
+            // Only this window knows whether its glass has closed. The
+            // normal view has already claimed any copies it needs this frame.
+            // Picks and projection may render without glass while it is open.
+            if backdrop.is_none() {
+                canvas.let_go_of_glass_copies();
+            }
             // caches still being remade: another frame soon, and the artwork isn't shown yet
             let busy = canvas.busy();
             let packing = canvas.packing();
@@ -393,14 +399,41 @@ pub(crate) fn configure_with(
     size: (u32, u32),
     wide: bool,
 ) -> Option<wgpu::SurfaceConfiguration> {
+    let config = surface_configuration(caps, size, wide, gpu.conservative_graphics_compatibility())?;
+    apply_surface_configuration(gpu, surface, config)
+}
+
+/// This pure selector changes only the presentation target. The artwork's source profile,
+/// editable data and viewport remain unchanged; the frame renderer converts to the screen profile.
+pub(crate) fn surface_configuration(
+    caps: &wgpu::SurfaceCapabilities,
+    size: (u32, u32),
+    wide: bool,
+    conservative: bool,
+) -> Option<wgpu::SurfaceConfiguration> {
     // an 8-bit one first: a float surface (Rgba16Float, offered first on some Linux drivers) is
     // read by the compositor as linear, so the sRGB-encoded colours drawn on it show washed out
     let eight_bit = [wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureFormat::Rgba8Unorm];
-    let format = eight_bit
-        .into_iter()
-        .find(|f| caps.formats.contains(f))
-        .or_else(|| caps.formats.iter().copied().find(|f| !f.is_srgb()))
-        .or_else(|| caps.formats.first().copied())?;
+    let format = if conservative {
+        // The explicitly selected Android compatibility profile needs an ordinary 8-bit sRGB
+        // compositor target. Never ask for an unadvertised format or HDR/linear-float substitute.
+        if !caps.present_modes.contains(&wgpu::PresentMode::Fifo) {
+            return None;
+        }
+        eight_bit.into_iter().find(|f| {
+            caps.formats.contains(f)
+                && caps
+                    .format_capabilities
+                    .iter()
+                    .any(|fc| fc.format == *f && fc.color_spaces.contains(wgpu::SurfaceColorSpaces::SRGB))
+        })?
+    } else {
+        eight_bit
+            .into_iter()
+            .find(|f| caps.formats.contains(f))
+            .or_else(|| caps.formats.iter().copied().find(|f| !f.is_srgb()))
+            .or_else(|| caps.formats.first().copied())?
+    };
 
     // (a surface that presents no way at all can't be configured)
     caps.present_modes.first()?;
@@ -409,17 +442,18 @@ pub(crate) fn configure_with(
         format,
         width: size.0.max(1),
         height: size.1.max(1),
-        present_mode: present_mode(&caps.present_modes),
+        present_mode: if conservative { wgpu::PresentMode::Fifo } else { present_mode(&caps.present_modes) },
         desired_maximum_frame_latency: FRAME_LATENCY,
         alpha_mode: wgpu::CompositeAlphaMode::Auto,
         view_formats: Vec::new(),
-        color_space: wgpu::SurfaceColorSpace::Auto,
+        color_space: if conservative { wgpu::SurfaceColorSpace::Srgb } else { wgpu::SurfaceColorSpace::Auto },
     };
     if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque) {
         config.alpha_mode = wgpu::CompositeAlphaMode::Opaque;
     }
     // wide colour where the screen takes it: the canvas is shown in Display P3
-    let p3 = wide
+    let p3 = !conservative
+        && wide
         && caps
             .format_capabilities
             .iter()
@@ -427,7 +461,15 @@ pub(crate) fn configure_with(
     if p3 {
         config.color_space = wgpu::SurfaceColorSpace::DisplayP3;
     }
-    config.desired_maximum_frame_latency = FRAME_LATENCY;
+    config.desired_maximum_frame_latency = if conservative { 1 } else { FRAME_LATENCY };
+    Some(config)
+}
+
+pub(crate) fn apply_surface_configuration(
+    gpu: &Gpu,
+    surface: &wgpu::Surface<'_>,
+    config: wgpu::SurfaceConfiguration,
+) -> Option<wgpu::SurfaceConfiguration> {
     // a configure the GPU refuses (it couldn't come idle, other work sent meanwhile, as while an
     // artwork opens) is tried again at once, a few times; still refused, it leaves the surface
     // unconfigured: none, so the next frame tries again (else it stayed blank)
@@ -485,7 +527,54 @@ fn configure_tries(mut configure: impl FnMut() -> Option<String>) -> Result<u32,
 
 #[cfg(test)]
 mod tests {
-    use menrva_gpu::wgpu::PresentMode;
+    use menrva_gpu::wgpu::{self, PresentMode};
+
+    #[test]
+    fn compatibility_surface_uses_only_advertised_ordinary_srgb_fifo() {
+        use wgpu::{
+            CompositeAlphaMode, SurfaceColorSpace, SurfaceColorSpaces, SurfaceFormatCapabilities, TextureFormat,
+        };
+        let mut caps = wgpu::SurfaceCapabilities {
+            formats: vec![TextureFormat::Rgba16Float, TextureFormat::Bgra8Unorm, TextureFormat::Rgba8Unorm],
+            format_capabilities: vec![
+                SurfaceFormatCapabilities {
+                    format: TextureFormat::Rgba16Float,
+                    color_spaces: SurfaceColorSpaces::EXTENDED_SRGB_LINEAR,
+                },
+                SurfaceFormatCapabilities {
+                    format: TextureFormat::Bgra8Unorm,
+                    color_spaces: SurfaceColorSpaces::SRGB | SurfaceColorSpaces::DISPLAY_P3,
+                },
+                SurfaceFormatCapabilities { format: TextureFormat::Rgba8Unorm, color_spaces: SurfaceColorSpaces::SRGB },
+            ],
+            present_modes: vec![PresentMode::Mailbox, PresentMode::Fifo],
+            alpha_modes: vec![CompositeAlphaMode::Opaque],
+            usages: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        };
+        let ordinary = super::surface_configuration(&caps, (2456, 1600), true, false).unwrap();
+        assert_eq!(
+            (ordinary.format, ordinary.present_mode, ordinary.color_space),
+            (TextureFormat::Bgra8Unorm, PresentMode::Mailbox, SurfaceColorSpace::DisplayP3)
+        );
+        let selected = super::surface_configuration(&caps, (2456, 1600), true, true).unwrap();
+        assert_eq!(
+            (selected.format, selected.present_mode, selected.color_space),
+            (TextureFormat::Bgra8Unorm, PresentMode::Fifo, SurfaceColorSpace::Srgb)
+        );
+        assert_eq!((selected.width, selected.height, selected.desired_maximum_frame_latency), (2456, 1600, 1));
+        assert!(selected.view_formats.is_empty());
+        assert_eq!(selected.alpha_mode, CompositeAlphaMode::Opaque);
+        assert_eq!(super::surface_configuration(&caps, (2456, 1600), false, true), Some(selected));
+        caps.formats.retain(|f| *f != TextureFormat::Bgra8Unorm);
+        assert_eq!(super::surface_configuration(&caps, (1, 1), true, true).unwrap().format, TextureFormat::Rgba8Unorm);
+        caps.present_modes.retain(|m| *m != PresentMode::Fifo);
+        assert!(super::surface_configuration(&caps, (1, 1), true, true).is_none());
+        caps.present_modes.push(PresentMode::Fifo);
+        caps.format_capabilities.retain(|f| f.format != TextureFormat::Rgba8Unorm);
+        assert!(super::surface_configuration(&caps, (1, 1), false, true).is_none());
+        // The same profile's refusal cannot change the ordinary configuration policy.
+        assert!(super::surface_configuration(&caps, (1, 1), false, false).is_some());
+    }
 
     /// As a Galaxy Tab S10 Ultra's log had it: a configure refused for the GPU not coming idle
     /// (another thread's work sent meanwhile) is tried again at once, and the canvas shows as soon

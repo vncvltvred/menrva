@@ -154,7 +154,7 @@ impl State {
     fn make_saved_selection_history_room(&mut self) {
         self.prune_saved_selection_history();
         while self.saved_selection_steps.len() >= MOST_SAVED_SELECTION_STEPS {
-            let oldest = &self.saved_selection_steps[0];
+            let Some(oldest) = self.saved_selection_steps.first() else { break };
             let (owner, step) = (oldest.canvas, oldest.step);
             if let Some(canvas) = self.saved_selection_history_canvas_mut(owner) {
                 canvas.forget_history_through(step);

@@ -36,13 +36,6 @@ pub enum Axis {
 }
 impl Axis {
     pub const ALL: [Self; 3] = [Self::S, Self::P, Self::Unpolarized];
-    fn index(self) -> usize {
-        match self {
-            Self::S => 0,
-            Self::P => 1,
-            Self::Unpolarized => 2,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -96,9 +89,16 @@ impl AxisSpectrum {
         self.phase_average
     }
     fn average(a: &Self, b: &Self) -> Self {
+        let mean = |left: &Spectrum, right: &Spectrum| {
+            let mut values = *left;
+            for (x, &y) in values.iter_mut().zip(right) {
+                *x = (*x + y) * 0.5;
+            }
+            values
+        };
         Self {
-            reflected: std::array::from_fn(|i| (a.reflected[i] + b.reflected[i]) * 0.5),
-            transmitted: std::array::from_fn(|i| (a.transmitted[i] + b.transmitted[i]) * 0.5),
+            reflected: mean(&a.reflected, &b.reflected),
+            transmitted: mean(&a.transmitted, &b.transmitted),
             phase_average: a.phase_average.average(b.phase_average),
         }
     }
@@ -112,7 +112,12 @@ pub struct FilmSpectrum {
 }
 impl FilmSpectrum {
     pub fn axis(&self, axis: Axis) -> &AxisSpectrum {
-        &self.axes[axis.index()]
+        let [s, p, unpolarized] = &self.axes;
+        match axis {
+            Axis::S => s,
+            Axis::P => p,
+            Axis::Unpolarized => unpolarized,
+        }
     }
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -205,9 +210,8 @@ impl PhaseSamples {
     fn new(phase_nm: f64) -> Self {
         Self { phase_nm, squares: [None; N] }
     }
-    fn at(&mut self, i: usize, wavelength: u16) -> PhaseSquares {
-        let phase_nm = self.phase_nm;
-        *self.squares[i].get_or_insert_with(|| {
+    fn cached(slot: &mut Option<PhaseSquares>, phase_nm: f64, wavelength: u16) -> PhaseSquares {
+        *slot.get_or_insert_with(|| {
             #[cfg(test)]
             COHERENT_PHASE_WORK.with(|work| work.set(work.get() + 1));
             let (sin, cos) = (phase_nm / f64::from(wavelength)).sin_cos();
@@ -244,16 +248,17 @@ fn spectrum_axis(q: [f64; 3], zero_thickness: bool, phases: &mut PhaseSamples) -
     let mut reflected = [0.; N];
     let mut transmitted = [0.; N];
     let direct = Interface::between(q0, q2).direct();
-    for (i, wavelength) in mix::wavelengths().into_iter().enumerate() {
+    let outputs = reflected.iter_mut().zip(&mut transmitted);
+    for ((wavelength, slot), (r, t)) in mix::wavelengths().into_iter().zip(&mut phases.squares).zip(outputs) {
         let power = if zero_thickness {
             // The absent layer is exactly the direct entrance/exit
             // boundary, not a thickness-independent incoherent film.
             direct
         } else {
-            coherent(front, back, || phases.at(i, wavelength))?
+            coherent(front, back, || PhaseSamples::cached(slot, phases.phase_nm, wavelength))?
         };
-        reflected[i] = power.reflected;
-        transmitted[i] = power.transmitted;
+        *r = power.reflected;
+        *t = power.transmitted;
     }
     Ok(AxisSpectrum { reflected, transmitted, phase_average })
 }
@@ -270,7 +275,7 @@ pub fn spectrum(film: Film, incidence: f64) -> Result<FilmSpectrum, Error> {
     if !bounded(incidence, 0., MAX_INCIDENCE) {
         return Err(Error::Incidence);
     }
-    let [n0, _, _] = film.indices;
+    let [n0, n1, n2] = film.indices;
     let tangent = n0 * incidence.to_radians().sin();
     let sin = film.indices.map(|n| tangent / n);
     // Strict admission for all three propagating real directions. Do
@@ -283,9 +288,10 @@ pub fn spectrum(film: Film, incidence: f64) -> Result<FilmSpectrum, Error> {
     if cos.into_iter().any(|v| v < MIN_COSINE || !v.is_finite()) {
         return Err(Error::Propagation);
     }
-    let q_s = std::array::from_fn(|i| film.indices[i] * cos[i]);
-    let q_p = std::array::from_fn(|i| film.indices[i] / cos[i]);
-    let phase_nm = 2. * std::f64::consts::PI * film.indices[1] * film.thickness_nm * cos[1];
+    let [c0, c1, c2] = cos;
+    let q_s = [n0 * c0, n1 * c1, n2 * c2];
+    let q_p = [n0 / c0, n1 / c1, n2 / c2];
+    let phase_nm = 2. * std::f64::consts::PI * n1 * film.thickness_nm * c1;
     let mut phases = PhaseSamples::new(phase_nm);
     let s = spectrum_axis(q_s, film.thickness_nm == 0., &mut phases)?;
     let p = spectrum_axis(q_p, film.thickness_nm == 0., &mut phases)?;

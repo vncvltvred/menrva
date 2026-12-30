@@ -72,18 +72,14 @@ fn paint(ui: &Ui, grid: DevicePlate<SIDE>, plate: Plate, s: &Study) {
     mesh.add_colored_rect(grid.rect(), srgb(of_hex(GROUND)));
     let cells = mask(plate);
     let fill = srgb(of_hex(s.sample(plate).rgb()));
-    for y in 0..SIDE {
+    for (y, row) in cells.as_chunks::<SIDE>().0.iter().enumerate() {
         let mut x = 0;
-        while x < SIDE {
-            if !cells[y * SIDE + x] {
-                x += 1;
-                continue;
-            }
+        for run in row.chunk_by(|a, b| a == b) {
             let start = x;
-            while x < SIDE && cells[y * SIDE + x] {
-                x += 1;
+            x += run.len();
+            if let [true, ..] = run {
+                mesh.add_colored_rect(grid.span(start, y, x, y + 1), fill);
             }
-            mesh.add_colored_rect(grid.span(start, y, x, y + 1), fill);
         }
     }
     ui.painter().add(egui::Shape::mesh(mesh));
@@ -137,6 +133,7 @@ impl State {
                 self.editing = plate;
             }
         }
+        let Some(ab) = self.ab.get_mut(self.editing.index()) else { return };
         for (i, (r, (axis, delta, title, hint))) in choices::<4>(row(ui, width, 26.))
             .into_iter()
             .zip([
@@ -151,10 +148,10 @@ impl State {
             {
                 self.hits.step[i] = Some(r);
             }
-            let ab = &mut self.ab[self.editing.index()];
-            let next = (ab[axis] + delta).clamp(-LIMIT, LIMIT);
-            if control(ui, r, base.with(("step", i)), title, false, next != ab[axis]).on_hover_text(hint).clicked() {
-                ab[axis] = next;
+            let Some(component) = ab.get_mut(axis) else { return };
+            let next = (*component + delta).clamp(-LIMIT, LIMIT);
+            if control(ui, r, base.with(("step", i)), title, false, next != *component).on_hover_text(hint).clicked() {
+                *component = next;
             }
         }
         let [reset, swap] = halves(row(ui, width, 26.));
@@ -163,7 +160,6 @@ impl State {
             self.hits.reset = Some(reset);
             self.hits.swap = Some(swap);
         }
-        let ab = &mut self.ab[self.editing.index()];
         if control(ui, reset, base.with("reset"), tr("Reset active to neutral"), false, *ab != [0; 2]).clicked() {
             *ab = [0; 2];
         }
@@ -352,7 +348,7 @@ mod tests {
             // mechanism used by docked and floating panels.
             let out = ctx.run_ui(raw, |ui| {
                 ui.ctx().set_transform_layer(ui.layer_id(), transform);
-                state.show(ui, width, Id::new("native familiar pixel grid"));
+                state.show(ui, width, Id::unique("native familiar pixel grid"));
             });
             assert_eq!(out.pixels_per_point, ppp);
             let rects = state.hits.plates.expect("both whole plates must be reachable");
@@ -410,8 +406,7 @@ mod tests {
         let ctx = Context::default();
         crate::look::install_fonts(&ctx);
         let session = CanvasSession::new(32, 32);
-        let mut colours = Colours::default();
-        colours.mode = Mode::Munsell;
+        let mut colours = Colours { mode: Mode::Munsell, ..Default::default() };
         let current = 0x35547B;
         colours.set_rgb(&session, current);
         session.set_brush_opacity(0.37);
@@ -420,17 +415,24 @@ mod tests {
         colours.munsell.sync(current);
         colours.munsell.candidate = Some(candidate);
         let mut turn = 0;
+        let mut texture_frames = Vec::new();
         let mut frame = |colours: &mut Colours, events| {
             turn += 1;
-            ctx.run_ui(
+            let mut out = ctx.run_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(700., 1200.))),
                     time: Some(f64::from(turn) / 60.),
                     events,
                     ..Default::default()
                 },
-                |ui| colours.munsell.context_lab(ui, 300., Id::new("familiar shape context"), candidate, current),
-            )
+                |ui| colours.munsell.context_lab(ui, 300., Id::unique("familiar shape context"), candidate, current),
+            );
+            // Keep the texture commands for each input frame alongside the shapes and clipboard evidence.
+            let set = std::mem::take(&mut out.textures_delta.set);
+            let free = std::mem::take(&mut out.textures_delta.free);
+            texture_frames.push((set, free));
+            assert!(out.textures_delta.is_empty());
+            out
         };
         let pointer = |at, pressed| {
             vec![
@@ -502,6 +504,15 @@ mod tests {
             (session.color(), session.info().opacity, colours.history.colours(), colours.palettes.list()),
             before
         );
+        // One warmup and 43 press/release pairs.
+        assert_eq!(texture_frames.len(), 87);
+        let atlas = egui::TextureId::default();
+        let initial = texture_frames.first().and_then(|(set, _)| set.get(&atlas)).unwrap();
+        let upload = initial.first().unwrap();
+        assert!(upload.is_whole());
+        let egui::ImageData::Color(image) = &upload.image;
+        assert_eq!(image.pixels.first(), Some(&egui::Color32::WHITE));
+        assert!(texture_frames.iter().all(|(_, free)| !free.contains(&atlas)));
         eprintln!("NATIVE CONTEXT FAMILIAR SHAPE ACTUAL INPUT, EXACT PLATES, COPY AND NONCOMMIT EXECUTED");
     }
 }

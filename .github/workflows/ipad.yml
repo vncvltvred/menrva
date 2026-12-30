@@ -190,4 +190,6 @@ jobs:
         with:
           name: ipad-screens
           path: screens/*
+          # simctl screenshots are already PNG-compressed; avoid recompressing their bytes.
+          compression-level: 0
           if-no-files-found: error

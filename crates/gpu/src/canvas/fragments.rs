@@ -41,6 +41,7 @@ pub(super) const WINDOW_MOST: u64 = 16 << 20;
 /// them, both kept in integers holding each float's bits; and the adjustment's last pass showing
 /// the layer through that field.
 pub(super) struct LiquifyBits {
+    truncate_sum: bool,
     sums: wgpu::RenderPipeline,
     sums_layout: wgpu::BindGroupLayout,
     step: wgpu::RenderPipeline,
@@ -320,6 +321,7 @@ impl LiquifyBits {
         uniform_layout: &wgpu::BindGroupLayout,
         transform_layout: &wgpu::BindGroupLayout,
         filter_module: &wgpu::ShaderModule,
+        truncate_sum: bool,
     ) -> LiquifyBits {
         let layout = |label, groups: &[Option<&wgpu::BindGroupLayout>]| {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -379,6 +381,7 @@ impl LiquifyBits {
         let shown_pipeline_layout =
             layout("liquified in integers", &[Some(transform_layout), Some(uniform_layout), Some(&shown_layout)]);
         LiquifyBits {
+            truncate_sum,
             sums: pipeline(
                 "liquify sums in integers",
                 &sums_pipeline_layout,
@@ -1565,8 +1568,9 @@ impl Canvas {
             if stamps.is_empty() { vec![&[]] } else { stamps.chunks(LIQUIFY_LOT_MOST).collect() };
         let mut latest = 0;
         for (k, lot) in lots.into_iter().enumerate() {
+            let rounding = if bits.truncate_sum { 1.0 } else { 0.0 };
             let mut data: Vec<[f32; 4]> =
-                vec![[lot.len() as f32, if k > 0 { 1.0 } else { 0.0 }, 0.0, 0.0], canvas, area];
+                vec![[lot.len() as f32, if k > 0 { 1.0 } else { 0.0 }, rounding, 0.0], canvas, area];
             for st in lot {
                 let (mode, narrow) = st.mode.code();
                 data.push([st.centre[0], st.centre[1], st.radius.max(LIQUIFY_LEAST_RADIUS), st.amount]);

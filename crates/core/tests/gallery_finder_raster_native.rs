@@ -42,7 +42,8 @@ impl Fixture {
             ThumbnailImage { width: 3, height: 2, rgba: STRAIGHT.to_vec() },
             TITLE.to_owned(),
         );
-        session.save(f.art().to_string_lossy().into_owned()).expect("native saved ordinary raster");
+        let saved = session.save(f.art().to_string_lossy().into_owned());
+        assert!(saved.is_ok(), "native saved ordinary raster: {saved:?}");
         drop(session);
         let raw: serde_json::Value = serde_json::from_slice(&fs::read(f.manifest()).unwrap()).unwrap();
         assert_eq!(raw["format"], "procraft-artwork");

@@ -83,6 +83,7 @@ import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativePaint
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalView
@@ -1282,7 +1283,8 @@ private const val DRAGGED_ALPHA = 0.3f
 private val DropWash = Color(0x800064DC)
 
 /** How long a dragged artwork rests on a stack (or a stack's way back) before it opens (the gallery): the shared core's. */
-private val SPRING_MS = hex.vncvltvred.menrva.core.gallerySpringMs()
+// Do not load the native core when a gallery helper unrelated to dragging is first called.
+private val SPRING_MS by lazy { hex.vncvltvred.menrva.core.gallerySpringMs() }
 
 /** Where the gallery's own drags land: the grid showing (its state, and its place and height in the root), and a stack's way back. */
 private class DropPlaces {
@@ -1984,7 +1986,7 @@ private fun Thumbnail(a: Artwork, version: Int, chosen: Boolean? = null, wash: B
                     val shadow = Paint().apply {
                         color = ThumbShadow
                         // a Gaussian 2 across (the blur's radius as the framework takes it)
-                        asFrameworkPaint().maskFilter = BlurMaskFilter((2.dp.toPx() - 0.5f) / 0.57735f, BlurMaskFilter.Blur.NORMAL)
+                        nativePaint.maskFilter = BlurMaskFilter((2.dp.toPx() - 0.5f) / 0.57735f, BlurMaskFilter.Blur.NORMAL)
                     }
                     val drop = ThumbShadowDrop.toPx()
                     canvas.drawRoundRect(0f, drop, size.width, size.height + drop, 8.dp.toPx(), 8.dp.toPx(), shadow)

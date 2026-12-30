@@ -90,7 +90,7 @@ fn admitted(index: usize) -> bool {
 }
 fn neutral_index(value: u8) -> Option<usize> {
     static NEUTRALS: std::sync::OnceLock<[Option<usize>; 11]> = std::sync::OnceLock::new();
-    if value % 10 != 0 {
+    if !value.is_multiple_of(10) {
         return None;
     }
     NEUTRALS
@@ -726,10 +726,18 @@ mod tests {
                     if let Some(c) = clip {
                         ui.set_clip_rect(c);
                     }
-                    picker.context_lab(ui, width, Id::new("native circular device phase"), id, 0x35547B);
+                    picker.context_lab(ui, width, Id::unique("native circular device phase"), id, 0x35547B);
                 })
             };
+            let take_textures = |out: &mut egui::FullOutput| {
+                let set = std::mem::take(&mut out.textures_delta.set);
+                let free = std::mem::take(&mut out.textures_delta.free);
+                assert!(out.textures_delta.is_empty());
+                (set, free)
+            };
             let mut out = frame(&mut picker, None);
+            // Keep the real commands safe across geometry checks, then submit the complete frame.
+            let (mut uploads, mut frees) = take_textures(&mut out);
             let original = picker.study.context.hits.circles.expect("initial complete actual field pair");
             let mut viewport = None;
             if compact {
@@ -738,8 +746,11 @@ mod tests {
                 let clip = Rect::from_min_size(pos2(0., original.row.top() - 1.), vec2(drawing.x, 104.));
                 let mut delta = std::mem::take(&mut out.textures_delta);
                 out = frame(&mut picker, Some(clip));
+                delta.set = uploads;
+                delta.free = frees;
                 delta.append(std::mem::take(&mut out.textures_delta));
                 out.textures_delta = delta;
+                (uploads, frees) = take_textures(&mut out);
                 viewport = Some(clip);
             }
             assert_eq!(out.pixels_per_point, ppp);
@@ -788,6 +799,11 @@ mod tests {
                         .any(|(p, r, c)| *p == at && (*r / radius - size.ratio()).abs() < 1e-5 && *c == sample)
                 );
             }
+            let atlas = egui::TextureId::default();
+            let first = uploads.get(&atlas).and_then(|deltas| deltas.first()).unwrap();
+            assert!(first.is_whole());
+            out.textures_delta.set = uploads;
+            out.textures_delta.free = frees;
             let (screen, pixels) = native_pixels(&gpu, &ctx, out, drawing);
             let pixel = |p: Pos2, dx: i32, dy: i32| {
                 let x = p.x.floor() as i32 + dx;
@@ -840,15 +856,21 @@ mod tests {
             // Context must remove those now-incomplete stimuli entirely,
             // rather than display one unfairly clipped comparison.
             let clip = Rect::from_min_size(pos2(0., pair.row.center().y), vec2(drawing.x, 104.));
-            let cut = frame(&mut picker, Some(clip));
+            let mut cut = frame(&mut picker, Some(clip));
+            let cut_textures = take_textures(&mut cut);
             assert!(picker.study.context.hits.circles.is_none());
             let mut circles = Vec::new();
             for s in &cut.shapes {
                 collect(&s.shape, &mut circles);
             }
             assert!(circles.is_empty());
-            let _ = frame(&mut picker, None);
+            let mut restored = frame(&mut picker, None);
+            let restored_textures = take_textures(&mut restored);
             assert!(picker.study.context.hits.circles.is_some());
+            for (set, free) in [cut_textures, restored_textures] {
+                assert!(set.values().all(|changes| !changes.is_empty()));
+                assert!(!free.contains(&atlas));
+            }
         }
         assert_eq!(gpu.errors(), 0);
         eprintln!("NATIVE CONTEXT CIRCLES ACTUAL WGPU PHASE, AA, COMPACT FIT AND CLIPPING EXECUTED");
@@ -907,8 +929,7 @@ mod tests {
 
         let candidate = lookup_notation("N 0/").unwrap();
         assert_eq!(chips()[candidate].rgb, 0);
-        let mut picker = MunsellPicker::default();
-        picker.candidate = Some(candidate);
+        let mut picker = MunsellPicker { candidate: Some(candidate), ..Default::default() };
         let ctx = Context::default();
         crate::look::install_fonts(&ctx);
         for (rgb, conditions, expected, label) in [
@@ -928,7 +949,7 @@ mod tests {
                     // The new compact values must also remain legible in
                     // a narrow color dock, not only this large test stage.
                     let width = if conditions == high { 320. } else { 700. };
-                    picker.appearance_lab(ui, width, Id::new("R86 native hue display"), candidate, rgb, None)
+                    picker.appearance_lab(ui, width, Id::unique("R86 native hue display"), candidate, rgb, None)
                 },
             );
             out.textures_delta.clear();
@@ -960,17 +981,24 @@ mod tests {
         crate::look::install_fonts(&ctx);
         let mut picker = MunsellPicker::default();
         let mut turn = 0;
+        // No painter runs here. Keep each frame's actual uploads and frees
+        // alongside the shape and clipboard checks.
+        let mut texture_observations = Vec::new();
         let mut frame = |picker: &mut MunsellPicker, id, events| {
             turn += 1;
-            ctx.run_ui(
+            let mut out = ctx.run_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 1200.))),
                     time: Some(f64::from(turn) / 60.0),
                     events,
                     ..Default::default()
                 },
-                |ui| picker.appearance_lab(ui, 700., Id::new("native source coordinates"), id, 0x35547B, None),
-            )
+                |ui| picker.appearance_lab(ui, 700., Id::unique("native source coordinates"), id, 0x35547B, None),
+            );
+            texture_observations
+                .push((std::mem::take(&mut out.textures_delta.set), std::mem::take(&mut out.textures_delta.free)));
+            assert!(out.textures_delta.is_empty());
+            out
         };
         for (notation, source_xy, sample_xy, basis) in [
             ("N 0/", [0.31006, 0.31616], None, "ideal neutral reference white"),
@@ -1033,6 +1061,8 @@ mod tests {
             let cache = picker.study.appearance.cache.unwrap();
             assert_eq!((cache.0, cache.1), (0x35547B, chips()[id].rgb));
         }
+        assert_eq!(texture_observations.len(), turn as usize, "every frame's texture commands observed");
+        assert!(texture_observations.iter().any(|(set, _)| !set.is_empty()), "actual texture updates observed");
         eprintln!("NATIVE APPEARANCE SOURCE XY AND BLACK COPY EXECUTED");
     }
 
@@ -1088,8 +1118,7 @@ mod tests {
         let raw = 0xFFFFFF; // the actual existing ICC nominal display-white rule
         let session = CanvasSession::new(32, 32);
         assert!(session.set_new_profile(Profile::DisplayP3.name().to_owned()));
-        let mut c = Colours::default();
-        c.mode = Mode::Munsell;
+        let mut c = Colours { mode: Mode::Munsell, ..Default::default() };
         c.set_rgb(&session, raw);
         session.set_brush_opacity(0.37);
         let snapshot = |c: &Colours| {
@@ -1267,24 +1296,20 @@ mod tests {
         let base = chips()[id];
         let steps = s.neighbors(id);
         assert!(steps.iter().all(Option::is_some));
-        for (i, step) in steps.into_iter().enumerate() {
-            let c = chips()[step.unwrap()];
-            assert!(c.in_gamut);
-            match i {
-                0 | 1 => {
-                    assert_eq!((c.hue, c.chroma), (base.hue, base.chroma));
-                    assert_eq!(c.value_tenths > base.value_tenths, i == 1);
-                }
-                2 | 3 => {
-                    assert_eq!((c.hue, c.value_tenths), (base.hue, base.value_tenths));
-                    assert_eq!(c.chroma > base.chroma, i == 3);
-                }
-                4 | 5 => {
-                    assert_eq!((c.value_tenths, c.chroma), (base.value_tenths, base.chroma));
-                    assert_eq!(c.hue, Some((base.hue.unwrap() + if i == 4 { 39 } else { 1 }) % 40));
-                }
-                _ => unreachable!(),
-            }
+        let neighbors = steps.map(|step| chips()[step.unwrap()]);
+        assert!(neighbors.iter().all(|c| c.in_gamut));
+        let [darker, lighter, duller, brighter, previous, next] = neighbors;
+        for (c, up) in [(darker, false), (lighter, true)] {
+            assert_eq!((c.hue, c.chroma), (base.hue, base.chroma));
+            assert_eq!(c.value_tenths > base.value_tenths, up);
+        }
+        for (c, up) in [(duller, false), (brighter, true)] {
+            assert_eq!((c.hue, c.value_tenths), (base.hue, base.value_tenths));
+            assert_eq!(c.chroma > base.chroma, up);
+        }
+        for (c, delta) in [(previous, 39), (next, 1)] {
+            assert_eq!((c.value_tenths, c.chroma), (base.value_tenths, base.chroma));
+            assert_eq!(c.hue, Some((base.hue.unwrap() + delta) % 40));
         }
         s.side = Side::B;
         assert!(s.assign(other));
@@ -1384,8 +1409,7 @@ mod tests {
             (Context::default(), crate::look::Look::default(), crate::colour_drop::ColourDrop::default());
         crate::look::install_fonts(&ctx);
         let session = CanvasSession::new(64, 64);
-        let mut colours = Colours::default();
-        colours.mode = Mode::Munsell;
+        let mut colours = Colours { mode: Mode::Munsell, ..Default::default() };
         let current = 0x35547B;
         colours.set_rgb(&session, current);
         session.set_brush_opacity(0.37);

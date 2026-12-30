@@ -38,17 +38,19 @@ struct Hits {
 /// interpolation between different source sRGB codes.
 fn paint(ui: &Ui, grid: DevicePlate<SIDE>, cells: &[Cell; CELLS], s: &Study) {
     let mut mesh = egui::Mesh::default();
-    let colors = s.rgb().map(|code| srgb(of_hex(code)));
-    for y in 0..SIDE {
+    let [a, b, center] = s.rgb().map(|code| srgb(of_hex(code)));
+    for (y, row) in cells.as_chunks::<SIDE>().0.iter().enumerate() {
         let mut x = 0;
-        while x < SIDE {
-            let role = cells[y * SIDE + x];
+        for run in row.chunk_by(|a, b| a == b) {
+            let Some(role) = run.first() else { return };
+            let color = match role {
+                Cell::GroundA => a,
+                Cell::GroundB => b,
+                Cell::Center => center,
+            };
             let left = x;
-            x += 1;
-            while x < SIDE && cells[y * SIDE + x] == role {
-                x += 1;
-            }
-            mesh.add_colored_rect(grid.span(left, y, x, y + 1), colors[role.index()]);
+            x += run.len();
+            mesh.add_colored_rect(grid.span(left, y, x, y + 1), color);
         }
     }
     ui.painter().add(egui::Shape::mesh(mesh));
@@ -118,8 +120,8 @@ impl State {
         } else {
             false
         };
-        for (i, title) in [tr("Ground A"), tr("Ground B"), tr("Identical center")].into_iter().enumerate() {
-            sample_label(ui, width, title, ids[i]);
+        for (title, id) in [tr("Ground A"), tr("Ground B"), tr("Identical center")].into_iter().zip(ids) {
+            sample_label(ui, width, title, id);
         }
         line(ui, width, 17., tr("Each plate: 64 A + 64 B + 16 center cells."), 10.5, Weight::Regular);
         line(
@@ -182,14 +184,14 @@ mod tests {
         let pattern = old_counts(actual.patterned());
         assert_eq!(split, [6868, 6827, 1681]);
         assert_eq!(pattern, [6827, 6868, 1681]);
-        let nominal_y = [0.19342982468895048, 0.5775804404296506, 0.19363960211566555];
+        let nominal_y = [0.19359348138527332, 0.5775804404296505, 0.19363960211566555];
         let mean = |counts: [usize; 3]| {
             counts.into_iter().zip(nominal_y).map(|(n, y)| n as f64 * y).sum::<f64>()
                 / (counts.iter().sum::<usize>() as f64)
         };
-        assert!((mean(split) - 0.3640170313432213).abs() < 1e-12);
-        assert!((mean(pattern) - 0.3650413663617807).abs() < 1e-12);
-        assert!((actual.relative_y() - 0.3641867402877856).abs() < 1e-12);
+        assert!((mean(split) - 0.36409013190190653).abs() < 1e-12);
+        assert!((mean(pattern) - 0.36511403053099206).abs() < 1e-12);
+        assert!((actual.relative_y() - 0.3642594765972623).abs() < 1e-12);
         let slots = [
             Rect::from_min_size(pos2(0.25, 0.25), vec2(124., 124.)),
             Rect::from_min_size(pos2(150.25, 0.25), vec2(124., 124.)),
@@ -222,7 +224,7 @@ mod tests {
             raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
             let out = ctx.run_ui(raw, |ui| {
                 ui.ctx().set_transform_layer(ui.layer_id(), transform);
-                state.show(ui, width, Id::new("native weave device pixel grid"), ids);
+                state.show(ui, width, Id::unique("native weave device pixel grid"), ids);
             });
             assert_eq!(out.pixels_per_point, ppp);
             let rects = state.hits.plates.expect("complete matched-area pair");
@@ -269,7 +271,7 @@ mod tests {
                     assert_eq!(count, totals);
                 }
             }
-            assert!((actual.relative_y() - 0.3641867402877856).abs() < 1e-12);
+            assert!((actual.relative_y() - 0.3642594765972623).abs() < 1e-12);
         }
         assert_eq!(gpu.errors(), 0);
         eprintln!("NATIVE PATTERNED SURROUND ALL NINE LAYOUTS AND ONE-PIXEL GRID ACTUAL WGPU READBACK EXECUTED");
@@ -282,15 +284,24 @@ mod tests {
         let ids = ["5G 5/2", "N 8/", "5R 5/2"].map(|v| lookup_notation(v).unwrap());
         let mut state = State { open: true, pattern: Pattern::Columns, pitch: Pitch::Medium, ..Default::default() };
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(420., 640.));
-        let _ = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            state.show(ui, 300., Id::new("native weave clipping"), ids)
+        let mut texture_frames = Vec::new();
+        let mut observe = |out: &mut egui::FullOutput| {
+            let set = std::mem::take(&mut out.textures_delta.set);
+            let free = std::mem::take(&mut out.textures_delta.free);
+            texture_frames.push((set, free));
+            assert!(out.textures_delta.is_empty());
+        };
+        let mut initial = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            state.show(ui, 300., Id::unique("native weave clipping"), ids)
         });
+        observe(&mut initial);
         let clip = Rect::from_min_max(pos2(0., state.hits.plates.unwrap()[0].center().y), screen.max);
         let source = study(ids, state.pattern, state.pitch).unwrap().receipt();
-        let clipped = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut clipped = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             ui.set_clip_rect(clip);
-            state.show(ui, 300., Id::new("native weave clipping"), ids);
+            state.show(ui, 300., Id::unique("native weave clipping"), ids);
         });
+        observe(&mut clipped);
         // There must be no source-color grid mesh at all, not merely a
         // missing test handle on a cropped stimulus.
         let mut clipped_fills = Vec::new();
@@ -300,13 +311,15 @@ mod tests {
         let codes = study(ids, state.pattern, state.pitch).unwrap().rgb().map(|c| srgb(of_hex(c)));
         assert!(clipped_fills.iter().all(|(_, c)| !codes.contains(c)));
         assert!(state.hits.plates.is_none());
-        let _ = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            state.show(ui, 30., Id::new("native weave clipping"), ids)
+        let mut narrow = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            state.show(ui, 30., Id::unique("native weave clipping"), ids)
         });
+        observe(&mut narrow);
         assert!(state.hits.plates.is_none());
-        let out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            state.show(ui, 300., Id::new("native weave clipping"), ids)
+        let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            state.show(ui, 300., Id::unique("native weave clipping"), ids)
         });
+        observe(&mut out);
         assert!(state.hits.plates.is_some());
         let mut fills = Vec::new();
         for shape in &out.shapes {
@@ -314,6 +327,14 @@ mod tests {
         }
         assert!(!fills.is_empty());
         assert_eq!(study(ids, state.pattern, state.pitch).unwrap().receipt(), source);
+        assert_eq!(texture_frames.len(), 4);
+        let atlas = egui::TextureId::default();
+        let initial = texture_frames.first().and_then(|(set, _)| set.get(&atlas)).unwrap();
+        let upload = initial.first().unwrap();
+        assert!(upload.is_whole());
+        let egui::ImageData::Color(image) = &upload.image;
+        assert_eq!(image.pixels.first(), Some(&egui::Color32::WHITE));
+        assert!(texture_frames.iter().all(|(_, free)| !free.contains(&atlas)));
         eprintln!("NATIVE PATTERNED SURROUND PARTIAL AND TOO-SMALL REFUSAL AND RESTORATION EXECUTED");
     }
 
@@ -324,17 +345,24 @@ mod tests {
         crate::look::install_fonts(&ctx);
         let ids = ["5G 5/2", "N 8/", "5R 5/2"].map(|v| lookup_notation(v).unwrap());
         let mut turn = 0;
+        let mut texture_frames = Vec::new();
         let mut frame = |s: &mut State, ids, events| {
             turn += 1;
-            ctx.run_ui(
+            let mut out = ctx.run_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(650., 800.))),
                     time: Some(f64::from(turn) / 60.),
                     events,
                     ..Default::default()
                 },
-                |ui| s.show(ui, 300., Id::new("native weave"), ids),
-            )
+                |ui| s.show(ui, 300., Id::unique("native weave"), ids),
+            );
+            // Keep the texture commands for each input frame alongside the shapes and clipboard evidence.
+            let set = std::mem::take(&mut out.textures_delta.set);
+            let free = std::mem::take(&mut out.textures_delta.free);
+            texture_frames.push((set, free));
+            assert!(out.textures_delta.is_empty());
+            out
         };
         let pointer = |at, pressed| {
             vec![
@@ -400,6 +428,15 @@ mod tests {
         let _ = frame(&mut s, ids, vec![]);
         assert!(s.hits.plates.is_some());
         assert_eq!((s.pattern, s.pitch), (Pattern::Checker, Pitch::Coarse));
+        // Warmup, four press/release pairs, two inspections, refusal and recovery.
+        assert_eq!(texture_frames.len(), 13);
+        let atlas = egui::TextureId::default();
+        let initial = texture_frames.first().and_then(|(set, _)| set.get(&atlas)).unwrap();
+        let upload = initial.first().unwrap();
+        assert!(upload.is_whole());
+        let egui::ImageData::Color(image) = &upload.image;
+        assert_eq!(image.pixels.first(), Some(&egui::Color32::WHITE));
+        assert!(texture_frames.iter().all(|(_, free)| !free.contains(&atlas)));
         eprintln!("NATIVE PATTERNED SURROUND ACTUAL PLATES, INPUT AND COPY EXECUTED");
     }
 }

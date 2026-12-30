@@ -418,10 +418,9 @@ impl ConditioningPanel {
             }
             if ui.button(tr("Import drawdown CSV")).clicked()
                 && let Some(chosen) = PigmentPanel::pick_bytes(tr("Choose local four-reading drawdown table"))
+                && let Err(e) = chosen.and_then(|(name, bytes)| self.import(&name, &bytes))
             {
-                if let Err(e) = chosen.and_then(|(name, bytes)| self.import(&name, &bytes)) {
-                    self.status = Some(e);
-                }
+                self.status = Some(e);
             }
         });
         ui.small(format!("{} · {}", cond::CSV_HEADER, tr("81 ascending 5 nm rows, 380–780; reflectance fractions")));

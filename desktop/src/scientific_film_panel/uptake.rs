@@ -23,7 +23,32 @@ impl Draft {
     }
 }
 
-pub(super) struct UptakePanel {
+/// The built-in example is admitted by the same checked core constructor as user drafts.
+pub(super) struct UptakePanel(Result<LoadedUptakePanel, uptake::Error>);
+
+impl Default for UptakePanel {
+    fn default() -> Self {
+        Self(LoadedUptakePanel::try_new())
+    }
+}
+
+impl UptakePanel {
+    pub(super) fn show(&mut self, ui: &mut Ui) {
+        match &mut self.0 {
+            Ok(panel) => panel.show(ui),
+            Err(error) => {
+                ui.colored_label(ui.visuals().warn_fg_color, error.to_string());
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn evidence(&self) -> Comparison {
+        self.0.as_ref().unwrap().evidence()
+    }
+}
+
+struct LoadedUptakePanel {
     draft: Draft,
     loaded: Draft,
     current: Comparison,
@@ -39,13 +64,13 @@ pub(super) struct UptakePanel {
     #[cfg(test)]
     ground_ids: [Option<[egui::Id; 6]>; 2],
 }
-impl Default for UptakePanel {
-    fn default() -> Self {
+impl LoadedUptakePanel {
+    fn try_new() -> Result<Self, uptake::Error> {
         let draft = Draft::default();
-        Self {
+        Ok(Self {
             draft,
             loaded: draft,
-            current: draft.load().expect("bounded built-in uptake example"),
+            current: draft.load()?,
             status: None,
             #[cfg(test)]
             advance_rect: None,
@@ -57,12 +82,12 @@ impl Default for UptakePanel {
             copy_rect: None,
             #[cfg(test)]
             ground_ids: [None; 2],
-        }
+        })
     }
 }
-impl UptakePanel {
+impl LoadedUptakePanel {
     #[cfg(test)]
-    pub(super) fn evidence(&self) -> Comparison {
+    fn evidence(&self) -> Comparison {
         self.current
     }
     fn load(&mut self) {
@@ -85,7 +110,7 @@ impl UptakePanel {
         self.current.reset();
         self.status = None;
     }
-    pub(super) fn show(&mut self, ui: &mut Ui) {
+    fn show(&mut self, ui: &mut Ui) {
         ui.strong(tr("Ground uptake · finite capillary supply"));
         ui.small(tr("Compare two ideal porous ground columns under the same finite eligible mobile vehicle and immobile surface stock. All parameters are dimensionless; no measured grounds, pigment migration, calibrated real time or artwork changes."));
         ui.separator();
@@ -253,7 +278,6 @@ fn ground_knobs(ui: &mut Ui, g: &mut Ground) -> [egui::Id; 6] {
 /// plotted future horizon. Preserve the unreduced integer ratios so whole
 /// volume-quantum capacity and geometric front depth cannot be conflated.
 fn loaded_receipt(model: Comparison) -> String {
-    use std::fmt::Write;
     let surface = model.surface();
     let mut out = format!(
         "Ground uptake loaded snapshot (virtual quantities)\nTicks\t{}\nStarting eligible mobile vehicle\t{}\nStarting fixed surface stock\t{}\nVolume quanta per virtual unit\t{}\nGround\tDepth Q10\tPorosity Q10\tPermeability Q10\tSuction Q10\tViscosity Q10\tInitial pore liquid\tNominal capacity numerator\tNominal capacity denominator\tWhole-quantum capacity\tSurface mobile\tFixed surface stock\tAbsorbed surface vehicle\tTotal pore liquid\tVehicle total\tFront Q10 depth numerator\tFront Q10 depth denominator\tFront fraction numerator\tFront fraction denominator\tWhole-quantum capacity reached\tSurface supply exhausted\tNo capillary drive\n", // i18n: literal — canonical receipt headings.
@@ -287,10 +311,10 @@ fn loaded_receipt(model: Comparison) -> String {
             front_numerator,
             nominal_capacity_numerator,
         ] {
-            write!(out, "\t{value}").expect("writing into a String is infallible"); // i18n: literal — internal infallible String write.
+            out.push('\t');
+            out.push_str(&value.to_string());
         }
-        writeln!(out, "\t{}\t{}\t{}", r.pore_full(), r.source_empty(), r.no_capillary_drive)
-            .expect("writing into a String is infallible"); // i18n: literal — internal infallible String write.
+        out.push_str(&format!("\t{}\t{}\t{}\n", r.pore_full(), r.source_empty(), r.no_capillary_drive));
     }
     out
 }
@@ -421,11 +445,11 @@ fn curve(ui: &mut Ui, model: Comparison) {
     let mut prior = [plot(0, 0); 2];
     for i in 1..=64u32 {
         let t = horizon * i / 64;
-        let values = model.at(t).expect("plot horizon is already bounded");
-        for (j, color) in [CURVE_A, CURVE_B].into_iter().enumerate() {
-            let next = plot(t, values[j].ground_from_surface);
-            painter.line_segment([prior[j], next], Stroke::new(1.5, color));
-            prior[j] = next;
+        let Ok(values) = model.at(t) else { return };
+        for ((previous, value), color) in prior.iter_mut().zip(values).zip([CURVE_A, CURVE_B]) {
+            let next = plot(t, value.ground_from_surface);
+            painter.line_segment([*previous, next], Stroke::new(1.5, color));
+            *previous = next;
         }
     }
     let tick = model.ticks();
@@ -444,12 +468,12 @@ mod tests {
     fn native_ground_uptake_exact_127_128_capacity_front_copy_and_atomic_refusal() {
         use egui::accesskit::{Action, ActionData, ActionRequest, TreeId};
         use egui::{Event, FullOutput, Modifiers, OutputCommand, PointerButton, Pos2, RawInput};
-        let mut panel = UptakePanel::default();
+        let mut panel = LoadedUptakePanel::try_new().unwrap();
         let ctx = egui::Context::default();
         crate::look::install_fonts_now(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1300., 1800.));
         let mut time = 0.;
-        let mut frame = |p: &mut UptakePanel, events: Vec<Event>| {
+        let mut frame = |p: &mut LoadedUptakePanel, events: Vec<Event>| {
             time += 1. / 60.;
             let mut out = ctx
                 .run_ui(RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() }, |ui| {
@@ -458,9 +482,9 @@ mod tests {
             out.textures_delta.clear();
             out
         };
-        let click = |p: &mut UptakePanel,
-                     which: fn(&UptakePanel) -> Option<Rect>,
-                     frame: &mut dyn FnMut(&mut UptakePanel, Vec<Event>) -> FullOutput| {
+        let click = |p: &mut LoadedUptakePanel,
+                     which: fn(&LoadedUptakePanel) -> Option<Rect>,
+                     frame: &mut dyn FnMut(&mut LoadedUptakePanel, Vec<Event>) -> FullOutput| {
             frame(p, vec![]);
             let at = which(p).expect("actual uptake widget").center();
             assert!(screen.contains(at));
@@ -478,11 +502,11 @@ mod tests {
             frame(p, pointer(true));
             frame(p, pointer(false))
         };
-        let set = |p: &mut UptakePanel,
+        let set = |p: &mut LoadedUptakePanel,
                    ground: usize,
                    field: usize,
                    value: u32,
-                   frame: &mut dyn FnMut(&mut UptakePanel, Vec<Event>) -> FullOutput| {
+                   frame: &mut dyn FnMut(&mut LoadedUptakePanel, Vec<Event>) -> FullOutput| {
             frame(p, vec![]);
             let id = p.ground_ids[ground].expect("actual expanded ground numeric controls")[field];
             frame(
@@ -495,7 +519,8 @@ mod tests {
                 })],
             );
         };
-        let copy = |p: &mut UptakePanel, frame: &mut dyn FnMut(&mut UptakePanel, Vec<Event>) -> FullOutput| {
+        let copy = |p: &mut LoadedUptakePanel,
+                    frame: &mut dyn FnMut(&mut LoadedUptakePanel, Vec<Event>) -> FullOutput| {
             let out = click(p, |p| p.copy_rect, frame);
             let copied: Vec<_> = out
                 .platform_output
@@ -669,11 +694,11 @@ mod tests {
 
     #[test]
     fn actual_ground_uptake_panel_native_click_keeps_loaded_inputs_and_refuses_invalid_pair() {
-        let mut panel = UptakePanel::default();
+        let mut panel = LoadedUptakePanel::try_new().unwrap();
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(820., 1600.));
         let mut time = 0.;
-        let mut run = |panel: &mut UptakePanel, events: Vec<egui::Event>| {
+        let mut run = |panel: &mut LoadedUptakePanel, events: Vec<egui::Event>| {
             time += 1. / 60.;
             let mut output = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() },
@@ -683,9 +708,9 @@ mod tests {
             output.textures_delta.clear();
             assert!(!output.shapes.is_empty());
         };
-        let click = |panel: &mut UptakePanel,
-                     which: fn(&UptakePanel) -> Option<Rect>,
-                     run: &mut dyn FnMut(&mut UptakePanel, Vec<egui::Event>)| {
+        let click = |panel: &mut LoadedUptakePanel,
+                     which: fn(&LoadedUptakePanel) -> Option<Rect>,
+                     run: &mut dyn FnMut(&mut LoadedUptakePanel, Vec<egui::Event>)| {
             let at = which(panel).unwrap().center();
             let pointer = |pressed| egui::Event::PointerButton {
                 pos: at,

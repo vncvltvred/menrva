@@ -115,10 +115,10 @@ impl SurfacePartitionPanel {
         {
             self.chart_rect = None;
         }
-        let toggle = ui.checkbox(&mut self.enabled, tr("Explore surface islands (geometric study)"));
+        let _toggle = ui.checkbox(&mut self.enabled, tr("Explore surface islands (geometric study)"));
         #[cfg(test)]
         {
-            self.buttons[0] = Some(toggle.rect);
+            self.buttons[0] = Some(_toggle.rect);
         }
         if !self.enabled {
             self.curve = None;
@@ -196,16 +196,17 @@ fn chart(ui: &mut Ui, c: &Curve, cut: u16) -> egui::Rect {
     let x = |h: u16| r.left() + r.width() * f32::from(h) / f32::from(MAX_CUT);
     let y = |count: u32| r.bottom() - r.height() * count as f32 / CELLS as f32;
     let ink = Stroke::new(1., ui.visuals().text_color());
-    for h in 0..MAX_CUT {
-        let a = y(c.upper[usize::from(h)]);
-        let b = y(c.upper[usize::from(h + 1)]);
+    for (h, &[left, right]) in (0..MAX_CUT).zip(c.upper.array_windows::<2>()) {
+        let a = y(left);
+        let b = y(right);
         painter.line_segment([pos2(x(h), a), pos2(x(h + 1), a)], ink);
         painter.line_segment([pos2(x(h + 1), a), pos2(x(h + 1), b)], ink);
     }
+    let Some(&count) = c.upper.get(usize::from(cut)) else { return r };
     let cut_x = x(cut);
     let marker = ui.visuals().selection.stroke.color;
     painter.line_segment([pos2(cut_x, r.top()), pos2(cut_x, r.bottom())], Stroke::new(1.5, marker));
-    painter.circle_filled(pos2(cut_x, y(c.upper[usize::from(cut)])), 3., marker);
+    painter.circle_filled(pos2(cut_x, y(count)), 3., marker);
     r
 }
 fn tile(ui: &mut Ui, label: &str, texture: &TextureHandle, side: f32) {
@@ -322,7 +323,8 @@ mod tests {
 
     #[test]
     fn native_paper_partition_same_source_nested_threshold_plateaux_reuse_exact_geometry_and_marker() {
-        use egui::{Color32, FullOutput, ImageData, Shape, TextureId};
+        use super::super::texture_receipts::ObservedFrame;
+        use egui::{Color32, ImageData, Shape, TextureId};
         let make = |field, raw: &[u8]| {
             let mut bytes = vec![];
             {
@@ -335,7 +337,8 @@ mod tests {
             }
             Map::declared_png(field, &bytes).unwrap()
         };
-        let checker = (0..CELLS).map(|i| if (i / SIDE + i % SIDE) % 2 == 0 { 192 } else { 32 }).collect::<Vec<_>>();
+        let checker =
+            (0..CELLS).map(|i| if (i / SIDE + i % SIDE).is_multiple_of(2) { 192 } else { 32 }).collect::<Vec<_>>();
         let stripes = (0..CELLS).map(|i| if i / SIDE < SIDE / 2 { 32 } else { 192 }).collect::<Vec<_>>();
         let [height, rows, wrong] =
             [make(Field::Height, &checker), make(Field::Height, &stripes), make(Field::Absorption, &checker)];
@@ -364,7 +367,7 @@ mod tests {
                 _ => false,
             }
         }
-        fn upload(out: &FullOutput, id: TextureId, mask: &[u8]) -> usize {
+        fn upload(out: &ObservedFrame, id: TextureId, mask: &[u8]) -> usize {
             let Some(deltas) = out.textures_delta.set.get(&id) else {
                 return 0;
             };
@@ -381,20 +384,24 @@ mod tests {
         let time = std::cell::Cell::new(0.);
         let frame_pair = |panels: &mut [SurfacePartitionPanel; 2], map: &Map| {
             time.set(time.get() + 1. / 60.);
-            let output: [FullOutput; 2] = std::array::from_fn(|i| {
+            let output: [ObservedFrame; 2] = std::array::from_fn(|i| {
                 let ctx = &contexts[i];
                 let raw = RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 1100.))),
                     time: Some(time.get()),
                     ..Default::default()
                 };
-                ctx.run_ui(raw, |ui| {
+                let out = ObservedFrame::take(ctx.run_ui(raw, |ui| {
                     if i == 0 {
                         panels[i].show_with_refresh(ui, map, former_refresh);
                     } else {
                         panels[i].show(ui, map);
                     }
-                })
+                }));
+                if time.get() == 1. / 60. {
+                    out.initial_atlas();
+                }
+                out
             });
             assert_eq!(output[0].shapes, output[1].shapes);
             let [old, now] = panels.each_ref().map(|p| p.ready.as_ref().unwrap());

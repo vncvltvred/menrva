@@ -99,7 +99,7 @@ pub(crate) const TOLD: &[PluginEvent] = &[
 /// requests, never reused even when the identical registration is made again.
 pub(crate) fn callback_registration() -> Option<u64> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).ok()
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).ok()
 }
 
 /// A command a plugin added (`commands.register`): run by name, `<plugin id>:<name>`.
@@ -273,7 +273,7 @@ fn next_folder_request() -> Option<u64> {
         let seed = std::collections::hash_map::RandomState::new().build_hasher().finish();
         AtomicU64::new(BASE + (seed & ((1 << 50) - 1)))
     });
-    next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < LAST).then(|| n + 1)).ok()
+    next.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < LAST).then(|| n + 1)).ok()
 }
 const MOST_FOLDER_REQUESTS: usize = 16;
 
@@ -578,10 +578,11 @@ impl HostShared {
             return;
         }
         let mut message = event.message(fields);
-        if self.id == crate::folders::STORAGE_FOLDER_PLUGIN_ID {
-            if let Some(plugins) = self.plugins.upgrade() {
-                message["_menrva_card_epoch"] = json!(plugins.folders().generation());
-            }
+        if self.id == crate::folders::STORAGE_FOLDER_PLUGIN_ID
+            && let Some(plugins) = self.plugins.upgrade()
+            && let Some(fields) = message.as_object_mut()
+        {
+            fields.insert("_menrva_card_epoch".into(), json!(plugins.folders().generation()));
         }
         self.post_as(Some(event), message);
     }
@@ -648,10 +649,11 @@ impl HostShared {
                 }
                 // (on it from here, under the queue's lock: never idle between)
                 self.busy.store(true, Ordering::Release);
-                let mut message = json!({ "type": "timer", "timer": timer.id });
-                if let Some(generation) = timer.folder_generation {
-                    message["_menrva_card_epoch"] = json!(generation);
-                }
+                let message = if let Some(generation) = timer.folder_generation {
+                    json!({ "type": "timer", "timer": timer.id, "_menrva_card_epoch": generation })
+                } else {
+                    json!({ "type": "timer", "timer": timer.id })
+                };
                 return Some(message.to_string());
             }
             if let Some((_, text)) = queue.waiting.pop_front() {
@@ -1062,12 +1064,11 @@ impl Running {
         let mut left = MESSAGE_FUEL;
         let until = Instant::now() + MOST_MESSAGE_TIME;
         self.store.data_mut().begin_message();
-        if self.store.data().shared.id == crate::folders::STORAGE_FOLDER_PLUGIN_ID {
-            if let Ok(message) = serde_json::from_str::<Value>(text) {
-                if let Some(generation) = message.get("_menrva_card_epoch").and_then(Value::as_u64) {
-                    self.store.data_mut().folder_generation = Some(generation);
-                }
-            }
+        if self.store.data().shared.id == crate::folders::STORAGE_FOLDER_PLUGIN_ID
+            && let Ok(message) = serde_json::from_str::<Value>(text)
+            && let Some(generation) = message.get("_menrva_card_epoch").and_then(Value::as_u64)
+        {
+            self.store.data_mut().folder_generation = Some(generation);
         }
         let answer = (|| {
             let at = long_call(&mut self.store, &self.calls.alloc, len, &mut left, until)?;

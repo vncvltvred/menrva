@@ -217,15 +217,15 @@ pub fn stepped_loop(material: Material, protocol: Protocol) -> Result<LoopReport
     for i in 0..=n {
         up.push(sample.advance(shear(i), protocol.dwell)?.after);
     }
-    let mut down = vec![up[n]; n + 1];
-    for i in (0..n).rev() {
-        down[i] = sample.advance(shear(i), protocol.dwell)?.after;
+    let mut down = vec![*up.last().ok_or(Error::ProtocolRange)?; n + 1];
+    for (i, point) in down.iter_mut().enumerate().take(n).rev() {
+        *point = sample.advance(shear(i), protocol.dwell)?.after;
     }
     let mut signed_stress_gap = 0.;
-    for i in 0..n {
+    for (i, ([u0, u1], [d0, d1])) in up.array_windows::<2>().zip(down.array_windows::<2>()).enumerate() {
         let width = q(shear(i + 1) - shear(i));
-        let left = up[i].stress - down[i].stress;
-        let right = up[i + 1].stress - down[i + 1].stress;
+        let left = u0.stress - d0.stress;
+        let right = u1.stress - d1.stress;
         signed_stress_gap += 0.5 * width * (left + right);
     }
     let recovered = if protocol.final_rest == 0 { None } else { Some(sample.advance(0, protocol.final_rest)?.after) };

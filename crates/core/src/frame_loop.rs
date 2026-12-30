@@ -5,6 +5,7 @@
 // (the desktop draws from its own loop: only the tablet apps' render thread and the tests use it)
 #![cfg_attr(not(any(target_os = "android", target_os = "ios", test)), allow(dead_code))]
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use menrva_engine::profile::Profile;
@@ -26,11 +27,23 @@ pub(crate) trait Screen {
     /// The next image to draw into (waiting for one, if the window has none free).
     fn acquire(&mut self) -> Acquired<Self::Image>;
 
+    /// The selected conservative profile was not offered a compatible surface configuration.
+    /// Different from transient configuration refusal, an unavailable image or device loss.
+    fn unsupported_configuration(&self) -> bool {
+        false
+    }
+
     /// Where `image` is drawn.
     fn view(&self, image: &Self::Image) -> wgpu::TextureView;
 
     /// Shows `image`.
     fn present(&mut self, image: Self::Image);
+
+    /// A conservative screen confirms its first submission before the backend is recorded as
+    /// drawing. On other screens, presenting retains its original meaning.
+    fn confirm_first_presentation(&mut self, _shared: &Shared) -> Result<(), Ended> {
+        Ok(())
+    }
 
     /// The screen's refreshes as last told, where the system tells them (see [`crate::pacing`]), fresh
     /// or not; `drawing`: frames are being drawn, so they are to be kept told.
@@ -52,6 +65,10 @@ pub(crate) trait Screen {
     /// What the frame about to be shown gave the GPU to do (see [`Load`]): told before it is
     /// presented, for [`Screen::behind`] (see [`InFlight`]).
     fn laid(&mut self, _load: Load) {}
+
+    /// Existing measurement windows, handed over only after the fair unlock.
+    #[cfg(test)]
+    fn recorded(&mut self, _held: Instant, _took: Duration, _draw: Instant, _drawing: Duration) {}
 
     /// Whether a frame timed to a latch that then waited for its image (see [`IMAGE_WAIT_MISSES`])
     /// missed that latch: where the window has just the images frames timed so need (the iPad's
@@ -297,6 +314,79 @@ pub(crate) enum Ended {
     /// [`menrva_gpu::Canvas::check_display`]): the render thread shows it on OpenGL ES instead,
     /// as where Vulkan couldn't make the canvas (see `device::lost::canvas_failed`).
     Unshown,
+    /// The selected compatibility surface policy could not be satisfied by the advertised caps.
+    UnsupportedConfiguration,
+    /// The first submitted surface work did not complete within the qualification interval.
+    /// A timeout is not evidence of device loss or driver failure.
+    PresentationUnconfirmed,
+}
+
+/// The submitted work receipt, not a proof that the compositor displayed the pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PresentationReceipt {
+    Waiting,
+    Complete,
+    Lost,
+    /// A poll failed, but the device's loss callback did not confirm a device loss.
+    Unconfirmed,
+}
+
+impl PresentationReceipt {
+    /// A submission callback alone cannot establish qualification: wgpu may invoke it
+    /// before a queued device-loss callback. Require a successful explicit poll as well,
+    /// and let any observed loss take precedence over the receipt or poll outcome.
+    pub(crate) const fn observed(poll_succeeded: bool, receipt_seen: bool, lost: bool) -> Self {
+        if lost {
+            Self::Lost
+        } else if !poll_succeeded {
+            Self::Unconfirmed
+        } else if receipt_seen {
+            Self::Complete
+        } else {
+            Self::Waiting
+        }
+    }
+}
+
+const FIRST_PRESENT_MOST: Duration = Duration::from_secs(3);
+const FIRST_PRESENT_LOOK: Duration = Duration::from_millis(5);
+
+/// A bounded, cancellation-aware handshake. Polling the real driver's non-blocking API may
+/// itself stall or crash; no in-process handshake can contain a fatal native signal.
+pub(crate) fn wait_for_first_presentation(
+    mut stopped: impl FnMut() -> bool,
+    mut observe: impl FnMut() -> PresentationReceipt,
+    mut clock: impl FnMut() -> Instant,
+    mut pause: impl FnMut(Duration),
+) -> Result<(), Ended> {
+    let until = clock() + FIRST_PRESENT_MOST;
+    loop {
+        if stopped() {
+            return Err(Ended::Stopped);
+        }
+        if clock() >= until {
+            return Err(Ended::PresentationUnconfirmed);
+        }
+        let receipt = observe();
+        // A stop or a loss observed while polling wins over an apparently completed receipt.
+        if stopped() {
+            return Err(Ended::Stopped);
+        }
+        if receipt == PresentationReceipt::Lost {
+            return Err(Ended::Lost);
+        }
+        if receipt == PresentationReceipt::Unconfirmed {
+            return Err(Ended::PresentationUnconfirmed);
+        }
+        let left = until.saturating_duration_since(clock());
+        if left.is_zero() {
+            return Err(Ended::PresentationUnconfirmed);
+        }
+        if receipt == PresentationReceipt::Complete {
+            return Ok(());
+        }
+        pause(left.min(FIRST_PRESENT_LOOK));
+    }
 }
 
 /// What the run is told where the canvas's display drew nothing (see [`Ended::Unshown`]).
@@ -311,9 +401,64 @@ fn unshown(st: &crate::State) -> bool {
     canvas.display_blank() && crate::device::canvas_retried(gpu, &menrva_gpu::GpuError::Failed(UNSHOWN.to_owned()))
 }
 
+/// One registration per invocation of draw_loop, even when the same thread retries a device.
+/// Hidden or held loops stay registered. This says nothing about progress, pen routing or presentation.
+#[derive(Default)]
+pub(crate) struct DrawLoops {
+    current: parking_lot::Mutex<Option<Generation>>,
+}
+
+// A retained observation keeps the identity distinct across replacement. Only the scope can retire it.
+#[derive(Clone)]
+pub(crate) struct Generation(Arc<std::thread::ThreadId>);
+
+impl Generation {
+    fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+#[must_use]
+pub(crate) struct DrawScope<'a> {
+    loops: &'a DrawLoops,
+    generation: Generation,
+}
+
+impl DrawLoops {
+    pub(crate) fn foreign(&self, owner: std::thread::ThreadId) -> Option<Generation> {
+        self.current.lock().as_ref().filter(|g| *g.0 == owner && owner != std::thread::current().id()).cloned()
+    }
+
+    fn enter(&self) -> DrawScope<'_> {
+        let generation = Generation(Arc::new(std::thread::current().id()));
+        *self.current.lock() = Some(generation.clone());
+        DrawScope { loops: self, generation }
+    }
+}
+
+impl DrawScope<'_> {
+    /// Only this draw loop can take a turn offered to it, and only while still registered.
+    pub(crate) fn accepts(&self, offer: &Generation) -> bool {
+        self.generation.same(offer)
+            && *offer.0 == std::thread::current().id()
+            && self.loops.current.lock().as_ref().is_some_and(|g| g.same(offer))
+    }
+}
+
+impl Drop for DrawScope<'_> {
+    fn drop(&mut self) {
+        // Compare and retire under the same lock. Never take the canvas or call out on exit.
+        let mut current = self.loops.current.lock();
+        if current.as_ref().is_some_and(|g| g.same(&self.generation)) {
+            *current = None;
+        }
+    }
+}
+
 /// Draws frames into `screen` as they are asked for until the session says stop, or its device is
 /// lost while the canvas shows; `presented` is called after each frame is shown.
 pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presented: impl FnMut()) -> Ended {
+    let scope = shared.draw_loops.enter();
     // the format and colours the surface was last configured for, and whether it asked for wide
     // colour
     let mut configured: Option<(wgpu::TextureFormat, Profile)> = None;
@@ -464,6 +609,9 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
             wide = wants_wide;
         }
         let Some((format, profile)) = configured else {
+            if screen.unsupported_configuration() {
+                return Ended::UnsupportedConfiguration;
+            }
             retry(shared, &mut failures);
             continue;
         };
@@ -510,7 +658,7 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
         let took;
         // the GPU it was sent to
         let sent_to;
-        shared.others_first();
+        shared.others_first(&scope);
         {
             let mut guard = shared.lock();
             // frames held since the image was asked for (the brush studio's pad being drawn again
@@ -621,8 +769,13 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
             // whoever waited on the lock meanwhile (a touch) has it next, before this thread's
             // next frame
             parking_lot::MutexGuard::unlock_fair(guard);
+            #[cfg(test)]
+            screen.recorded(held, took, draw_began, draw_took);
         }
         let drawn = Instant::now();
+        // The acquired image is consumed by present, and the encoder's view is no longer
+        // necessary. Neither window image nor the canvas-state lock survives the receipt wait.
+        drop(view);
         screen.laid(load);
         screen.present(image);
         crate::log_notes::frame_shown(inked);
@@ -648,6 +801,12 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
             None => pacer.sent_untimed(Instant::now()),
         }
         Counts::add(&shared.counts.frames);
+        // The canvas was drawn and may contain edits even if presentation fails. Do not lose its
+        // save nudge. The receipt wait owns neither the shared state lock nor a window image.
+        if let Err(ended) = screen.confirm_first_presentation(shared) {
+            shared.nudge.nudge();
+            return ended;
+        }
         // (a GPU far behind what frames send it is let catch up here, nothing held)
         if let Some(gpu) = sent_to {
             gpu.queue.within_most();
@@ -777,9 +936,245 @@ pub(crate) mod holds {
 }
 
 #[cfg(test)]
+mod lifetime_tests {
+    use super::*;
+
+    #[test]
+    fn a_late_exit_cannot_retire_a_replacement_on_the_same_thread() {
+        let loops = DrawLoops::default();
+        let first = loops.enter();
+        let old = loops.current.lock().clone().unwrap();
+        let second = loops.enter();
+        let new = loops.current.lock().clone().unwrap();
+        assert_eq!(*old.0, *new.0);
+        assert!(!old.same(&new));
+        drop(first);
+        assert!(loops.current.lock().as_ref().is_some_and(|g| g.same(&new)));
+        drop(second);
+        assert!(loops.current.lock().is_none());
+    }
+
+    #[test]
+    fn a_frame_turn_cannot_pass_to_another_loop_even_on_the_same_thread() {
+        let loops = DrawLoops::default();
+        let owner = std::thread::current().id();
+        let ask = || std::thread::scope(|s| s.spawn(|| loops.foreign(owner)).join().unwrap());
+        assert!(ask().is_none());
+        let first = loops.enter();
+        assert!(loops.foreign(owner).is_none());
+        let offer = ask().unwrap();
+        assert!(first.accepts(&offer));
+        let second = loops.enter();
+        assert!(!first.accepts(&offer));
+        assert!(!second.accepts(&offer));
+        drop(first);
+        assert!(second.accepts(&ask().unwrap()));
+        drop(second);
+        assert!(ask().is_none());
+    }
+
+    // The real loop can wait and stop, or find that no device was installed, before touching an image.
+    struct BeforeImage<'a> {
+        loops: &'a DrawLoops,
+        seen: Option<Generation>,
+    }
+
+    impl Screen for BeforeImage<'_> {
+        type Image = ();
+
+        fn refreshes(&mut self, _: bool) -> Option<Timeline> {
+            let current = self.loops.current.lock().clone().unwrap();
+            assert_eq!(*current.0, std::thread::current().id());
+            assert!(self.seen.as_ref().is_none_or(|g| g.same(&current)));
+            self.seen = Some(current);
+            None
+        }
+
+        fn configure(&mut self, _: &Gpu, _: (u32, u32), _: bool) -> Option<(wgpu::TextureFormat, Profile)> {
+            panic!("no device")
+        }
+
+        fn acquire(&mut self) -> Acquired<()> {
+            panic!("no surface")
+        }
+
+        fn view(&self, _: &()) -> wgpu::TextureView {
+            panic!("no image")
+        }
+
+        fn present(&mut self, _: ()) {
+            panic!("no image")
+        }
+    }
+
+    #[test]
+    fn a_headless_retry_has_a_new_scope_and_leaves_no_drawn_frame() {
+        let s = crate::CanvasSession::new(16, 16);
+        let loops = &s.shared.draw_loops;
+        let run = || {
+            assert!(loops.current.lock().is_none());
+            s.shared.lock().needs_frame = true;
+            let mut screen = BeforeImage { loops, seen: None };
+            assert_eq!(draw_loop(&s.shared, &mut screen, || panic!("no image")), Ended::Stopped);
+            assert!(loops.current.lock().is_none());
+            screen.seen.unwrap()
+        };
+        let first = run();
+        assert!(!first.same(&run()));
+        assert!(!s.shared.has_window_thread());
+        let st = s.shared.lock();
+        assert!(st.frame_thread.is_none() && st.frame_drawn_at.is_none());
+    }
+
+    #[test]
+    fn a_hidden_loop_stays_registered_until_stop_and_retires_before_join() {
+        let s = crate::CanvasSession::new(16, 16);
+        let shared = &s.shared;
+        {
+            let mut st = shared.lock();
+            st.hidden = true;
+            st.needs_frame = true;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        shared
+            .begin_window_thread(move |shared| {
+                let loops = &shared.draw_loops;
+                let mut screen = BeforeImage { loops, seen: None };
+                let ended = draw_loop(shared, &mut screen, || panic!("hidden"));
+                let retired = loops.current.lock().is_none();
+                tx.send((std::thread::current().id(), ended, retired)).unwrap();
+            })
+            .unwrap();
+        // Observe the real hidden wait. Always release it before checking the observations.
+        let began = Instant::now();
+        let limit = Duration::from_secs(10);
+        let waited = loop {
+            if shared.wake.notify_one() {
+                break true;
+            }
+            if began.elapsed() >= limit {
+                break false;
+            }
+            std::thread::yield_now();
+        };
+        let observed = shared.draw_loops.current.lock().clone();
+        shared.ask_window_to_go();
+        let (owner, ended, retired) = rx.recv_timeout(limit).unwrap();
+        let handle_retained = shared.has_window_thread();
+        shared.wait_for_window_asked_to_go();
+        assert!(waited && s.activity().wakeups > 0);
+        assert_ne!(owner, std::thread::current().id());
+        assert_eq!(*observed.unwrap().0, owner);
+        assert_eq!(ended, Ended::Stopped);
+        assert!(retired && handle_retained, "the draw scope ends before its window handle is joined");
+        assert!(shared.draw_loops.current.lock().is_none());
+        assert!(!shared.has_window_thread() && !shared.lock().stop);
+        assert_eq!(s.activity().frames, 0);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::{Load, slow_frame_line};
     use std::time::Duration;
+
+    #[test]
+    fn receipt_observation_rejects_poll_failure_and_loss_despite_callback() {
+        use super::PresentationReceipt as Receipt;
+        for seen in [false, true] {
+            assert_eq!(Receipt::observed(false, seen, true), Receipt::Lost);
+            assert_eq!(Receipt::observed(true, seen, true), Receipt::Lost);
+            assert_eq!(Receipt::observed(false, seen, false), Receipt::Unconfirmed);
+        }
+        assert_eq!(Receipt::observed(true, true, false), Receipt::Complete);
+        assert_eq!(Receipt::observed(true, false, false), Receipt::Waiting);
+    }
+
+    #[test]
+    fn first_presentation_receipt_has_bounded_success_loss_stop_and_expiry() {
+        use super::{Ended, FIRST_PRESENT_LOOK, FIRST_PRESENT_MOST, PresentationReceipt, wait_for_first_presentation};
+        use std::{cell::Cell, time::Instant};
+        let began = Instant::now();
+        let elapsed = Cell::new(Duration::ZERO);
+        let calls = Cell::new(0);
+        let stopped = Cell::new(false);
+        let result = |mut observation: Box<dyn FnMut() -> PresentationReceipt + '_>| {
+            elapsed.set(Duration::ZERO);
+            calls.set(0);
+            stopped.set(false);
+            wait_for_first_presentation(
+                || stopped.get(),
+                || {
+                    calls.set(calls.get() + 1);
+                    observation()
+                },
+                || began + elapsed.get(),
+                |duration| {
+                    assert!(duration <= FIRST_PRESENT_LOOK);
+                    elapsed.set(elapsed.get() + duration);
+                },
+            )
+        };
+        assert_eq!(result(Box::new(|| PresentationReceipt::Complete)), Ok(()));
+        assert_eq!(calls.get(), 1);
+        assert_eq!(
+            result(Box::new(|| {
+                if calls.get() == 3 { PresentationReceipt::Complete } else { PresentationReceipt::Waiting }
+            })),
+            Ok(())
+        );
+        assert_eq!((calls.get(), elapsed.get()), (3, 2 * FIRST_PRESENT_LOOK));
+        assert_eq!(result(Box::new(|| PresentationReceipt::Lost)), Err(Ended::Lost));
+        assert_eq!(
+            result(Box::new(|| PresentationReceipt::observed(false, true, false))),
+            Err(Ended::PresentationUnconfirmed)
+        );
+        assert_eq!(calls.get(), 1, "an unconfirmed poll failure must not be retried as a device loss");
+        // The first poll delivers a receipt; report Waiting until the post-receipt poll.
+        // A failure of that second poll must deny qualification, even with the receipt set.
+        assert_eq!(
+            result(Box::new(|| if calls.get() == 1 {
+                PresentationReceipt::observed(true, false, false)
+            } else {
+                PresentationReceipt::observed(false, true, false)
+            })),
+            Err(Ended::PresentationUnconfirmed)
+        );
+        assert_eq!(calls.get(), 2);
+        // Simulate a submission callback delivered just before the corresponding loss notification.
+        assert_eq!(result(Box::new(|| PresentationReceipt::observed(false, true, true))), Err(Ended::Lost));
+        assert_eq!(
+            result(Box::new(|| {
+                stopped.set(true);
+                PresentationReceipt::Complete
+            })),
+            Err(Ended::Stopped)
+        );
+        assert_eq!(result(Box::new(|| PresentationReceipt::Waiting)), Err(Ended::PresentationUnconfirmed));
+        assert_eq!(elapsed.get(), FIRST_PRESENT_MOST);
+        assert_eq!(calls.get(), 600);
+        // A poll that returns a receipt after the deadline is not proof of timely completion.
+        assert_eq!(
+            result(Box::new(|| {
+                elapsed.set(FIRST_PRESENT_MOST + Duration::from_millis(1));
+                PresentationReceipt::Complete
+            })),
+            Err(Ended::PresentationUnconfirmed)
+        );
+        assert_eq!(
+            wait_for_first_presentation(
+                || true,
+                || {
+                    calls.set(calls.get() + 1);
+                    PresentationReceipt::Lost
+                },
+                || began,
+                |_| {},
+            ),
+            Err(Ended::Stopped)
+        );
+        assert_eq!(calls.get(), 1, "a cancelled window must not poll");
+    }
 
     /// Frames as the GPU gets through them, frame k `cpu` ms of the processor's and `gpu(k)` ms of
     /// the GPU's (begun once it is shown and the GPU is through the one before), light where its

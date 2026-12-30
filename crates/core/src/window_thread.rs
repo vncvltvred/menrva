@@ -35,6 +35,22 @@ pub(crate) struct WindowThread {
 }
 
 impl Shared {
+    /// A joined renderer cannot take queued stamps. Retire only its own ID, preserving the
+    /// last draw time for reads and any newer owner. Join before taking the existing stop lock.
+    #[track_caller]
+    pub(crate) fn join_frame_thread(
+        &self,
+        handle: std::thread::JoinHandle<()>,
+    ) -> parking_lot::MutexGuard<'_, crate::State> {
+        let owner = handle.thread().id();
+        let _ = handle.join();
+        let mut st = self.lock();
+        if st.frame_thread == Some(owner) {
+            st.frame_thread = None;
+        }
+        st
+    }
+
     /// Begins a thread that draws into a window with `draw`, until [`Shared::let_window_go`] (which
     /// the window before must have had): once the one before it has ended.
     #[cfg_attr(not(any(target_os = "android", target_os = "ios", test)), allow(dead_code))]
@@ -50,8 +66,7 @@ impl Shared {
         let (shared, let_go) = (Arc::clone(self), Arc::clone(&gone));
         let handle = std::thread::Builder::new().name(crate::held::FRAME_THREAD.to_owned()).spawn(move || {
             if let Some(before) = before {
-                let _ = before.join();
-                let mut st = shared.lock();
+                let mut st = shared.join_frame_thread(before);
                 // (this window gone as well meanwhile: `stop` is its own)
                 if let_go.load(Ordering::Relaxed) {
                     return;
@@ -87,8 +102,7 @@ impl Shared {
             if now.as_ref().is_some_and(|r| r.asked) { now.take() } else { None }
         };
         if let Some(Running { handle, .. }) = asked {
-            let _ = handle.join();
-            self.lock().stop = false;
+            self.join_frame_thread(handle).stop = false;
         }
     }
 
@@ -119,8 +133,7 @@ impl Shared {
             }
             std::thread::sleep(LET_GO_LOOK);
         }
-        let _ = handle.join();
-        self.lock().stop = false;
+        self.join_frame_thread(handle).stop = false;
     }
 }
 
@@ -134,6 +147,34 @@ mod tests {
         let mut st = shared.lock();
         while !st.stop {
             shared.wake.wait(&mut st);
+        }
+    }
+
+    #[test]
+    fn a_joined_window_leaves_the_last_draw_time_and_any_new_frame_owner() {
+        for replaced in [false, true] {
+            let s = crate::CanvasSession::new(64, 64);
+            let (drawn, frame) = mpsc::channel();
+            s.shared
+                .begin_window_thread(move |shared| {
+                    let mut st = shared.lock();
+                    let at = Instant::now();
+                    st.frame_thread = Some(std::thread::current().id());
+                    st.frame_drawn_at = Some(at);
+                    drawn.send(at).unwrap();
+                })
+                .unwrap();
+            let at = frame.recv_timeout(Duration::from_secs(10)).unwrap();
+            let here = std::thread::current().id();
+            if replaced {
+                s.shared.lock().frame_thread = Some(here);
+            }
+            s.shared.ask_window_to_go();
+            s.shared.wait_for_window_asked_to_go();
+            let st = s.shared.lock();
+            assert!(!st.stop);
+            assert_eq!(st.frame_drawn_at, Some(at), "lost the last draw time");
+            assert_eq!(st.frame_thread, replaced.then_some(here), "wrong owner after join");
         }
     }
 

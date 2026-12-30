@@ -41,9 +41,8 @@ fn look(s: &CanvasSession) -> Value {
 
 /// Current native history and runtime list after a save, without
 /// relying on a displayed or localized history label for provenance.
-fn session_selection_save_snapshot(
-    s: &CanvasSession,
-) -> ((usize, usize, u64), Vec<(u64, u64)>, Vec<Vec<u8>>, Option<Vec<u8>>, Vec<u8>) {
+type SelectionSaveSnapshot = ((usize, usize, u64), Vec<(u64, u64)>, Vec<Vec<u8>>, Option<Vec<u8>>, Vec<u8>);
+fn session_selection_save_snapshot(s: &CanvasSession) -> SelectionSaveSnapshot {
     let mut st = s.shared.lock();
     st.flush();
     let (c, g) = (st.canvas.as_ref().unwrap(), st.gpu.as_ref().unwrap());
@@ -1173,7 +1172,7 @@ fn actual_oil_backend_checkpoint_and_saved_undo_restore_the_material() {
     trailing.push(0);
     assert!(crate::layer_store::decode(&trailing, (64, 48)).is_none());
     let mut malformed = decoded.planes;
-    let at = malformed[1].chunks_exact_mut(4).find(|q| q[3] >= 8).unwrap();
+    let at = malformed[1].as_chunks_mut::<4>().0.iter_mut().find(|q| q[3] >= 8).unwrap();
     at[0] = 0;
     let bytes =
         crate::layer_store::encode(menrva_gpu::STORE_OIL_RELIEF, (64, 48), decoded.layer_hash, &malformed).unwrap();
@@ -1340,7 +1339,7 @@ fn actual_live_bristle_pen_footprints_and_prediction() {
         let (visible, planes) = actual();
         let planes = planes.unwrap();
         assert_ne!(visible, initial.0);
-        assert!(planes[1].chunks_exact(4).any(|p| p[0] > 0), "actual material deposited");
+        assert!(planes[1].as_chunks::<4>().0.iter().any(|p| p[0] > 0), "actual material deposited");
         assert!(
             (145..192).all(|y| (145..192).all(|x| planes[1][(y * 192 + x) * 4] == 0)),
             "prediction must not deposit"
@@ -2017,7 +2016,7 @@ fn actual_continuous_wet_material_pen_changes_native_raw_and_reopens() {
 // Compare enabled and neutral on the very same artwork after exact undo.
 fn actual_native_ribbon_case(age: Option<bool>) {
     use crate::{
-        PenSample, PointerKind, oil_transport as t, oil_transport_planes as planes,
+        PenSample, PointerKind, oil_transport_planes as planes,
         wet_material::{CureSettings, WetReceipt, WetSettings},
     };
     let gpu = gpu().expect("native ribbon material proof requires GPU");
@@ -3271,7 +3270,7 @@ fn actual_bound_spectral_material_pcstore3_history5_reopen_and_recovery() {
         let (c, g) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
         c.render(g, &mut st.doc, None);
         let mut raw = vec![[0, 0, 0, 255].repeat(16); 7];
-        for q in raw[0].chunks_exact_mut(4) {
+        for q in raw[0].as_chunks_mut::<4>().0.iter_mut() {
             q[0] = n;
         }
         let vis = [n, 0, 0, 255].repeat(16);

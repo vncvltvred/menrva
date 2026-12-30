@@ -652,7 +652,7 @@ impl Film {
     /// history; replay is deliberately not inferred from metadata.
     fn valid_oxygen_depth(&self) -> bool {
         let first_unreached = self.ticks.min(DEPTH_CELLS as u64) as usize;
-        let suffix = &self.cells[first_unreached..];
+        let Some(suffix) = self.cells.get(first_unreached..) else { return false };
         // Initial cells are identical. Until the top disturbance reaches
         // them, their synchronous local reactions have identical inputs.
         // Volatile is independent and not part of this oxygen test.
@@ -663,7 +663,10 @@ impl Film {
                 && a.non_network == b.non_network
                 && a.oxygen == b.oxygen
         };
-        if suffix.windows(2).any(|w| !same(&w[0], &w[1])) {
+        if suffix.windows(2).any(|w| match w {
+            [a, b] => !same(a, b),
+            _ => true,
+        }) {
             return false;
         }
         let empty = self.initial_oxygen_concentration == 0.0;
@@ -704,10 +707,8 @@ impl Film {
                     return false;
                 }
             }
-            if let Some(limit) = &arrival {
-                if sum > limit[j] + slack {
-                    return false;
-                }
+            if arrival.as_ref().is_some_and(|limit| limit.get(j).is_none_or(|&value| sum > value + slack)) {
+                return false;
             }
         }
         true
@@ -726,7 +727,7 @@ impl Film {
         }
 
         let first_unreached = self.ticks.min(DEPTH_CELLS as u64) as usize;
-        if self.cells[first_unreached..].iter().any(|c| c.volatile != start) {
+        if self.cells.get(first_unreached..).is_none_or(|suffix| suffix.iter().any(|c| c.volatile != start)) {
             return false;
         }
         let h = self.dz();
@@ -754,7 +755,7 @@ impl Film {
                     return false;
                 }
             }
-            if deficit > arrival[j] + slack {
+            if arrival.get(j).is_none_or(|&value| deficit > value + slack) {
                 return false;
             }
         }

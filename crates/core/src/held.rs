@@ -54,7 +54,13 @@ struct Taken {
 #[derive(Default)]
 struct Turns {
     waiting: Vec<Instant>,
-    had: Option<(std::thread::ThreadId, Instant)>,
+    had: Option<RecentCall>,
+}
+
+struct RecentCall {
+    thread: std::thread::ThreadId,
+    last: Instant,
+    offered: Option<crate::frame_loop::Generation>,
 }
 
 impl Holder {
@@ -71,8 +77,9 @@ impl Holder {
             id,
             since,
         });
-        if let Some((_, last)) = self.turns.lock().had.as_mut().filter(|(had, _)| *had == id) {
-            *last = since;
+        if let Some(call) = self.turns.lock().had.as_mut().filter(|call| call.thread == id) {
+            call.last = since;
+            call.offered = None;
         }
     }
 
@@ -90,25 +97,38 @@ impl Holder {
             turns.waiting.swap_remove(at);
         }
         if since.elapsed() >= LONG_TURN {
-            turns.had = Some((std::thread::current().id(), Instant::now()));
+            turns.had = Some(RecentCall { thread: std::thread::current().id(), last: Instant::now(), offered: None });
         }
         taken
+    }
+
+    /// A tool polling for the next frame would renew its own priority every 4 ms.
+    /// Offer one turn from this caller's run of reads. Its next lock cancels any unused offer.
+    pub(crate) fn offer_frame(&self, loops: &crate::frame_loop::DrawLoops, owner: std::thread::ThreadId) {
+        let here = std::thread::current().id();
+        if let Some(call) = self.turns.lock().had.as_mut().filter(|call| call.thread == here) {
+            call.offered = loops.foreign(owner);
+        }
     }
 
     /// Whether the thread asking, about to take the lock again, is to let others go first: a call
     /// has waited long for it, or the thread of one that did takes it still, one call right after
     /// another.
-    pub(crate) fn others_due(&self) -> bool {
+    pub(crate) fn others_due(&self, scope: &crate::frame_loop::DrawScope<'_>) -> bool {
         let mut turns = self.turns.lock();
         if turns.waiting.iter().any(|since| since.elapsed() >= LONG_TURN) {
             return true;
         }
-        let Some((had, last)) = turns.had else { return false };
-        let still = had != std::thread::current().id() && last.elapsed() < NEXT_CALL;
-        if !still {
+        let Some(call) = turns.had.as_mut() else { return false };
+        if call.thread == std::thread::current().id() || call.last.elapsed() >= NEXT_CALL {
             turns.had = None;
+            return false;
         }
-        still
+        if call.offered.as_ref().is_some_and(|offer| scope.accepts(offer)) {
+            call.offered = None;
+            return false;
+        }
+        true
     }
 
     /// How long ago the lock was last taken (not knowing whether it has been let go since).
@@ -261,6 +281,12 @@ pub(crate) fn longest_wait_behind() -> String {
     BEHIND.with(|behind| behind.borrow().clone())
 }
 
+/// Observe the same record without changing which wait wins or clearing it.
+#[cfg(test)]
+pub(crate) fn longest_wait_so_far() -> Option<(Duration, &'static Location<'static>)> {
+    LONGEST.get()
+}
+
 /// This thread's longest wait on the canvas since this was last asked, and where it waited.
 #[cfg(test)]
 pub(crate) fn take_longest_wait() -> Option<(Duration, &'static Location<'static>)> {
@@ -277,6 +303,161 @@ pub(crate) fn thread_name() -> String {
     }
     let t = std::thread::current();
     t.name().map_or_else(|| format!("{:?}", t.id()), str::to_owned)
+}
+
+/// One disk-stall measurement thread, one canvas, and only its worst over-budget touch.
+/// The preceding acquisition says who last took the lock. Its hold time is unknown.
+#[cfg(test)]
+pub(crate) mod disk_touch {
+    use super::{Duration, Holder, Instant, Location, Taken};
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct Group {
+        count: usize,
+        total: Duration,
+        // Duration, wait start, caller and last recorded foreign acquisition at takeover.
+        longest: Option<(Duration, Instant, &'static Location<'static>, Option<Taken>)>,
+    }
+
+    // Source locations may contain a build directory. Format only the existing basename/line,
+    // column and bounded owner class, not the raw Location or arbitrary thread names.
+    impl std::fmt::Debug for Group {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let longest = self.longest.as_ref().map(|(duration, began, at, previous)| {
+                let previous = previous.as_ref().map(|t| {
+                    let owner = match t.thread.as_ref() {
+                        "autosave" => "autosave",
+                        "render" | super::FRAME_THREAD => "render",
+                        _ => "other",
+                    };
+                    (super::place(t.at), t.at.column(), owner, t.id, t.since)
+                });
+                (*duration, *began, super::place(at), at.column(), previous)
+            });
+            f.debug_struct("Group")
+                .field("count", &self.count)
+                .field("total", &self.total)
+                .field("longest", &longest)
+                .finish()
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct Waits {
+        blocking: Group,
+        timed: Group,
+        timeouts: Group,
+    }
+
+    struct Trace {
+        holder: *const Holder,
+        ordinal: usize,
+        active: Option<Waits>,
+        worst: Option<(Duration, Instant, &'static str, f64, usize, Waits)>,
+    }
+
+    std::thread_local! {
+        static TRACE: RefCell<Option<Box<Trace>>> = const { RefCell::new(None) };
+    }
+
+    // Borrow the holder for pointer comparison and keep cleanup on the measuring thread, even on unwind.
+    pub(crate) struct Scope<'a>(&'a Holder, std::marker::PhantomData<std::rc::Rc<()>>);
+
+    impl Drop for Scope<'_> {
+        fn drop(&mut self) {
+            TRACE.take();
+        }
+    }
+
+    pub(crate) fn enable(holder: &Holder) -> Option<Scope<'_>> {
+        if std::env::var("PROCRAFT_DISK_TOUCH_TRACE").as_deref() != Ok("1") {
+            return None;
+        }
+        TRACE.with_borrow_mut(|slot| {
+            if slot.is_some() {
+                return None;
+            }
+            *slot = Some(Box::new(Trace { holder, ordinal: 0, active: None, worst: None }));
+            Some(Scope(holder, std::marker::PhantomData))
+        })
+    }
+
+    pub(crate) fn begin(holder: &Holder) {
+        TRACE.with_borrow_mut(|slot| {
+            if let Some(trace) = slot.as_mut().filter(|t| std::ptr::eq(t.holder, holder)) {
+                trace.ordinal += 1;
+                trace.active = Some(Waits::default());
+            }
+        });
+    }
+
+    pub(crate) fn end(
+        holder: &Holder,
+        event: &'static str,
+        stroke: f64,
+        started: Instant,
+        elapsed: Duration,
+        limit: Duration,
+    ) {
+        TRACE.with_borrow_mut(|slot| {
+            let Some(trace) = slot.as_mut().filter(|t| std::ptr::eq(t.holder, holder)) else { return };
+            if let Some(waits) = trace.active.take()
+                && elapsed > limit
+                && trace.worst.as_ref().is_none_or(|w| elapsed > w.0)
+            {
+                trace.worst = Some((elapsed, started, event, stroke, trace.ordinal, waits));
+            }
+        });
+    }
+
+    /// Called before Holder::took replaces the record. A timeout has no acquisition to attribute.
+    pub(crate) fn record(
+        holder: &Holder,
+        at: &'static Location<'static>,
+        began: Instant,
+        long: Duration,
+        timed: Option<bool>,
+    ) {
+        let _ = TRACE.try_with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let Some(trace) = slot.as_mut().filter(|t| std::ptr::eq(t.holder, holder)) else { return };
+            let Some(waits) = &mut trace.active else { return };
+            let group = match timed {
+                None => &mut waits.blocking,
+                Some(true) => &mut waits.timed,
+                Some(false) => &mut waits.timeouts,
+            };
+            group.count += 1;
+            group.total += long;
+            if group.longest.as_ref().is_none_or(|w| long > w.0) {
+                let previous = if timed == Some(false) {
+                    None
+                } else {
+                    holder.last.try_lock().and_then(|last| last.clone()).filter(|t| t.id != std::thread::current().id())
+                };
+                group.longest = Some((long, began, at, previous));
+            }
+        });
+    }
+
+    impl Scope<'_> {
+        pub(crate) fn report(self, call: Duration) {
+            if let Some(trace) = TRACE.take()
+                && std::ptr::eq(trace.holder, self.0)
+                && let Some((elapsed, started, event, stroke, ordinal, waits)) = trace.worst
+                && elapsed == call
+            {
+                let event = match event {
+                    "touch_down" | "touch_move" | "touch_tick" | "touch_up" => event,
+                    _ => "other",
+                };
+                eprintln!(
+                    "disk touch #{ordinal} {event} stroke_ms={stroke} started={started:?} elapsed={elapsed:?} {waits:?}"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -403,19 +584,24 @@ mod tests {
         s.shared.set_frames_take_pen(true);
         let running = crate::tests::run_loop(&s, crate::tests::READY);
         crate::tests::settled(&s);
-        s.shared.frames_hold_ms.store(FRAME, Relaxed);
-        s.shared.lock().needs_frame = true;
-        s.shared.wake.notify_all();
         let stroke = |from: f64, reading: bool| -> (u64, u64, u64) {
             let at = |k: u32| sample(20.0 + k as f32 * 0.9, 100.0, from + f64::from(k) * 1000.0 / 240.0);
             let began = Instant::now();
             drop(s.touch_down(1, PointerKind::Stylus, vec![at(0)]));
-            // (its press is taken once the frame under way lets the canvas go)
-            while !s.shared.pen_waits_for_frames() && began.elapsed() < Duration::from_secs(5) {
+            // Each forced hold outlasts the touch mail's wait and requests another frame.
+            // Admit the press first, keeping retries on its clock until the first move.
+            while s.kept_input_due().is_some() && began.elapsed() < Duration::from_secs(5) {
                 std::thread::sleep(Duration::from_millis(4));
-                drop(s.touch_tick(at(0).time_ms + began.elapsed().as_secs_f64() * 1e3));
+                drop(s.touch_tick(from));
             }
-            let open = s.shared.pen_waits_for_frames();
+            assert!(s.kept_input_due().is_none() && s.shared.pen_waits_for_frames(), "press did not open the stroke");
+            {
+                let mut st = s.shared.lock();
+                assert!(st.stroke.is_some(), "no brush stroke for the press");
+                s.shared.frames_hold_ms.store(FRAME, Relaxed);
+                st.needs_frame = true;
+            }
+            s.shared.wake.notify_all();
             std::thread::sleep(Duration::from_millis(2));
             let (frames, _) = (s.activity().frames, s.shared.frames_held_back.swap(0, Relaxed));
             let mut reads = 0;
@@ -431,8 +617,9 @@ mod tests {
                 }
             }
             let drawn = (s.activity().frames - frames, s.shared.frames_held_back.load(Relaxed), reads);
-            assert!(open && s.shared.pen_waits_for_frames(), "the stroke is open all the while");
+            assert!(s.shared.pen_waits_for_frames(), "the stroke is open all the while");
             drop(s.touch_up(1, vec![]));
+            s.shared.frames_hold_ms.store(0, Relaxed);
             for k in 0..500 {
                 if s.kept_input_due().is_none() && s.shared.lock().stroke.is_none() {
                     break;
@@ -440,11 +627,11 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(4));
                 drop(s.touch_tick(at(240).time_ms + f64::from(k) * 4.0));
             }
+            assert!(s.kept_input_due().is_none() && s.shared.lock().stroke.is_none(), "stroke did not drain");
             drawn
         };
         // (on a thread with no name, as the tablets' own is to Rust)
         let both = std::thread::scope(|t| t.spawn(|| [stroke(1e4, false), stroke(3e4, true)]).join()).unwrap();
-        s.shared.frames_hold_ms.store(0, Relaxed);
         drop(running);
         println!("a stroke's frames, looks they were held back for, reads meanwhile: alone, beside reads {both:?}");
         for (frames, held_back, _) in both {

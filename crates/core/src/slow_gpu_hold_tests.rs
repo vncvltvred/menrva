@@ -19,6 +19,174 @@ use menrva_gpu::{Gpu, SlowModel, wgpu};
 use crate::frame_loop::{Acquired, Screen};
 use crate::{CanvasSession, PenSample, PointerKind};
 
+// Opt-in companion to sent.rs's PROCRAFT_FLIGHT_TRACE. No extra GPU polls or
+// canvas locks. Buffer on the render thread and print only after it has stopped.
+// Acquire-to-laid includes taking the canvas, drawing and unlocking, not the
+// simulated acquisition sleep. It is not itself a measurement of lock hold time.
+#[derive(Default)]
+struct HoldTrace {
+    recording: Option<Recording>,
+    began: Option<(Instant, Duration, menrva_gpu::WorkHere)>,
+    blocked: u64,
+    admitted_pending: bool,
+    frames: Vec<HoldFrame>,
+    dropped: usize,
+}
+
+#[derive(Debug)]
+struct HoldFrame {
+    recording: Option<Recording>,
+    ended: Instant,
+    shown_ms: Option<f64>,
+    load: crate::frame_loop::Load,
+    span: Duration,
+    explicit_wait: Duration,
+    work: menrva_gpu::WorkHere,
+    blocked: u64,
+    admitted_pending: bool,
+    // TimedScreen only, read under its existing lock. The last count is cumulative.
+    detail: Option<(menrva_gpu::RenderNote, menrva_gpu::ShareSaid, usize, u64)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Recording {
+    held: Instant,
+    took: Duration,
+    draw: Instant,
+    drawing: Duration,
+}
+
+#[derive(Clone, Copy)]
+struct ReadWait {
+    from: Instant,
+    call: Duration,
+    wait: Duration,
+    at: &'static std::panic::Location<'static>,
+}
+
+impl ReadWait {
+    // The lock wait lies somewhere in the two-read call. Measure intersection
+    // with that whole call, then allow for every possible offset of the wait.
+    fn inside(self, start: Instant, len: Duration) -> Duration {
+        (start + len).min(self.from + self.call).saturating_duration_since(start.max(self.from))
+    }
+
+    fn bounds(self, covered: Duration) -> (Duration, Duration) {
+        (covered.saturating_sub(self.call.saturating_sub(self.wait)), covered.min(self.wait))
+    }
+}
+
+impl HoldTrace {
+    fn diagnose(&self, began: Instant, end: Instant, frames: u64, peak: Option<ReadWait>) {
+        let mut held = Duration::ZERO;
+        let mut draw = Duration::ZERO;
+        let mut draws = Vec::new();
+        let mut gaps = Vec::new();
+        let mut previous = None;
+        let mut missing = 0;
+        for row in &self.frames {
+            let Some(r) = row.recording else {
+                missing += 1;
+                continue;
+            };
+            // The interface starts before the first sample and can finish
+            // after the stroke. Include every recorded hold in its bounds.
+            if let Some(p) = peak {
+                held += p.inside(r.held, r.took);
+                draw += p.inside(r.draw, r.drawing);
+            }
+            if (began..=end).contains(&row.ended) {
+                draws.push(r.drawing.as_secs_f64() * 1e3);
+                if let Some(prev) = previous {
+                    // Prior laid to this acquisition after the model CPU sleep.
+                    let since = row.ended.saturating_duration_since(prev);
+                    gaps.push(since.saturating_sub(row.span).as_secs_f64() * 1e3);
+                }
+                previous = Some(row.ended);
+            }
+        }
+        println!(
+            "HOLD PACE activity={frames} window={} missing={missing} dropped={} draw_ms_p50_p95_max={:?} \
+             gap_ms_p50_p95_max={:?} draw_ms_sum={:.3} gap_ms_sum={:.3}",
+            draws.len(),
+            self.dropped,
+            spread(&draws),
+            spread(&gaps),
+            draws.iter().sum::<f64>(),
+            gaps.iter().sum::<f64>()
+        );
+        if let Some(p) = peak {
+            println!(
+                "HOLD WAITER at={} wait={:?} call={:?} hold_overlap_bounds={:?} draw_overlap_bounds={:?}",
+                crate::held::place(p.at),
+                p.wait,
+                p.call,
+                p.bounds(held),
+                p.bounds(draw)
+            );
+        }
+    }
+
+    fn enabled() -> Option<Self> {
+        std::env::var_os("PROCRAFT_FLIGHT_TRACE").map(|_| Self { frames: Vec::with_capacity(4096), ..Self::default() })
+    }
+
+    fn laid(&mut self, load: crate::frame_loop::Load) {
+        let Some((began, waited, before)) = self.began.take() else { return };
+        let ended = Instant::now();
+        if self.frames.len() == self.frames.capacity() {
+            self.dropped += 1;
+            return;
+        }
+        self.frames.push(HoldFrame {
+            recording: self.recording.take(),
+            ended,
+            shown_ms: None,
+            load,
+            span: ended.duration_since(began),
+            explicit_wait: menrva_gpu::gpu_waited_here().saturating_sub(waited),
+            work: menrva_gpu::work_here().since(before),
+            blocked: std::mem::take(&mut self.blocked),
+            admitted_pending: std::mem::take(&mut self.admitted_pending),
+            detail: None,
+        });
+    }
+
+    fn latest(&mut self) -> Option<&mut HoldFrame> {
+        if self.dropped != 0 {
+            return None;
+        }
+        self.frames.last_mut()
+    }
+
+    fn report(self, include: impl Fn(&HoldFrame) -> bool) {
+        use crate::frame_loop::Load;
+        let rows: Vec<_> = self.frames.iter().filter(|r| include(r)).collect();
+        let loads = [Load::Light, Load::Heavy, Load::View].map(|load| rows.iter().filter(|r| r.load == load).count());
+        let blocked: u64 = rows.iter().map(|r| r.blocked).sum();
+        let admitted = rows.iter().filter(|r| r.admitted_pending).count();
+        let model_ms: f64 = rows.iter().map(|r| r.work.gpu_ms).sum();
+        let waits = rows.iter().map(|r| r.explicit_wait).max();
+        let spans: Vec<_> = rows.iter().map(|r| r.span.as_secs_f64() * 1e3).collect();
+        let worst = rows.iter().max_by_key(|r| r.span);
+        println!(
+            "HOLD TRACE frames={} dropped={} light/heavy/view={loads:?} blocked_checks={blocked} \
+             admitted_pending={admitted} model_service_ms={model_ms:.3} max_explicit_wait={waits:?} \
+             span_ms_p50_p95_max={:?} worst_span={worst:?}",
+            rows.len(),
+            self.dropped,
+            spread(&spans)
+        );
+        if let Some((i, peak)) =
+            rows.iter().enumerate().filter(|(_, r)| r.detail.is_some()).max_by_key(|(_, r)| r.detail.map(|d| d.0.sent))
+        {
+            let previous = i.checked_sub(1).and_then(|j| rows.get(j));
+            let thinnest = rows.iter().filter_map(|r| r.detail.map(|d| d.2)).max();
+            println!("HOLD TRACE tip_every_max={thinnest:?} peak_sent_frame={i} {peak:?} previous={previous:?}");
+        }
+    }
+}
+
 /// The window the render loop draws into, an offscreen texture; whether its frames wait for the
 /// GPU to get through the ones before (`coalesce`), as the tablets' window does, and how (see
 /// `InFlight`: one at a time, or two after a frame of light work, as on OpenGL ES); and the processor's
@@ -30,16 +198,23 @@ pub(crate) struct SlowScreen {
     coalesce: bool,
     in_flight: crate::frame_loop::InFlight<menrva_gpu::Sent>,
     cpu_ms: u64,
+    trace: Option<HoldTrace>,
 }
 
 impl SlowScreen {
     /// A window as the tablets' on OpenGL ES (frames two at a time after a frame of light work).
     pub(crate) fn new(texture: wgpu::Texture, gpu: Gpu, coalesce: bool) -> SlowScreen {
-        SlowScreen { texture, gpu, coalesce, in_flight: crate::frame_loop::InFlight::new(true), cpu_ms: 0 }
+        SlowScreen { texture, gpu, coalesce, in_flight: crate::frame_loop::InFlight::new(true), cpu_ms: 0, trace: None }
     }
 }
 
 impl Screen for SlowScreen {
+    fn recorded(&mut self, held: Instant, took: Duration, draw: Instant, drawing: Duration) {
+        if let Some(t) = &mut self.trace {
+            t.recording = Some(Recording { held, took, draw, drawing });
+        }
+    }
+
     type Image = wgpu::Texture;
 
     fn configure(
@@ -53,6 +228,9 @@ impl Screen for SlowScreen {
 
     fn acquire(&mut self) -> Acquired<wgpu::Texture> {
         std::thread::sleep(Duration::from_millis(self.cpu_ms));
+        if let Some(t) = &mut self.trace {
+            t.began = Some((Instant::now(), menrva_gpu::gpu_waited_here(), menrva_gpu::work_here()));
+        }
         Acquired::Ready(self.texture.clone())
     }
 
@@ -66,6 +244,9 @@ impl Screen for SlowScreen {
 
     fn laid(&mut self, load: crate::frame_loop::Load) {
         self.in_flight.laid(load);
+        if let Some(t) = &mut self.trace {
+            t.laid(load);
+        }
     }
 
     fn gpu_idle(&mut self) -> bool {
@@ -74,7 +255,19 @@ impl Screen for SlowScreen {
 
     fn behind(&mut self) -> bool {
         let gpu = &self.gpu;
-        self.coalesce && self.in_flight.behind(|s| gpu.finished(s))
+        let Some(t) = &mut self.trace else {
+            return self.coalesce && self.in_flight.behind(|s| gpu.finished(s));
+        };
+        let mut pending = false;
+        let blocked = self.coalesce
+            && self.in_flight.behind(|s| {
+                let done = gpu.finished(s);
+                pending |= !done;
+                done
+            });
+        t.blocked += u64::from(blocked);
+        t.admitted_pending = pending && !blocked;
+        blocked
     }
 }
 
@@ -176,6 +369,7 @@ fn stroke_framed(brush: &str, diameter: f32, model: SlowModel, framing: Framing)
         view_formats: &[],
     });
     let mut window = SlowScreen {
+        trace: HoldTrace::enabled(),
         in_flight: crate::frame_loop::InFlight::new(overlap),
         cpu_ms,
         ..SlowScreen::new(texture, gpu.clone(), coalesce)
@@ -186,11 +380,13 @@ fn stroke_framed(brush: &str, diameter: f32, model: SlowModel, framing: Framing)
         st.needs_frame = true;
         st.frame_spacing = crate::frame::frame_spacing(hz);
     }
+    let tracing = window.trace.is_some();
     let shared = Arc::clone(&s.shared);
     let render = std::thread::Builder::new()
         .name("render".into())
         .spawn(move || {
             crate::frame_loop::draw_loop(&shared, &mut window, || {});
+            window.trace
         })
         .unwrap();
     crate::tests::settled(&s);
@@ -207,14 +403,22 @@ fn stroke_framed(brush: &str, diameter: f32, model: SlowModel, framing: Framing)
             .spawn(move || {
                 let _ = longest_wait();
                 let mut call = 0.0f64;
+                let mut peak = None;
                 while drawing.load(Ordering::Relaxed) {
                     let t = Instant::now();
                     let _ = s.view_matrix();
                     let _ = s.layers();
-                    call = call.max(t.elapsed().as_secs_f64() * 1e3);
+                    let took = t.elapsed();
+                    call = call.max(took.as_secs_f64() * 1e3);
+                    if tracing
+                        && let Some((wait, at)) = crate::held::longest_wait_so_far()
+                        && peak.is_none_or(|p: ReadWait| wait > p.wait)
+                    {
+                        peak = Some(ReadWait { from: t, call: took, wait, at });
+                    }
                     std::thread::sleep(Duration::from_millis(8));
                 }
-                (longest_wait(), call, crate::held::longest_wait_behind())
+                (longest_wait(), call, crate::held::longest_wait_behind(), peak)
             })
             .unwrap()
     };
@@ -300,7 +504,7 @@ fn stroke_framed(brush: &str, diameter: f32, model: SlowModel, framing: Framing)
     let laid_after_ms = lifted.elapsed().as_secs_f64() * 1e3;
     let laid_ms = began.elapsed().as_secs_f64() * 1e3;
     drawing.store(false, Ordering::Relaxed);
-    let (interface_wait, interface_call, interface_behind) = interface.join().unwrap();
+    let (interface_wait, interface_call, interface_behind, peak) = interface.join().unwrap();
     let (thumbnail_wait, thumbnail_behind) = thumbnails.join().unwrap();
     let after = s.activity().since(&before);
     let ((hold, hold_waited, holds, _, work), longest) = crate::frame_loop::holds::take();
@@ -314,7 +518,10 @@ fn stroke_framed(brush: &str, diameter: f32, model: SlowModel, framing: Framing)
         st.stop = true;
         s.shared.wake.notify_all();
     }
-    render.join().unwrap();
+    if let Some(t) = render.join().unwrap() {
+        t.diagnose(began, began + Duration::from_secs_f64(laid_ms / 1e3), after.frames, peak);
+        t.report(|r| r.ended >= began);
+    }
     assert_eq!(gpu.errors(), 0, "GPU validation errors");
     Some(Waits {
         touch_wait,
@@ -1486,6 +1693,9 @@ impl Screen for TimedScreen {
             let part = |second: bool| c.map_or((0, 0), |c| c.part_stamps_queued(second));
             let ((q1, g1), (q2, g2)) = (part(false), part(true));
             let note = c.map(menrva_gpu::Canvas::last_render).unwrap_or_default();
+            if let Some(r) = self.inner.trace.as_mut().and_then(HoldTrace::latest) {
+                r.detail = c.map(|c| (note, c.dry_share_said(), c.tip_thinned(), c.pieces_sent()));
+            }
             let left = c.is_some_and(|c| c.lays_over_frames() || c.catching_up() || c.relaying());
             Framed {
                 sent: note.sent,
@@ -1499,6 +1709,9 @@ impl Screen for TimedScreen {
         };
         self.inner.present(image);
         framed.shown_ms = self.began.elapsed().as_secs_f64() * 1e3;
+        if let Some(r) = self.inner.trace.as_mut().and_then(HoldTrace::latest) {
+            r.shown_ms = Some(framed.shown_ms);
+        }
         let _ = self.frames.send((framed, self.inner.gpu.sent()));
     }
 
@@ -1658,6 +1871,7 @@ fn light_then_heavy(
     };
     let mut window = TimedScreen {
         inner: SlowScreen {
+            trace: HoldTrace::enabled(),
             in_flight: crate::frame_loop::InFlight::new(overlap),
             ..SlowScreen::new(texture, gpu.clone(), true)
         },
@@ -1676,6 +1890,7 @@ fn light_then_heavy(
         .name("render".into())
         .spawn(move || {
             crate::frame_loop::draw_loop(&shared, &mut window, || {});
+            window.inner.trace
         })
         .unwrap();
     crate::tests::settled(&s);
@@ -1713,7 +1928,9 @@ fn light_then_heavy(
         st.stop = true;
         s.shared.wake.notify_all();
     }
-    render.join().unwrap();
+    if let Some(t) = render.join().unwrap() {
+        t.report(|r| r.shown_ms.is_some_and(|ms| ms >= arrived[0]));
+    }
     let frames = ends.join().unwrap();
     assert_eq!(gpu.errors(), 0, "GPU validation errors");
     // each sample: the first frame to take it, then the first from there to lay all the stamps
@@ -2017,6 +2234,7 @@ fn smoothed_chalk(gpu: Gpu, model: SlowModel, paced: bool) -> Chalk {
     let (tx, rx) = std::sync::mpsc::channel::<(Framed, menrva_gpu::Sent)>();
     let mut window = TimedScreen {
         inner: SlowScreen {
+            trace: HoldTrace::enabled(),
             in_flight: crate::frame_loop::InFlight::new(false),
             ..SlowScreen::new(texture, gpu.clone(), true)
         },
@@ -2035,6 +2253,7 @@ fn smoothed_chalk(gpu: Gpu, model: SlowModel, paced: bool) -> Chalk {
         .name("render".into())
         .spawn(move || {
             crate::frame_loop::draw_loop(&shared, &mut window, || {});
+            window.inner.trace
         })
         .unwrap();
     crate::tests::settled(&s);
@@ -2062,7 +2281,9 @@ fn smoothed_chalk(gpu: Gpu, model: SlowModel, paced: bool) -> Chalk {
         st.stop = true;
         s.shared.wake.notify_all();
     }
-    render.join().unwrap();
+    if let Some(t) = render.join().unwrap() {
+        t.report(|r| r.shown_ms.is_some_and(|ms| ms >= arrived[0]));
+    }
     assert_eq!(gpu.errors(), 0, "GPU validation errors");
     let (from, to) = (arrived[0], arrived[arrived.len() - 1]);
     let frames: Vec<Framed> = rx.iter().map(|(f, _)| f).filter(|f| f.shown_ms >= from).collect();

@@ -105,6 +105,7 @@ impl Rates {
 /// h=mobile/HEIGHT, s=|incline|/ONE, Y=yield/ONE, C=step/ONE:
 /// - no flux if s*h<=Y
 /// - d=h-Y/s, q=C*s*d^2*(3h-d)/2 otherwise.
+///
 /// This is the factorized nonnegative form of C*(s*h^3−1.5*Y*h^2+
 /// Y^3/(2*s^2)), avoiding cancellation near the yield boundary.
 /// The declared flux quantizes downward once to whole mixture units;
@@ -232,6 +233,9 @@ fn one_pulse(
     incoming: &mut [u32],
     receipt: &mut Report,
 ) -> Result<(), Error> {
+    if cells.len() != out.len() || cells.len() != incoming.len() {
+        return Err(Error::Custody);
+    }
     out.fill(0);
     incoming.fill(0);
     for (i, &cell) in cells.iter().enumerate() {
@@ -243,11 +247,11 @@ fn one_pulse(
         receipt.requested += u64::from(wanted);
         let target = if rates.incline > 0 { i.checked_add(1).filter(|&j| j < cells.len()) } else { i.checked_sub(1) };
         let accepted = if let Some(j) = target {
-            let q = wanted.min(cells[j].room());
+            let q = wanted.min(cells.get(j).ok_or(Error::Custody)?.room());
             // Each receiver has at most one original donor. No cross-cell
             // room borrowing and no end drainage or wrap.
-            incoming[j] = q;
-            out[i] = q;
+            *incoming.get_mut(j).ok_or(Error::Custody)? = q;
+            *out.get_mut(i).ok_or(Error::Custody)? = q;
             q
         } else {
             0

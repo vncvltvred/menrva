@@ -1348,7 +1348,7 @@ mod tests {
             };
             let mut picked = None;
             let mut output = ctx.clone().run_ui(raw, |ui| {
-                let touched = ui.interact(area, Id::new("actual reference pick owner"), Sense::click_and_drag());
+                let touched = ui.interact(area, Id::unique("actual reference pick owner"), Sense::click_and_drag());
                 picked = reference.picture_touches(ui, &touched, area, sizes, Duration::ZERO);
             });
             output.textures_delta.clear();

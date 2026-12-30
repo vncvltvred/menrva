@@ -3048,7 +3048,10 @@ mod tests {
             assert_eq!(self.library.highlighted, highlighted, "actual selected row");
             assert!(self.library.wanted.is_empty() && self.library.drawing.is_none());
             assert_eq!(old.len(), (Self::SIZE.0 * Self::SIZE.1 * 4) as usize);
-            assert!(old.chunks_exact(4).filter(|p| *p != &old[..4]).count() > 10_000, "nonblank actual panel");
+            assert!(
+                old.as_chunks::<4>().0.iter().filter(|p| *p != &old[..4]).count() > 10_000,
+                "nonblank actual panel"
+            );
             assert!(
                 old == new,
                 "native interface pixels differ at byte {:?}",
@@ -3148,7 +3151,7 @@ mod tests {
             assert_eq!(work.editors, 0);
             assert!(open.library.wanted.is_empty() && open.library.drawing.is_none());
             assert_eq!(old.len(), (size.0 * size.1 * 4) as usize);
-            assert!(old.chunks_exact(4).filter(|p| *p != &old[..4]).count() > 10_000);
+            assert!(old.as_chunks::<4>().0.iter().filter(|p| *p != &old[..4]).count() > 10_000);
             assert!(
                 old == new,
                 "native rendered set-list bytes differ at {:?}",
@@ -4031,16 +4034,22 @@ mod tests {
             .expect("actual visible brush row");
         let initial = session.current_brush().id;
         let compare = |old: &mut Finger, new: &mut Finger| {
-            let a = old.frame_output(Vec::new());
-            let b = new.frame_output(Vec::new());
+            let mut a = old.frame_output(Vec::new());
+            let uploads_a = std::mem::take(&mut a.textures_delta.set);
+            let frees_a = std::mem::take(&mut a.textures_delta.free);
+            assert!(a.textures_delta.is_empty());
+            let mut b = new.frame_output(Vec::new());
+            let uploads_b = std::mem::take(&mut b.textures_delta.set);
+            let frees_b = std::mem::take(&mut b.textures_delta.free);
+            assert!(b.textures_delta.is_empty());
             same_slide_state(&old.library, &new.library);
             assert_eq!(old.library.brush_rects, new.library.brush_rects);
             assert_eq!(old.library.highlighted, new.library.highlighted);
             assert_eq!(old.library.list_at.to_bits(), new.library.list_at.to_bits());
             assert!(a.shapes == b.shapes, "exact actual native row, glyph, swipe geometry");
-            assert_eq!(a.textures_delta.set.len(), b.textures_delta.set.len());
-            for (id, deltas) in &a.textures_delta.set {
-                let other = b.textures_delta.set.get(id).expect("same actual texture ID");
+            assert_eq!(uploads_a.len(), uploads_b.len());
+            for (id, deltas) in &uploads_a {
+                let other = uploads_b.get(id).expect("same actual texture ID");
                 assert_eq!(deltas.len(), other.len());
                 for (x, y) in deltas.iter().zip(other) {
                     assert_eq!((x.options, x.pos), (y.options, y.pos));
@@ -4049,8 +4058,8 @@ mod tests {
                     assert!(x.pixels == y.pixels, "exact uploaded native SVG/font texels");
                 }
             }
-            assert_eq!(a.textures_delta.free, b.textures_delta.free);
-            b
+            assert_eq!(frees_a, frees_b);
+            (b, uploads_b)
         };
         old.library.slid.insert(key, -55.0);
         new.library.slid = old.library.slid.clone();
@@ -4059,12 +4068,12 @@ mod tests {
         let mut actual_buttons = false;
         let mut uploaded = false;
         for _ in 0..36 {
-            let frame = compare(&mut old, &mut new);
+            let (frame, uploads) = compare(&mut old, &mut new);
             actual_buttons |= frame.shapes.iter().any(|c| {
                 matches!(&c.shape, egui::Shape::Rect(r)
                 if [argb(SWIPE_FILL), argb(SWIPE_DELETE)].contains(&r.fill))
             });
-            uploaded |= !frame.textures_delta.set.is_empty();
+            uploaded |= !uploads.is_empty();
         }
         assert!(actual_buttons, "actual native swipe button painter ran");
         assert!(uploaded, "actual swipe icons uploaded on first reveal");
@@ -4897,18 +4906,30 @@ mod tests {
         use menrva_gpu::Gpu;
         use std::sync::mpsc::channel;
 
+        struct TextureReceipt {
+            set: HashMap<egui::TextureId, Vec<egui::epaint::ImageDelta>>,
+            free: std::collections::HashSet<egui::TextureId>,
+        }
+
         fn panel_frame(
             library: &mut Library,
             ctx: &egui::Context,
             session: &Arc<CanvasSession>,
             info: &BrushInfo,
-        ) -> (crate::actions::Strokes, egui::FullOutput) {
+        ) -> (crate::actions::Strokes, TextureReceipt) {
             let mut drawn = crate::actions::Strokes::new();
             let raw = RawInput::default();
-            let output = ctx.clone().run_ui(raw, |_| {
+            let mut output = ctx.clone().run_ui(raw, |_| {
                 drawn = library.panel_strokes(ctx, session, &[((info.set, info.index), info.name.clone())]);
             });
-            (drawn, output)
+            // This fixture observes publications and retirements, not a screen painter.
+            let set = std::mem::take(&mut output.textures_delta.set)
+                .into_iter()
+                .map(|(id, deltas)| (id, deltas.into_vec()))
+                .collect();
+            let free = std::mem::take(&mut output.textures_delta.free).into_iter().collect();
+            assert!(output.textures_delta.is_empty());
+            (drawn, TextureReceipt { set, free })
         }
         fn actual(session: &Arc<CanvasSession>, id: u64) -> (BrushInfo, BrushPreviewSource, egui::ColorImage, bool) {
             let (_, asked) = session.brush_preview_owner(id).unwrap();
@@ -4922,8 +4943,8 @@ mod tests {
             assert!(image.pixels.iter().any(|p| p.a() != 0));
             (info, source, image, shaded)
         }
-        fn exact_texture(output: &egui::FullOutput, id: egui::TextureId, expected: &egui::ColorImage) {
-            let deltas = output.textures_delta.set.get(&id).expect("actual texture publication");
+        fn exact_texture(output: &TextureReceipt, id: egui::TextureId, expected: &egui::ColorImage) {
+            let deltas = output.set.get(&id).expect("actual texture publication");
             assert_eq!(deltas.len(), 1);
             let egui::ImageData::Color(image) = &deltas[0].image;
             assert!(deltas[0].is_whole());
@@ -4968,14 +4989,14 @@ mod tests {
         assert!(strokes.is_empty());
         assert!(!library.preview_owners.contains_key(&key));
         assert!(library.preview_retired.iter().any(|p| p.texture.id() == old_texture));
-        assert!(!output.textures_delta.free.contains(&old_texture), "frame's old texture retained");
+        assert!(!output.free.contains(&old_texture), "frame's old texture retained");
         let (info, source, image, shaded) = actual(&first, id);
         send.send((id, source.clone(), Some((image.clone(), shaded)))).unwrap();
         let (strokes, output) = panel_frame(&mut library, &ctx, &first, &info);
         let first_current = strokes[&key];
         assert_ne!(first_current, old_texture);
         exact_texture(&output, first_current, &image);
-        assert!(output.textures_delta.free.contains(&old_texture));
+        assert!(output.free.contains(&old_texture));
 
         assert!(first.keep_brushes(path.clone()));
         let next = CanvasSession::new(64, 64);
@@ -4996,23 +5017,31 @@ mod tests {
         assert!(send.send((id, source, None)).is_err(), "old receiver has no owner");
         assert!(card_send.send(((0, 0, 0), None)).is_err(), "old card receiver detached");
         assert!(library.card_previews.is_empty());
-        assert!(!output.textures_delta.free.contains(&first_current));
+        assert!(!output.free.contains(&first_current));
         assert!(library.preview_retired.iter().any(|p| p.texture.id() == first_current));
 
         // A real newly admitted worker for the new artwork produces its own native sample.
         // Wait only for this bounded actual batch, not a recreated or arbitrary image.
         let until = Instant::now() + Duration::from_secs(60);
+        let mut poll_receipts = Vec::new();
         let (new_texture, output) = loop {
             let (strokes, output) = panel_frame(&mut library, &ctx, &next, &next_info);
             if let Some(&texture) = strokes.get(&key) {
                 break (texture, output);
             }
+            poll_receipts.push(output);
             assert!(Instant::now() < until, "actual current worker did not publish");
             std::thread::sleep(Duration::from_millis(10));
         };
         assert_ne!(new_texture, first_current);
         let (_, current, expected, shaded) = actual(&next, id);
         exact_texture(&output, new_texture, &expected);
+        assert!(poll_receipts.iter().all(|receipt| !receipt.set.contains_key(&new_texture)));
+        assert!(
+            output.free.contains(&first_current)
+                || poll_receipts.iter().any(|receipt| receipt.free.contains(&first_current)),
+            "retired canvas texture freed after the retained frame"
+        );
 
         // The ordinary UI's explicit same-session change is also consumed by a plugin-only
         // panel, without ever calling Library::show.
@@ -5021,8 +5050,9 @@ mod tests {
         send.send((id, current.clone(), Some((expected.clone(), shaded)))).unwrap();
         library.library_changed();
         assert!(send.send((id, current.clone(), None)).is_err());
-        let (strokes, _) = panel_frame(&mut library, &ctx, &next, &next_info);
+        let (strokes, output) = panel_frame(&mut library, &ctx, &next, &next_info);
         assert!(strokes.is_empty() && !library.stale);
+        assert!(!output.free.contains(&new_texture), "frame's old texture retained");
         assert!(library.preview_retired.iter().any(|p| p.texture.id() == new_texture));
 
         // Closing the canvas, or explicit cache trim, revokes both row and card workers.

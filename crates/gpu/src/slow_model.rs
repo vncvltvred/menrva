@@ -203,6 +203,8 @@ pub(crate) fn submitted(device: &wgpu::Device, index: &wgpu::SubmissionIndex) ->
         (m.busy_until, m.model.queue_ms.and_then(|q| before.checked_sub(Duration::from_secs_f64(q.max(0.0) / 1000.0))))
     };
     if let Some(until) = block {
+        // This queue limit is outside both native submit and explicit waits.
+        let _probe = crate::sent::flight_probe(crate::sent::FlightProbeKind::ModelQueue);
         sleep_until(until);
     }
     Some(end)

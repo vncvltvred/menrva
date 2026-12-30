@@ -29,6 +29,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.nativePaint
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -88,7 +89,7 @@ fun Loupe(pick: PickState, current: Color, modifier: Modifier) {
         drawIntoCanvas { canvas ->
             val shadow = Paint().apply {
                 color = Color(0x40000000)
-                asFrameworkPaint().maskFilter = BlurMaskFilter(3.dp.toPx(), BlurMaskFilter.Blur.NORMAL)
+                nativePaint.maskFilter = BlurMaskFilter(3.dp.toPx(), BlurMaskFilter.Blur.NORMAL)
             }
             canvas.drawCircle(c + Offset(0f, 1.5.dp.toPx()), outer, shadow)
         }

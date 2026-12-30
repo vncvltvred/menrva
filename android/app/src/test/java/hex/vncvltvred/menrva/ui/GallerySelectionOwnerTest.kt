@@ -9,6 +9,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performTouchInput
@@ -87,7 +88,7 @@ class GallerySelectionOwnerTest {
         assertEquals(listOf(outside, b, c), old.artworks)
         assertFalse(old.matches(second))
         assertFalse(owner.accepts(old, second))
-        assertNull(owner.capture(second), "never silently keep only the unaffected picked row")
+        assertNull("never silently keep only the unaffected picked row", owner.capture(second))
         assertTrue(owner.reconcile(second))
         assertTrue(owner.toggle(second, newStack, owner.visit, second))
         val fresh = requireNotNull(owner.capture(second))
@@ -112,7 +113,7 @@ class GallerySelectionOwnerTest {
         assertTrue(owner.toggle(listing, b, visit, listing))
         assertFalse(owner.accepts(reviewed, listing))
         assertTrue(owner.toggle(listing, b, visit, listing))
-        assertFalse(owner.accepts(reviewed, listing), "even the same picked values after a new tap need the new receipt")
+        assertFalse("even the same picked values after a new tap need the new receipt", owner.accepts(reviewed, listing))
         owner.end()
         owner.begin(listing)
         assertFalse(owner.toggle(listing, a, visit, listing))

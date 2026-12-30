@@ -39,7 +39,7 @@ fn surface(l: &Layer, cell: u32) -> Option<u16> {
         n += b * (v * 65535.).floor() as u128;
         d += b;
     }
-    if d == 0 { None } else { Some((n / d) as u16) }
+    n.checked_div(d).map(|q| q as u16)
 }
 fn eligibility(l: &Layer, cell: u32) -> u32 {
     l.cell_fragments(cell)

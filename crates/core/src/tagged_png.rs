@@ -78,8 +78,9 @@ fn source(r: &mut (impl Read + Seek), length: u64) -> Result<Source, String> {
     for _ in 0..MAX_CHUNKS {
         let mut head = [0u8; 8];
         r.read_exact(&mut head).map_err(io)?;
-        let len = u32::from_be_bytes(head[..4].try_into().unwrap()) as u64;
-        let kind: [u8; 4] = head[4..].try_into().unwrap();
+        let [a, b, c, d, e, f, g, h] = head;
+        let len = u64::from(u32::from_be_bytes([a, b, c, d]));
+        let kind = [e, f, g, h];
         let end = at.checked_add(12).and_then(|v| v.checked_add(len)).filter(|&v| v <= length).ok_or_else(corrupt)?;
         if ihdr.is_none() && &kind != b"IHDR" {
             return Err(corrupt());
@@ -104,7 +105,7 @@ fn source(r: &mut (impl Read + Seek), length: u64) -> Result<Source, String> {
                 b"mDCV" => 24,
                 b"cLLI" => 8,
                 b"iCCP" => len,
-                _ => unreachable!(),
+                _ => return Err(corrupt()),
             };
             if len != expected {
                 return Err(corrupt());
@@ -115,24 +116,27 @@ fn source(r: &mut (impl Read + Seek), length: u64) -> Result<Source, String> {
             let mut payload = Vec::with_capacity(len as usize + 4);
             payload.extend_from_slice(&kind);
             payload.resize(len as usize + 4, 0);
-            r.read_exact(&mut payload[4..]).map_err(io)?;
+            r.read_exact(payload.get_mut(4..).ok_or_else(corrupt)?).map_err(io)?;
             let mut crc = [0; 4];
             r.read_exact(&mut crc).map_err(io)?;
             if menrva_engine::zip::crc32(&payload) != u32::from_be_bytes(crc) {
                 return Err(corrupt());
             }
-            let p = &payload[4..];
+            let p = payload.get(4..).ok_or_else(corrupt)?;
             match &kind {
                 b"IHDR" => {
-                    let w = u32::from_be_bytes(p[..4].try_into().unwrap());
-                    let h = u32::from_be_bytes(p[4..8].try_into().unwrap());
+                    let (width, rest) = p.split_first_chunk::<4>().ok_or_else(corrupt)?;
+                    let (height, rest) = rest.split_first_chunk::<4>().ok_or_else(corrupt)?;
+                    let &[bits, colour_type, _, _, _] = rest else { return Err(corrupt()) };
+                    let w = u32::from_be_bytes(*width);
+                    let h = u32::from_be_bytes(*height);
                     if w == 0 || h == 0 {
                         return Err(corrupt());
                     }
-                    ihdr = Some(((w, h), p[8], p[9]));
+                    ihdr = Some(((w, h), bits, colour_type));
                 }
                 b"iCCP" => profile = Some(iccp(p)?),
-                b"sRGB" if p[0] > 3 => return Err(corrupt()),
+                b"sRGB" if !matches!(p, [0..=3]) => return Err(corrupt()),
                 b"IEND" => {
                     if !seen_idat || end != length {
                         return Err(corrupt());
@@ -205,7 +209,11 @@ fn decoded(r: impl BufRead + Seek, strict: bool) -> Result<ThumbnailImage, Strin
     let rgba = match frame.color_type {
         png::ColorType::Rgba => data.to_vec(),
         png::ColorType::GrayscaleAlpha if !strict => {
-            data.chunks_exact(2).flat_map(|a| [a[0], a[0], a[0], a[1]]).collect()
+            let (pairs, tail) = data.as_chunks::<2>();
+            if !tail.is_empty() {
+                return Err(corrupt());
+            }
+            pairs.iter().flat_map(|&[gray, alpha]| [gray, gray, gray, alpha]).collect()
         }
         _ => return Err(unsupported()),
     };
@@ -237,7 +245,7 @@ fn from_tagged(image: ThumbnailImage, name: &str, source: &Source) -> Result<Arc
     }
     let (profile, icc) = admit_icc(source.icc.as_ref().ok_or_else(corrupt)?)?;
     let mut pixels = image.rgba;
-    for px in pixels.chunks_exact_mut(4) {
+    for px in pixels.as_chunks_mut::<4>().0 {
         let a = u16::from(px[3]);
         for c in px.iter_mut().take(3) {
             *c = ((u16::from(*c) * a + 127) / 255) as u8;
@@ -283,7 +291,8 @@ pub fn open(path: &Path, name: &str) -> Result<Arc<CanvasSession>, String> {
     // reopen by path or use a separately selected global profile.
     let tag = source(&mut Cursor::new(&bytes), bytes.len() as u64)?;
     let (w, h) = tag.size;
-    if tag.icc.is_none() || tag.bits != 8 || !matches!(tag.kind, 2 | 3 | 6) {
+    let icc = tag.icc.as_deref().ok_or_else(unsupported)?;
+    if tag.bits != 8 || !matches!(tag.kind, 2 | 3 | 6) {
         return Err(unsupported());
     }
     if w > menrva_engine::document::canvas_edge_most()
@@ -293,7 +302,7 @@ pub fn open(path: &Path, name: &str) -> Result<Arc<CanvasSession>, String> {
         return Err(too_large());
     }
     // Refuse unsupported profiles before allocating decoded picture bytes.
-    admit_icc(tag.icc.as_ref().unwrap())?;
+    admit_icc(icc)?;
     let image = decoded(Cursor::new(&bytes), true)?;
     from_tagged(image, name, &tag)
 }

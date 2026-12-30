@@ -25,6 +25,15 @@ impl Coordinate {
             Self::B => "b*",
         }
     }
+    fn select(self, [l, a, b]: [f64; 3]) -> f64 {
+        match self {
+            Self::Lightness => l,
+            Self::A => a,
+            Self::B => b,
+        }
+    }
+
+    #[cfg(test)]
     fn index(self) -> usize {
         match self {
             Self::Lightness => 0,
@@ -147,13 +156,12 @@ pub fn scalar(
     if !standard.is_finite() || (standard == 0.0 && !exact_zero) {
         return Err(Error::Unrepresentable);
     }
-    let index = coordinate.index();
-    let delta = [difference.dl, difference.da, difference.db][index];
+    let delta = coordinate.select([difference.dl, difference.da, difference.db]);
     Ok(Some(Report {
         coordinate,
         origin: a.origin(),
-        a: a.lab()[index],
-        b: b.lab()[index],
+        a: coordinate.select(a.lab()),
+        b: coordinate.select(b.lab()),
         difference: delta,
         u_a,
         u_b,

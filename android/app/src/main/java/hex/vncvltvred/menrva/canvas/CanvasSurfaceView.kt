@@ -44,6 +44,7 @@ import kotlinx.coroutines.Deferred
 class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : SurfaceView(context), SurfaceHolder.Callback {
     private var session: CanvasSession? = null
     private var attached = false
+    private var attachedDensity = 0f
 
     // the window as last given to the session, and the display rotation it was in
     private var windowWidth = 0
@@ -87,6 +88,18 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
         holder.addCallback(this)
     }
 
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val s = session ?: return
+        val density = resources.displayMetrics.density
+        if (!attached || vm.session !== s || density == attachedDensity) return
+        s.setDisplayScale(density)
+        attachedDensity = density
+        vm.screenDensity = density
+        placeGrid(s, windowWidth, windowHeight, windowRotation)
+        vm.applyFitInsets()
+    }
+
     override fun surfaceCreated(holder: SurfaceHolder) = Unit
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
@@ -106,7 +119,8 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
         }
         try {
             s.attachWindow(id.toULong(), width.toUInt(), height.toUInt())
-            s.setDisplayScale(resources.displayMetrics.density)
+            attachedDensity = resources.displayMetrics.density
+            s.setDisplayScale(attachedDensity)
             // the display turned while there was no window (the app away, the upright lock screen):
             // the view follows now, as it would have then, so the canvas stays put on the glass
             if (session === s && windowWidth > 0 && rotation != windowRotation) followTurn(s, windowRotation, rotation)

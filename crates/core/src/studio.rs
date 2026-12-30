@@ -553,7 +553,7 @@ impl CanvasSession {
             {
                 brush.reset_point = Some(ResetPoint::of(brush, now()));
             }
-            st.studio = Some((at, st.brush(st.tool).clone()));
+            st.studio = Some((at, Box::new(st.brush(st.tool).clone())));
             st.studio_second = false;
         }
         self.shared.desk_seen(st);
@@ -580,7 +580,7 @@ impl CanvasSession {
         if brush.reset_point.is_none() {
             brush.reset_point = Some(ResetPoint::of(brush, now()));
         }
-        st.studio = Some((at, brush.clone()));
+        st.studio = Some((at, Box::new(brush.clone())));
         st.studio_second = false;
         self.shared.desk_seen(st);
         st.brush_info(at)
@@ -1227,12 +1227,13 @@ impl CanvasSession {
         if brush == 0 || st.brush_id(at) != brush || st.brush_place(brush) != Some(at) {
             return false;
         }
-        if !st.library.get(at.0).and_then(|set| set.brushes.get(at.1)).is_some_and(|b| b.secondary.is_some()) {
+        let Some(target) = st.library.get_mut(at.0).and_then(|set| set.brushes.get_mut(at.1)) else { return false };
+        if target.secondary.is_none() {
             return false;
         }
         let Some((_, before)) = st.studio.take() else { return false };
         st.studio_second = false;
-        keep_studio_thumbnail(&mut st.library[at.0].brushes[at.1], before);
+        keep_studio_thumbnail(target, *before);
         let changed = st.uncombine_brush(at);
         self.shared.desk_seen(st);
         changed
@@ -1248,11 +1249,11 @@ impl CanvasSession {
         let Some(((set, index), before)) = closed else { return };
         let Some(brush) = st.library.get_mut(set).and_then(|s| s.brushes.get_mut(index)) else { return };
         if keep {
-            keep_studio_thumbnail(brush, before);
+            keep_studio_thumbnail(brush, *before);
         } else {
             // a reset point made meanwhile stays
             let reset = brush.reset_point.take();
-            *brush = Brush { reset_point: reset, ..before };
+            *brush = Brush { reset_point: reset, ..*before };
         }
     }
 }
@@ -1279,9 +1280,15 @@ impl CanvasSession {
         if waits {
             pad.shared.await_frames_laid_while_drawn();
         }
+        #[cfg(test)]
+        let taken;
         let (studio, colour, asked) = {
             let mut sync = pad.shared.pad_sync.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let asked = sync.asks;
+            #[cfg(test)]
+            {
+                taken = sync.replay_trace.as_ref().map(|_| (sync.asked, std::time::Instant::now()));
+            }
             match sync.next.take() {
                 Some((studio, colour)) => (studio, colour, asked),
                 None => {
@@ -1297,6 +1304,10 @@ impl CanvasSession {
         let size = pad_slider_size(&brush);
         crate::big_pictures::read_ahead(&crate::big_pictures::reached_at(&brush, size));
         crate::brushes::draw_these(&crate::brushes::pictures_to_draw(&brush));
+        #[cfg(test)]
+        let ready = taken.map(|_| (brush.spacing, std::time::Instant::now()));
+        #[cfg(test)]
+        let mut shares = taken.map(|_| pad_trace::Shares::default());
         let redrawn = if in_place {
             Redrawn::InPlace
         } else {
@@ -1305,7 +1316,15 @@ impl CanvasSession {
                 Some(gap) => Apart::By(gap),
                 None => Apart::AsItsGpuNeeds,
             };
-            pad.draw_again_beside(twin, &brush, colour, paced, apart)
+            pad.draw_again_beside(
+                twin,
+                &brush,
+                colour,
+                paced,
+                apart,
+                #[cfg(test)]
+                shares.as_mut(),
+            )
         };
         // Giving up while a hidden canvas still has unsubmitted strokes does not
         // cancel those canvas ops. A subsequent Clear would merely queue behind
@@ -1331,6 +1350,15 @@ impl CanvasSession {
             }
             if matches!(redrawn, Redrawn::Shown(_) | Redrawn::InPlace) {
                 sync.shown = Some((asked, std::time::Instant::now()));
+            }
+            #[cfg(test)]
+            {
+                let status = (sync.asks, sync.shown);
+                if let (Some(trace), Some(taken), Some(ready), Some(shares)) =
+                    (sync.replay_trace.as_mut(), taken, ready, shares)
+                {
+                    trace.finish(asked, status, redrawn, abandoned, taken, ready, shares);
+                }
             }
             // the pad changed under the redraw: the same again, unless a newer ask waits
             if redrawn == Redrawn::Changed && sync.next.is_none() {
@@ -1371,6 +1399,7 @@ impl CanvasSession {
         colour: [f32; 3],
         paced: bool,
         apart: Apart,
+        #[cfg(test)] mut shares: Option<&mut pad_trace::Shares>,
     ) -> Redrawn {
         // the pad paints with the brush from here on, and its second picture starts empty
         // (a second picture made anew is a whole canvas, a third of a second of OpenGL's on a PC:
@@ -1424,7 +1453,13 @@ impl CanvasSession {
         let Some(twin) = twin.as_mut() else { return Redrawn::InPlace };
         let (mut fed, mut told) = (0, false);
         loop {
-            if !self.lay_twin(twin, &gpu, every) {
+            if !self.lay_twin(
+                twin,
+                &gpu,
+                every,
+                #[cfg(test)]
+                shares.as_deref_mut(),
+            ) {
                 return Redrawn::GivenUp;
             }
             let mut guard = self.held_once_lifted();
@@ -1477,7 +1512,13 @@ impl CanvasSession {
     /// while, as the frames lay the pad's own, where given), the pad let go; none of it while a pen
     /// or finger draws on the pad (its stroke's work comes first on the GPU). False if a newer ask
     /// has waited [`PAD_REST`] with some of it still to lay: the redraw is given up for that one.
-    fn lay_twin(&self, twin: &mut PadTwin, gpu: &menrva_gpu::Gpu, every: Option<std::time::Duration>) -> bool {
+    fn lay_twin(
+        &self,
+        twin: &mut PadTwin,
+        gpu: &menrva_gpu::Gpu,
+        every: Option<std::time::Duration>,
+        #[cfg(test)] mut shares: Option<&mut pad_trace::Shares>,
+    ) -> bool {
         let began = std::time::Instant::now();
         loop {
             let drawing = self.shared.stroke_open.load(std::sync::atomic::Ordering::Acquire);
@@ -1485,7 +1526,13 @@ impl CanvasSession {
                 std::thread::sleep(std::time::Duration::from_millis(4));
                 continue;
             }
+            #[cfg(test)]
+            let before = shares.as_ref().map(|s| s.sample(&twin.canvas));
             let more = twin.lay_share(gpu);
+            #[cfg(test)]
+            if let (Some(s), Some(before)) = (shares.as_deref_mut(), before) {
+                s.record(before, &twin.canvas);
+            }
             self.shared.pad_sync.lock().unwrap_or_else(std::sync::PoisonError::into_inner).shares += 1;
             if !more {
                 return true;
@@ -1702,6 +1749,49 @@ mod pad_scratch_work_tests {
     }
 
     #[test]
+    fn native_private_pad_defers_only_unfinished_composites() {
+        use menrva_engine::stroke::Stamp;
+        use menrva_gpu::{StrokeStyle, StrokeTool};
+        let gpu = menrva_gpu::Gpu::headless().expect("native GPU required");
+        let replay = |private: bool| {
+            let doc = menrva_engine::document::Document::new(128, 64);
+            let id = doc.current();
+            let mut t = PadTwin::made(&gpu, doc, 0).unwrap();
+            t.canvas.pace(true);
+            t.canvas.set_stamps_at_once(1);
+            t.canvas.begin_stroke(id, StrokeStyle::new(StrokeTool::Paint, [0.0; 3], 1.0));
+            for x in [16.0, 48.0, 80.0, 112.0] {
+                t.canvas.add_stamps(&[Stamp::round(Vec2::new(x, 32.0), 8.0, 1.0)]);
+            }
+            t.canvas.end_stroke();
+            let before = t.canvas.composites();
+            let mut incomplete = 0;
+            let mut shown = false;
+            loop {
+                let more = if private { t.lay_share(&gpu) } else { t.lay_share_at(&gpu, Affine::IDENTITY) };
+                if !more {
+                    break;
+                }
+                incomplete += 1;
+                assert!(incomplete < 100, "replay did not drain");
+                shown |= t.canvas.composites() != before;
+            }
+            assert!(incomplete > 0, "must exercise an unfinished stroke");
+            assert_ne!(shown, private, "only the ordinary control composites intermediate shares");
+            assert!(t.canvas.composites() > before);
+            assert!(t.canvas.waiting_to_composite().is_empty());
+            assert_eq!(t.canvas.undo_steps(), 1);
+            let pixels = t.canvas.read_composite(&gpu).unwrap();
+            let layer = t.canvas.read_layer(&gpu, id).unwrap();
+            assert_eq!(pixels.len(), 128 * 64 * 4);
+            assert!(layer.as_chunks::<4>().0.iter().any(|p| p[3] != 0));
+            (pixels, layer, t.canvas.work_laid())
+        };
+        assert_eq!(replay(false), replay(true));
+        assert_eq!(gpu.errors(), 0);
+    }
+
+    #[test]
     fn native_pad_scratch_wipe_keeps_ink_until_actual_wipe_and_no_new_undo_copy() {
         let pad = crate::tests::session(256, 256).expect("native GPU required");
         pad.keep_strokes();
@@ -1815,32 +1905,38 @@ impl PadTwin {
         // This 16px target is never displayed. A 1:1 crop avoids manufacturing full
         // minified composite copies during each hidden share. The actual whole canvas
         // is still rendered/paced; the visible pad chooses its own display view upon swap.
-        self.lay_share_at(gpu, Affine::IDENTITY)
+        self.lay_for(gpu, Affine::IDENTITY, true)
     }
 
+    #[cfg(test)]
     fn lay_share_at(&mut self, gpu: &menrva_gpu::Gpu, to_screen: Affine) -> bool {
+        self.lay_for(gpu, to_screen, false)
+    }
+
+    fn lay_for(&mut self, gpu: &menrva_gpu::Gpu, to_screen: Affine, private: bool) -> bool {
         let view = self.unseen.create_view(&wgpu::TextureViewDescriptor::default());
         let size = (PAD_UNSEEN_SIDE, PAD_UNSEEN_SIDE);
-        self.canvas.render(
-            gpu,
-            &mut self.doc,
-            Some(menrva_gpu::Target {
-                view: &view,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                size,
-                to_screen,
-                surround: [0.0; 3],
-                grid: None,
-                selection: None,
-                backdrop: None,
-                convert: None,
-                lut: None,
-                crisp_from: f32::INFINITY,
-                look: None,
-                study: menrva_gpu::ViewStudy::Off,
-                traced: false,
-            }),
-        );
+        let target = menrva_gpu::Target {
+            view: &view,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            size,
+            to_screen,
+            surround: [0.0; 3],
+            grid: None,
+            selection: None,
+            backdrop: None,
+            convert: None,
+            lut: None,
+            crisp_from: f32::INFINITY,
+            look: None,
+            study: menrva_gpu::ViewStudy::Off,
+            traced: false,
+        };
+        if private {
+            self.canvas.render_pad_replay(gpu, &mut self.doc, target);
+        } else {
+            self.canvas.render(gpu, &mut self.doc, Some(target));
+        }
         self.canvas.lays_over_frames() || self.canvas.busy()
     }
 }
@@ -2364,6 +2460,8 @@ pub(crate) struct PadSync {
     #[cfg(test)]
     pub(crate) abandoned_twins: u64,
     #[cfg(test)]
+    pub(crate) replay_trace: Option<pad_trace::Trace>,
+    #[cfg(test)]
     pub(crate) pause_queued_share: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     /// The next this many redraws panic, a stroke of theirs begun on the pad's second picture
     /// (see [`CanvasSession::panic_if_asked`]): for tests.
@@ -2504,6 +2602,153 @@ mod pages_tests {
         }
         for narrow in [744.0, 768.0, 800.0] {
             assert!(!super::studio_pages_named(narrow), "{narrow}");
+        }
+    }
+}
+
+// Only for pad_live. No new GPU operations or locks on the worker. Explicit waits
+// are nested in lay_share wall time. The counters measure work, not device time.
+#[cfg(test)]
+pub(crate) mod pad_trace {
+    use std::time::{Duration, Instant};
+
+    use menrva_gpu::{Canvas, WorkHere, gpu_waited_here, work_here};
+
+    use super::Redrawn;
+
+    pub(super) struct Sample {
+        began: Instant,
+        waited: Duration,
+        work: WorkHere,
+        composite: u64,
+        wet: u64,
+        windows: u64,
+    }
+
+    #[derive(Debug, Default)]
+    pub(super) struct Shares {
+        calls: u64,
+        wall: Duration,
+        explicit_wait: Duration,
+        longest: Duration,
+        wait_in_longest: Duration,
+        submissions: u64,
+        passes: u64,
+        stamp_work: u64,
+        composite_pixels: u64,
+        wet_pixels: u64,
+        windows: u64,
+    }
+
+    impl Shares {
+        pub(super) fn sample(&self, c: &Canvas) -> Sample {
+            Sample {
+                began: Instant::now(),
+                waited: gpu_waited_here(),
+                work: work_here(),
+                composite: c.composited_pixels(),
+                wet: c.wet_pixels(),
+                windows: c.smudge_windows(),
+            }
+        }
+
+        pub(super) fn record(&mut self, start: Sample, c: &Canvas) {
+            let wall = start.began.elapsed();
+            let wait = gpu_waited_here().saturating_sub(start.waited);
+            let work = work_here().since(start.work);
+            self.calls += 1;
+            self.wall += wall;
+            self.explicit_wait += wait;
+            if wall > self.longest {
+                self.longest = wall;
+                self.wait_in_longest = wait;
+            }
+            self.submissions += work.submissions;
+            self.passes += work.passes;
+            self.stamp_work += work.stamps;
+            self.composite_pixels += c.composited_pixels().wrapping_sub(start.composite);
+            self.wet_pixels += c.wet_pixels().wrapping_sub(start.wet);
+            self.windows += c.smudge_windows().wrapping_sub(start.windows);
+        }
+    }
+
+    struct Row {
+        ask: u64,
+        queue: Option<Duration>,
+        setup: Duration,
+        wall: Duration,
+        published: Option<Instant>,
+        newest: u64,
+        result: &'static str,
+        abandoned: bool,
+        spacing: f32,
+        shares: Shares,
+    }
+
+    pub(crate) struct Trace {
+        rows: Vec<Row>,
+        dropped: usize,
+    }
+
+    impl Trace {
+        pub(crate) fn new() -> Self {
+            Self { rows: Vec::with_capacity(128), dropped: 0 }
+        }
+
+        pub(super) fn finish(
+            &mut self,
+            ask: u64,
+            (newest, shown): (u64, Option<(u64, Instant)>),
+            result: Redrawn,
+            abandoned: bool,
+            (at, taken): (Option<Instant>, Instant),
+            (spacing, ready): (f32, Instant),
+            shares: Shares,
+        ) {
+            let end = Instant::now();
+            if self.rows.len() == 128 {
+                self.dropped += 1;
+                return;
+            }
+            let published = shown.filter(|(id, _)| *id == ask).map(|(_, t)| t);
+            let result = match result {
+                Redrawn::Shown(_) => "shown",
+                Redrawn::GivenUp => "given-up",
+                Redrawn::Changed => "changed",
+                Redrawn::InPlace => "in-place",
+            };
+            self.rows.push(Row {
+                ask,
+                newest,
+                result,
+                abandoned,
+                queue: at.map(|t| taken.saturating_duration_since(t)),
+                setup: ready.duration_since(taken),
+                wall: end.duration_since(taken),
+                published,
+                spacing,
+                shares,
+            });
+        }
+
+        pub(crate) fn report(self, a_frame: bool, step: u64, drag_base: u64, last_step: Instant) {
+            eprintln!("PAD REPLAY a_frame={a_frame} step={step} drag_base={drag_base} dropped={}", self.dropped);
+            for r in self.rows {
+                eprintln!(
+                    "PAD REPLAY ask={} newest={} result={} abandoned={} spacing={:?} queue={:?} setup={:?} wall={:?} \
+                     published_after_drag={:?} {:?}",
+                    r.ask,
+                    r.newest,
+                    r.result,
+                    r.abandoned,
+                    r.spacing,
+                    r.queue,
+                    r.setup,
+                    r.wall,
+                    r.published.map(|at| at.saturating_duration_since(last_step)),
+                    r.shares
+                );
+            }
         }
     }
 }

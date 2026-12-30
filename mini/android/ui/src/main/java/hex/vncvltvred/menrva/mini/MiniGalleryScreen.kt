@@ -3,7 +3,6 @@ package hex.vncvltvred.menrva.mini
 import hex.vncvltvred.menrva.APP_BRAND
 import hex.vncvltvred.menrva.brandFormatLabel
 import hex.vncvltvred.menrva.tr
-import android.graphics.BitmapFactory
 import hex.vncvltvred.menrva.ui.GalleryPickKind
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -44,7 +43,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -53,9 +51,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.PointerType
@@ -79,9 +75,7 @@ import hex.vncvltvred.menrva.core.presetLabel
 import hex.vncvltvred.menrva.core.profileChip
 import hex.vncvltvred.menrva.core.standardPresets
 import hex.vncvltvred.menrva.ui.PcIcons
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 /** The gallery: the wordmark, the artworks two across (three turned), and the toolbar at the bottom right. */
 @Composable
@@ -99,11 +93,10 @@ fun MiniGallery(vm: MiniViewModel) {
     var had by remember(visit) { mutableIntStateOf(vm.items.size) }
     LaunchedEffect(rowsOwner, vm.galleryListingPending, vm.galleryListingIncomplete) {
         if (vm.galleryListingPending) return@LaunchedEffect
-        val (still, _) = selectionAfterListing(
-            selecting, emptySet(), had, vm.items.map { it.dir }, inStack = vm.openStack != null,
+        selecting = selectionModeAfterListing(
+            selecting, had, vm.items.isEmpty(), inStack = vm.openStack != null,
             incomplete = vm.galleryListingIncomplete,
         )
-        selecting = still
         if (!vm.galleryListingIncomplete) had = vm.items.size
     }
     val context = LocalContext.current
@@ -613,21 +606,26 @@ fun galleryBack(open: GalleryOpen): GalleryBack? = when {
     else -> null
 }
 
+/** Published rows already retired the old picks. Only emptiness matters to Select mode. */
+internal fun selectionModeAfterListing(
+    selecting: Boolean, had: Int, empty: Boolean, inStack: Boolean, incomplete: Boolean,
+): Boolean = selecting && (incomplete || inStack || had <= 0 || !empty)
+
 /**
  * Select mode once the gallery's artworks go from [had] to those in [dirs]: the picks that went drop
  * out, and the mode ends when the last artwork goes (Select on an empty gallery stays until Done);
  * within a stack ([inStack]) it stays on, the stack emptied, its tools greyed.
  */
 fun selectionAfterChange(selecting: Boolean, picked: Set<String>, had: Int, dirs: List<String>, inStack: Boolean = false): Pair<Boolean, Set<String>> =
-    (selecting && (inStack || !(had > 0 && dirs.isEmpty()))) to picked.filterTo(LinkedHashSet()) { it in dirs }
+    selectionAfterListing(selecting, picked, had, dirs, inStack, incomplete = false)
 
 /** An incomplete listing may retire invisible picks, but cannot attest that
  * the last artwork was deleted. Keep ordinary verified empty behavior. */
 internal fun selectionAfterListing(
     selecting: Boolean, picked: Set<String>, had: Int, dirs: List<String>, inStack: Boolean, incomplete: Boolean,
 ): Pair<Boolean, Set<String>> =
-    if (incomplete) selecting to picked.filterTo(LinkedHashSet()) { it in dirs }
-    else selectionAfterChange(selecting, picked, had, dirs, inStack)
+    selectionModeAfterListing(selecting, had, dirs.isEmpty(), inStack, incomplete) to
+        picked.filterTo(LinkedHashSet()) { it in dirs }
 
 internal fun galleryListingWords(pending: Boolean, incomplete: Boolean): String? = when {
     pending -> tr("Reading…")
@@ -1072,9 +1070,7 @@ private fun DraggedThumb(d: GalleryDrag, boxAt: androidx.compose.ui.geometry.Off
 
 @Composable
 private fun Thumbnail(item: GalleryItem) {
-    val picture by produceState<ImageBitmap?>(null, item.dir, item.modifiedMs) {
-        value = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(item.thumbnail.path)?.asImageBitmap() }
-    }
+    val picture = galleryThumbnail(item, 512)
     Box(Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color.White)) {
         picture?.let { Image(it, item.displayName, Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
     }

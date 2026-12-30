@@ -560,6 +560,38 @@ impl ReadAhead {
     }
 }
 
+/// A fill's original destination before a software queue wait.
+struct SoftwarePour {
+    read: crate::pick::SoftwareRead,
+    current: LayerId,
+    reference: Option<LayerId>,
+    seed: (u32, u32),
+    seen: (u64, u64, Option<u64>),
+}
+
+impl SoftwarePour {
+    fn capture(st: &State, x: f32, y: f32) -> Option<Self> {
+        let read = crate::pick::SoftwareRead::capture(st)?;
+        if layer_target(st) != PourTarget::Layer {
+            return None;
+        }
+        let current = st.doc.current();
+        let reference = st.doc.reference();
+        let seed = seed_at(st, x, y)?;
+        let seen = ReadAhead::seen(st, current, reference)?;
+        Some(Self { read, current, reference, seed, seen })
+    }
+
+    fn same_target(&self, st: &State, x: f32, y: f32) -> bool {
+        self.read.still(st)
+            && st.doc.current() == self.current
+            && st.doc.reference() == self.reference
+            && seed_at(st, x, y) == Some(self.seed)
+            && layer_target(st) == PourTarget::Layer
+            && st.pour.is_none()
+    }
+}
+
 fn seed_at(st: &crate::State, x: f32, y: f32) -> Option<(u32, u32)> {
     st.window_texel(x, y)
 }
@@ -754,9 +786,27 @@ impl CanvasSession {
         self.await_pour();
         // (the layer read once the frames have laid a stroke's end: not laid at once for the read)
         self.frames_laid_first();
-        let ahead = self.read_ahead(x, y);
+        // A software driver can block in the submit itself. Keep the original
+        // destination across this extra wait and the copy. A changed target
+        // must not fall through to the synchronous read of a different layer.
+        let mut initial = self.shared.lock();
+        let source = SoftwarePour::capture(&initial, x, y);
+        if let Some(source) = &source {
+            drop(initial);
+            source.read.wait();
+            initial = self.shared.lock();
+            if !source.same_target(&initial, x, y)
+                || ReadAhead::seen(&initial, source.current, source.reference) != Some(source.seen)
+            {
+                return false;
+            }
+        }
+        let ahead = Self::read_ahead(initial, x, y);
         let mut guard = self.shared.lock();
         let st = &mut *guard;
+        if source.as_ref().is_some_and(|source| !source.same_target(st, x, y)) {
+            return false;
+        }
         // a fill still spreading in shows all of itself
         st.end_reveal();
         let [r, g, b] = colour;
@@ -852,9 +902,9 @@ impl CanvasSession {
     /// would read them but with the lock let go while the GPU copies them back: frames and touches
     /// waited on that copy, and on all the work queued before it, a fifth of a second or more on a
     /// large canvas. None where it reads otherwise (on every layer seen, or not at all).
-    fn read_ahead(&self, x: f32, y: f32) -> Option<ReadAhead> {
+    fn read_ahead(initial: parking_lot::MutexGuard<'_, State>, x: f32, y: f32) -> Option<ReadAhead> {
         let (mut ahead, reads) = {
-            let mut guard = self.shared.lock();
+            let mut guard = initial;
             let st = &mut *guard;
             let seed = seed_at(st, x, y)?;
             let (w, h) = (st.doc.width(), st.doc.height());
@@ -941,6 +991,35 @@ impl CanvasSession {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_software_read_cannot_redirect_a_pour_to_another_canvas_seed_or_layer() {
+        let Some(s) = crate::tests::session(32, 32) else { return };
+        let gpu = s.shared.lock().gpu.clone().unwrap();
+        let info = gpu.adapter.get_info();
+        let source = SoftwarePour::capture(&s.shared.lock(), 8.0, 8.0);
+        if info.backend != menrva_gpu::wgpu::Backend::Vulkan || info.device_type != menrva_gpu::wgpu::DeviceType::Cpu {
+            assert!(source.is_none());
+            return;
+        }
+        let source = source.unwrap();
+        source.read.wait();
+        assert!(source.same_target(&s.shared.lock(), 8.0, 8.0));
+        assert!(!source.same_target(&s.shared.lock(), 12.0, 8.0));
+        let other = CanvasSession::new(32, 32);
+        {
+            let mut st = other.shared.lock();
+            st.window_size = (32, 32);
+            st.view = Some(menrva_engine::view::View::fit((32, 32), (32, 32)));
+            st.gpu = Some(gpu);
+            st.ensure_canvas();
+            assert!(st.canvas.is_some());
+            assert_eq!(st.doc.current(), source.current);
+            assert!(!source.same_target(&st, 8.0, 8.0));
+        }
+        assert_ne!(s.add_layer(), 0);
+        assert!(!source.same_target(&s.shared.lock(), 8.0, 8.0));
+    }
 
     /// A mask filled all over.
     pub(crate) fn mask_of_box(width: u32, height: u32) -> Mask {

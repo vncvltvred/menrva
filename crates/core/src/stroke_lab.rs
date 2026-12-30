@@ -101,7 +101,8 @@ impl Scenario {
                 let mut sample = Sample::at(pos, pressure, time);
                 if self.tilt_known() {
                     sample.tilt = 0.1 + 1.1 * t;
-                    sample.azimuth = if t < 0.5 { 2.9 + 0.48 * t } else { -3.14 + 0.48 * (t - 0.5) };
+                    const WRAPPED_AZIMUTH: f32 = -314.0 / 100.0;
+                    sample.azimuth = if t < 0.5 { 2.9 + 0.48 * t } else { WRAPPED_AZIMUTH + 0.48 * (t - 0.5) };
                     sample.roll = 0.5 * t;
                 }
                 sample

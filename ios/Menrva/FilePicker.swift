@@ -29,6 +29,13 @@ extension View {
     }
 }
 
+/// The external display has its own window scene, even with one app window.
+func menrvaApplicationScene() -> UIWindowScene? {
+    let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        .filter { $0.session.role == .windowApplication }
+    return scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+}
+
 /// Shows the system's document picker from UIKit (see `View.filePicker`).
 enum FilePicker {
     /// What takes the files of the picker showing: a picker holds its delegate weakly.
@@ -121,9 +128,7 @@ enum FilePicker {
     /// What is shown on top in the app's own window (not a second display's), for something to be
     /// presented over it: never one on its way out.
     static func topController() -> UIViewController? {
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-            .filter { $0.session.role == .windowApplication }
-        let scene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+        let scene = menrvaApplicationScene()
         let window = scene?.keyWindow ?? scene?.windows.first
         var top = window?.rootViewController
         while let shown = top?.presentedViewController, !shown.isBeingDismissed {

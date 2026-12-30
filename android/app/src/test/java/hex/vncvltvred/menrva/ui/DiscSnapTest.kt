@@ -13,7 +13,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
-import androidx.compose.ui.test.performTouchInput
+import hex.vncvltvred.menrva.ui.history.performTouchInput
 import androidx.compose.ui.unit.dp
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -137,7 +137,7 @@ class DiscSnapTest {
             up()
             advanceEventTime(100L)
             down(center)
-            moveTo(center + Offset(size.width * 0.25f, 0f)) // drag releases deliberate snap
+            moveTo(center + Offset(this.width * 0.25f, 0f)) // drag releases deliberate snap
             up()
         }
         compose.waitForIdle()
@@ -184,7 +184,7 @@ class DiscSnapTest {
             // the slop region. Without history this looks like a short stationary tap.
             moveWithHistory(
                 relativeHistoricalTimes = listOf(-10L, -5L),
-                historicalCoordinates = listOf(center + Offset(size.width * 0.25f, 0f), center),
+                historicalCoordinates = listOf(center + Offset(this.width * 0.25f, 0f), center),
                 delayMillis = 30L,
             )
             up()
@@ -210,7 +210,7 @@ class DiscSnapTest {
             // crosses slop, though the newest position is back inside it.
             moveWithHistory(
                 relativeHistoricalTimes = listOf(-10L, -5L),
-                historicalCoordinates = listOf(center + Offset(size.width * 0.25f, 0f), center),
+                historicalCoordinates = listOf(center + Offset(this.width * 0.25f, 0f), center),
                 delayMillis = 30L,
             )
             up()
@@ -301,7 +301,7 @@ class DiscSnapTest {
             advanceEventTime(400L)
             down(0, center)
             advanceEventTime(20L)
-            down(1, center + Offset(size.width * 0.20f, 0f))
+            down(1, center + Offset(this.width * 0.20f, 0f))
             advanceEventTime(20L)
             up(1)
             up(0)

@@ -4241,7 +4241,7 @@ fn issue_64_pressure_safe_bleed_native_dry_wet_and_old_backend() {
             assert_eq!(full, plain, "{name} wet={wet}: full pressure exact native paint");
             let low = draw(true, 1.0, 0.25, 0.0, false);
             assert_eq!(pixel(&low, 64, 32, 32), pixel(&plain, 64, 32, 32), "opaque core not eaten");
-            let sum = |v: &[u8]| v.chunks_exact(4).map(|p| u64::from(p[3])).sum::<u64>();
+            let sum = |v: &[u8]| v.as_chunks::<4>().0.iter().map(|&[_, _, _, a]| u64::from(a)).sum::<u64>();
             assert!(
                 sum(&low) > 0 && sum(&low) < sum(&plain),
                 "{name} wet={wet}: real soft rim remains pressure responsive"
@@ -9843,6 +9843,82 @@ fn traced_the_current_layer_shows_over_the_layers_above_it() {
     assert!(within(pixel(&shown, side, 1, 1), [255, 153, 153, 255], 2), "{:?}", pixel(&shown, side, 1, 1));
     let composite = canvas.read_composite(&gpu).unwrap();
     assert_eq!((pixel(&composite, side, 8, 8), pixel(&composite, side, 1, 1)), ([255, 0, 0, 255], [255, 0, 0, 255]));
+}
+
+/// The trace's paper background and faded composite survive a small live redraw
+/// exactly as if the entire trace were drawn, without altering the saved composite.
+#[test]
+fn traced_partial_paper_frame_matches_a_full_redraw() {
+    let require_software = std::env::var_os("PROCRAFT_REQUIRE_SOFTWARE_VULKAN").is_some();
+    let gpu = match Gpu::headless() {
+        Ok(gpu) => gpu,
+        Err(error) => {
+            assert!(!require_software, "CI software Vulkan device is unavailable: {error}");
+            eprintln!("skipped: trace redraw witness needs a headless GPU: {error}");
+            return;
+        }
+    };
+    if require_software {
+        let info = gpu.adapter.get_info();
+        assert_eq!(info.backend, wgpu::Backend::Vulkan, "CI requires a real Vulkan device");
+        assert_eq!(info.device_type, wgpu::DeviceType::Cpu, "CI requires the software GPU");
+        assert_eq!(gpu.errors(), 0, "fresh CI device must have no validation errors");
+    }
+    let _check = NoErrors(&gpu);
+    let (side, format) = (64u32, wgpu::TextureFormat::Rgba8Unorm);
+    let (target, view) = window_target(&gpu, (side, side), format);
+    let to_screen = View::fit((side, side), (side, side)).to_screen();
+    let mut doc = Document::new(side, side);
+    let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+    let n = TEXTURE_SIZE;
+    let paper = menrva_gpu::CanvasPaper {
+        tile: (0..n * n).map(|i| ((i * 37 + i / n * 11) % 256) as u8).collect(),
+        strength: 0.0,
+        scale: 1.5,
+        depth: 0.4,
+        tooth: 0.0,
+        colour: Some([0.9, 0.8, 0.7]),
+    };
+    canvas.set_paper(&gpu, Some(&paper));
+    let under = doc.current();
+    canvas.begin_stroke(under, StrokeStyle::new(StrokeTool::Paint, [1.0, 0.0, 0.0], 1.0));
+    canvas.add_stamps(&[dot(Vec2::new(14.0, 14.0), 5.0)]);
+    canvas.end_stroke();
+    let over = doc.add_layer();
+    assert_eq!(doc.current(), over);
+    let shown = |canvas: &mut Canvas, doc: &mut Document| {
+        canvas.render(&gpu, doc, Some(shown_on(&view, format, (side, side), to_screen, None)));
+        read(&gpu, &target, side, side)
+    };
+    let plain = shown(&mut canvas, &mut doc);
+    let composite = canvas.read_composite(&gpu).unwrap();
+    canvas.set_dim_others(0.65);
+    let traced = shown(&mut canvas, &mut doc);
+    assert!(canvas.traced());
+    assert_ne!(traced, plain);
+    assert_eq!(canvas.read_composite(&gpu).unwrap(), composite);
+
+    canvas.begin_stroke(over, StrokeStyle::new(StrokeTool::Paint, [0.0, 0.0, 1.0], 1.0));
+    canvas.add_stamps(&[dot(Vec2::new(44.0, 14.0), 3.0)]);
+    let first = shown(&mut canvas, &mut doc);
+    let before = canvas.composites();
+    canvas.add_stamps(&[dot(Vec2::new(44.0, 44.0), 3.0)]);
+    let partial = shown(&mut canvas, &mut doc);
+    assert!(canvas.composites() > before);
+    let area = canvas.last_composited().area();
+    assert!(area > 0 && area < u64::from(side) * u64::from(side));
+    assert_ne!(partial, first);
+    assert_eq!(pixel(&partial, side, 14, 14), pixel(&traced, side, 14, 14));
+    let composite = canvas.read_composite(&gpu).unwrap();
+    canvas.invalidate();
+    let full = shown(&mut canvas, &mut doc);
+    assert!(canvas.traced());
+    assert_eq!(partial, full);
+    assert_eq!(canvas.read_composite(&gpu).unwrap(), composite);
+    let plain_target = Target { traced: false, ..shown_on(&view, format, (side, side), to_screen, None) };
+    canvas.render(&gpu, &mut doc, Some(plain_target));
+    assert_ne!(read(&gpu, &target, side, side), full);
+    assert_eq!(canvas.read_composite(&gpu).unwrap(), composite);
 }
 
 /// What tracing costs a frame against none, on a canvas of a tablet's size in its window, waiting

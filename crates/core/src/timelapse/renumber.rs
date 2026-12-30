@@ -5,7 +5,7 @@
 use super::{
     RENUMBERING, Segments, TIME_LAPSE_FORMAT, TimeLapse,
     cleanup::{Directory, ExactFile},
-    frame_index, mp4_frames_from,
+    mp4_frames_from,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -146,10 +146,7 @@ impl Journal {
             (2, Some(r))
                 if r.pictures.len() == self.moves.len()
                     && r.videos.len() == videos.len()
-                    && r.previous_note.is_some() == self.note.is_some() =>
-            {
-                ()
-            }
+                    && r.previous_note.is_some() == self.note.is_some() => {}
             _ => return Err(invalid()),
         }
         Ok(())
@@ -164,10 +161,10 @@ impl Journal {
                 return Err(invalid());
             }
         }
-        if let Some(note) = &p.note {
-            if serde_json::to_value(note).map_err(|_| invalid())? != raw["note"] {
-                return Err(invalid());
-            }
+        if let Some(note) = &p.note
+            && raw.get("note") != Some(&serde_json::to_value(note).map_err(|_| invalid())?)
+        {
+            return Err(invalid());
         }
         p.validate()?;
         Ok(p)
@@ -204,14 +201,14 @@ fn video_positions(dir: &Directory, moves: &[(String, String)]) -> io::Result<(u
             }
             let mut positions = vec![String::new(); moves.len()];
             for (name, &i) in &state {
-                positions[i] = name.clone();
+                *positions.get_mut(i).ok_or_else(invalid)? = name.clone();
             }
             found = Some((prefix, positions));
         }
-        if let Some((from, to)) = moves.get(prefix) {
-            if state.remove(from) != Some(prefix) || state.insert(to.clone(), prefix).is_some() {
-                return Err(invalid());
-            }
+        if let Some((from, to)) = moves.get(prefix)
+            && (state.remove(from) != Some(prefix) || state.insert(to.clone(), prefix).is_some())
+        {
+            return Err(invalid());
         }
     }
     found.ok_or_else(invalid)
@@ -362,7 +359,8 @@ fn preflight(dir: &Directory, p: &Journal) -> io::Result<Physical> {
         let actual = mp4_frames_from(&mut opened).ok_or_else(invalid)?;
         file.check_file(&opened)?;
         file.verify()?;
-        if Some(actual.frames) != p.note.as_ref().and_then(|n| note_frames(n, &moves[i].1)) {
+        let (_, target) = moves.get(i).ok_or_else(invalid)?;
+        if Some(actual.frames) != p.note.as_ref().and_then(|n| note_frames(n, target)) {
             return Err(invalid());
         }
         video_hashes.push(file.digest(false)?);
@@ -370,13 +368,12 @@ fn preflight(dir: &Directory, p: &Journal) -> io::Result<Physical> {
     let (current_note, previous, note_already_final) =
         previous_note(dir, p, video_prefix, pictures.iter().any(|(_, s)| *s))?;
     let receipts = Receipts { pictures: picture_hashes, videos: video_hashes, previous_note: previous };
-    if let Some(expected) = &p.receipts {
-        if expected.pictures != receipts.pictures
+    if let Some(expected) = &p.receipts
+        && (expected.pictures != receipts.pictures
             || expected.videos != receipts.videos
-            || expected.previous_note != receipts.previous_note
-        {
-            return Err(invalid());
-        }
+            || expected.previous_note != receipts.previous_note)
+    {
+        return Err(invalid());
     }
     Ok(Physical { pictures, video_prefix, current_note, note_already_final, receipts })
 }
@@ -473,7 +470,8 @@ fn finish_inner(lapse: &TimeLapse) -> io::Result<()> {
         for (i, ((file, is_staged), &(_, to))) in physical.pictures.iter().zip(&p.moves).enumerate() {
             journal.verify()?;
             if !*is_staged {
-                move_member(&dir, file, &staged(&dir, to), physical.receipts.pictures[i])?;
+                let expected = *physical.receipts.pictures.get(i).ok_or_else(invalid)?;
+                move_member(&dir, file, &staged(&dir, to), expected)?;
             }
         }
         dir.sync()?;
@@ -484,17 +482,19 @@ fn finish_inner(lapse: &TimeLapse) -> io::Result<()> {
     for (i, ((file, is_staged), &(_, to))) in physical.pictures.iter().zip(&p.moves).enumerate() {
         journal.verify()?;
         if *is_staged {
-            move_member(&dir, file, &picture(&dir, to), physical.receipts.pictures[i])?;
+            let expected = *physical.receipts.pictures.get(i).ok_or_else(invalid)?;
+            move_member(&dir, file, &picture(&dir, to), expected)?;
         }
     }
     if let Some(moves) = &p.videos {
         for (i, (from, to)) in moves.iter().enumerate().skip(physical.video_prefix) {
             journal.verify()?;
             let file = ExactFile::capture(dir.path.join(from))?;
-            if file.digest(false)? != physical.receipts.videos[i] {
+            let expected = *physical.receipts.videos.get(i).ok_or_else(invalid)?;
+            if file.digest(false)? != expected {
                 return Err(invalid());
             }
-            move_member(&dir, &file, &dir.path.join(to), physical.receipts.videos[i])?;
+            move_member(&dir, &file, &dir.path.join(to), expected)?;
         }
     }
     let final_state = preflight(&dir, &p)?;

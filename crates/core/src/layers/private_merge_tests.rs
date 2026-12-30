@@ -400,7 +400,7 @@ fn check_public_blue_png(png: &[u8]) {
     let (w, h, rgba) = crate::brush_files::thumbnail_pixels(png).unwrap();
     assert!(w > 0 && h > 0);
     assert!(
-        rgba.chunks_exact(4).all(|px| px == [0, 0, 255, 255]),
+        rgba.as_chunks::<4>().0.iter().all(|px| *px == [0, 0, 255, 255]),
         "the real public thumbnail must contain only the public blue fallback"
     );
 }
@@ -479,8 +479,8 @@ fn native_private_group_package_reopen_and_history_keep_filtered_and_editable_pi
     let shape = named_shape(&baseline.doc);
     let pixels = named_pixels(&baseline.doc, &baseline.pixels);
     let mask_pixels = &pixels["Layer Mask"];
-    assert!(mask_pixels.chunks_exact(4).any(|p| p == [0, 0, 0, 255]));
-    assert!(mask_pixels.chunks_exact(4).any(|p| p == [255, 255, 255, 255]));
+    assert!(mask_pixels.as_chunks::<4>().0.contains(&[0, 0, 0, 255]));
+    assert!(mask_pixels.as_chunks::<4>().0.contains(&[255, 255, 255, 255]));
     let hidden = s.time_lapse_frame(32).unwrap();
     let visible = s.canvas_thumbnail(32).unwrap();
     assert_eq!(middle(&hidden), [0, 0, 255, 255]);

@@ -49,7 +49,7 @@ enum Sharing {
 
     /// What is shown on top now, for something to be presented over it.
     private static func topController() -> UIViewController? {
-        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let scene = menrvaApplicationScene()
         var top = scene?.keyWindow?.rootViewController
         while let shown = top?.presentedViewController {
             top = shown

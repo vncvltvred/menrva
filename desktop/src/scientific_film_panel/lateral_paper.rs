@@ -124,14 +124,16 @@ std::thread_local! {
     static STATS_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MAP_COLOR_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
-fn comparison_stats(study: &Comparison, threshold: u32) -> [Stats; 3] {
+fn comparison_stats(study: &Comparison, threshold: u32) -> Result<[Stats; 3], lab::Error> {
     let [a, b] = study.fields();
-    [study.seed(), a, b].map(|grid| {
-        let stats = grid.stats(threshold).expect("bounded display threshold"); // i18n: literal
+    let mut out = [Stats::default(); 3];
+    for (slot, grid) in out.iter_mut().zip([study.seed(), a, b]) {
+        let stats = grid.stats(threshold)?;
         #[cfg(test)]
         STATS_CELLS.with(|cells| cells.set(cells.get() + grid.cells().len()));
-        stats
-    })
+        *slot = stats;
+    }
+    Ok(out)
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct MapColorKey {
@@ -161,7 +163,7 @@ fn current_map_colors<'a>(
     key: MapColorKey,
     trial: usize,
     grid: &Grid,
-) -> &'a [Color32] {
+) -> Option<&'a [Color32]> {
     let owner = slot.get_or_insert_with(|| MapColorOwner { key, planes: [Vec::new(), Vec::new()] });
     if owner.key != key {
         owner.key = key;
@@ -169,7 +171,7 @@ fn current_map_colors<'a>(
             plane.clear();
         }
     }
-    let colors = &mut owner.planes[trial];
+    let colors = owner.planes.get_mut(trial)?;
     let cells = grid.cells();
     if colors.len() != cells.len() {
         // Reuse the old capacity when possible. A larger valid source
@@ -181,12 +183,12 @@ fn current_map_colors<'a>(
         }
         colors.extend(cells.iter().copied().map(|c| key.map.color(c, key.threshold.unwrap_or(0))));
     }
-    colors
+    Some(colors)
 }
 
 pub(super) struct LateralPaperPanel {
     draft: Setup,
-    study: Comparison,
+    study: Option<Comparison>,
     stats: Option<StatsOwner>,
     colors: Option<MapColorOwner>,
     requested: u32,
@@ -205,15 +207,17 @@ pub(super) struct LateralPaperPanel {
 impl Default for LateralPaperPanel {
     fn default() -> Self {
         let draft = Setup::default();
+        let study = Comparison::new(draft);
+        let notice = study.as_ref().err().copied();
         Self {
             draft,
-            study: Comparison::new(draft).expect("bounded lateral paper example"), // i18n: literal
+            study: study.ok(),
             stats: None,
             colors: None,
             requested: 0,
             threshold: 256,
             map: Map::Saturation,
-            notice: None,
+            notice,
             #[cfg(test)]
             buttons: [None; 5],
             #[cfg(test)]
@@ -229,16 +233,17 @@ impl LateralPaperPanel {
     fn load(&mut self) {
         match Comparison::replay(self.draft, self.requested) {
             Ok(next) => {
-                self.study = next;
+                self.study = Some(next);
                 self.notice = None;
             }
             Err(e) => self.notice = Some(e),
         }
     }
     fn rewind(&mut self, to: u32) {
-        match Comparison::replay(self.study.setup(), to) {
+        let Some(study) = &self.study else { return };
+        match Comparison::replay(study.setup(), to) {
             Ok(next) => {
-                self.study = next;
+                self.study = Some(next);
                 self.requested = to;
                 self.notice = None;
             }
@@ -246,35 +251,38 @@ impl LateralPaperPanel {
         }
     }
     fn advance(&mut self, count: u32) {
-        match self.study.advance(count) {
+        let Some(study) = &mut self.study else { return };
+        match study.advance(count) {
             Ok(()) => {
-                self.requested = self.study.pulses();
+                self.requested = study.pulses();
                 self.notice = None;
             }
             Err(e) => self.notice = Some(e),
         }
     }
-    fn loaded_stats(&mut self) -> [Stats; 3] {
+    fn loaded_stats(&mut self) -> Result<[Stats; 3], lab::Error> {
         // The loaded fields can only be replayed/advanced from their exact
         // admitted Setup with deterministic integer pulses. Neither an
         // edited draft, selected map nor viewport can change this owner.
-        let key = StatsKey { setup: self.study.setup(), pulses: self.study.pulses(), threshold: self.threshold };
+        let study = self.study.as_ref().ok_or(lab::Error::Setup)?;
+        let key = StatsKey { setup: study.setup(), pulses: study.pulses(), threshold: self.threshold };
         if let Some(owner) = self.stats.as_ref().filter(|owner| owner.key == key) {
-            return owner.values;
+            return Ok(owner.values);
         }
-        let values = comparison_stats(&self.study, key.threshold);
+        let values = comparison_stats(study, key.threshold)?;
         self.stats = Some(StatsOwner { key, values });
-        values
+        Ok(values)
     }
     #[cfg(test)]
     fn loaded_chart_receipt(&mut self) -> String {
-        let stats = self.loaded_stats();
-        self.loaded_chart_receipt_with_stats(stats)
+        let stats = self.loaded_stats().expect("test stats"); // i18n: literal — test diagnostic.
+        self.loaded_chart_receipt_with_stats(stats).expect("test receipt") // i18n: literal — test diagnostic.
     }
-    fn loaded_chart_receipt_with_stats(&self, stats: [Stats; 3]) -> String {
+    fn loaded_chart_receipt_with_stats(&self, stats: [Stats; 3]) -> Result<String, lab::Error> {
         use std::fmt::Write as _;
-        let setup = self.study.setup();
-        let rates = setup.rates().expect("validated loaded paper rates"); // i18n: literal
+        let study = self.study.as_ref().ok_or(lab::Error::Setup)?;
+        let setup = study.setup();
+        let rates = setup.rates()?;
         let variation = if matches!(setup.pattern, Pattern::Stripes | Pattern::Mottled) {
             setup.variation.to_string()
         } else {
@@ -282,7 +290,7 @@ impl LateralPaperPanel {
         };
         let mut out = format!(
             "Lateral paper — loaded comparison and exact virtual chart stocks; not measured paper, elapsed time or pigment flow.\nLoaded pulses\t{}\nGrid side\t{}\nPattern\t{}\nNominal capacity per cell\t{}\nActive capacity variation (per 1024)\t{}\nInitial pore occupancy (per 1024)\t{}\nCentral surface-water stock\t{}\nShared loaded surface absorption cap per cell per pulse\t{}\nAuthored mean face rate (per 1024)\t{}\nAuthored directional bias (per 1024)\t{}\nPreferred axis\t{}\nDirectional horizontal face rate (per 1024)\t{}\nDirectional vertical face rate (per 1024)\t{}\nIsotropic horizontal face rate (per 1024)\t{}\nIsotropic vertical face rate (per 1024)\t{}\nDisplay-only map\t{}\nDisplay-only wetness threshold (per 1024)\t{}\n", // i18n: literal — canonical scientific TSV schema.
-            self.study.pulses(),
+            study.pulses(),
             setup.side,
             pattern_receipt_name(setup.pattern),
             setup.capacity,
@@ -302,8 +310,8 @@ impl LateralPaperPanel {
         );
         out.push_str("The loaded cap bounds local old surface-to-pore admission per cell each pulse. Cumulative absorption and lateral transfer are actual sums of admitted volumes, not the cap or unique water parcels. Map and wetness threshold are display-only.\n"); // i18n: literal — canonical scientific TSV provenance.
         out.push_str("trial\tpore_capacity\tpore_water\tsurface_water\tlabelled_pore\tlabelled_surface\twet_cells\twet_bounds_zero_based_inclusive\tlabelled_moment_x4_x\tlabelled_moment_x4_y\tmean_square_displacement_x\tmean_square_displacement_y\tcumulative_absorbed\tcumulative_labelled_absorbed\tcumulative_lateral\tcumulative_labelled_lateral\n"); // i18n: literal — canonical scientific TSV schema.
-        let transfers = self.study.transfers();
-        let fields = self.study.fields();
+        let transfers = study.transfers();
+        let fields = study.fields();
         for (name, s, transfer) in [
             ("seed", stats[0], Transfer::default()),
             ("directional", stats[1], transfers[0]),
@@ -333,11 +341,13 @@ impl LateralPaperPanel {
             );
         }
         out.push_str("x_zero_based\ty_zero_based\tshared_capacity\tseed_pore\tseed_labelled_pore\tseed_surface\tseed_labelled_surface\tdirectional_pore\tdirectional_labelled_pore\tdirectional_surface\tdirectional_labelled_surface\tisotropic_pore\tisotropic_labelled_pore\tisotropic_surface\tisotropic_labelled_surface\n"); // i18n: literal — canonical scientific TSV schema.
-        let seed = self.study.seed();
+        let seed = study.seed();
         let (w, _) = seed.extent();
-        for (i, s) in seed.cells().iter().enumerate() {
-            let a = fields[0].cells()[i];
-            let b = fields[1].cells()[i];
+        let [a, b] = fields;
+        if seed.cells().len() != a.cells().len() || seed.cells().len() != b.cells().len() {
+            return Err(lab::Error::CellCount);
+        }
+        for (i, ((s, a), b)) in seed.cells().iter().zip(a.cells()).zip(b.cells()).enumerate() {
             let _ = writeln!(
                 out,
                 "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
@@ -358,12 +368,12 @@ impl LateralPaperPanel {
                 b.surface.labelled
             );
         }
-        out
+        Ok(out)
     }
 
     #[cfg(test)]
     pub(super) fn evidence(&self) -> Comparison {
-        self.study.clone()
+        self.study.as_ref().expect("admitted test study").clone() // i18n: literal — test diagnostic.
     }
     #[cfg(test)]
     pub(super) fn button_rect(&self, i: usize) -> Option<Rect> {
@@ -372,10 +382,14 @@ impl LateralPaperPanel {
     pub(super) fn show(&mut self, ui: &mut Ui) {
         self.show_with_stats(ui, Self::loaded_stats);
     }
-    fn show_with_stats(&mut self, ui: &mut Ui, get_stats: impl FnOnce(&mut Self) -> [Stats; 3]) {
+    fn show_with_stats(&mut self, ui: &mut Ui, get_stats: impl FnOnce(&mut Self) -> Result<[Stats; 3], lab::Error>) {
         self.show_with_paint::<true>(ui, get_stats);
     }
-    fn show_with_paint<const CACHED: bool>(&mut self, ui: &mut Ui, get_stats: impl FnOnce(&mut Self) -> [Stats; 3]) {
+    fn show_with_paint<const CACHED: bool>(
+        &mut self,
+        ui: &mut Ui,
+        get_stats: impl FnOnce(&mut Self) -> Result<[Stats; 3], lab::Error>,
+    ) {
         #[cfg(test)]
         {
             self.source_hits = SourceHits::default();
@@ -409,10 +423,10 @@ impl LateralPaperPanel {
             for (i, p) in
                 [Pattern::Uniform, Pattern::Stripes, Pattern::Mottled, Pattern::GappedBarrier].into_iter().enumerate()
             {
-                let r = ui.selectable_value(&mut self.draft.pattern, p, pattern_name(p));
+                let _r = ui.selectable_value(&mut self.draft.pattern, p, pattern_name(p));
                 #[cfg(test)]
                 {
-                    self.patterns[i] = Some(r.rect);
+                    self.patterns[i] = Some(_r.rect);
                 }
                 #[cfg(not(test))]
                 let _ = i;
@@ -459,13 +473,19 @@ impl LateralPaperPanel {
                 self.load();
             }
         });
-        if self.draft != self.study.setup() {
+        let Some(study) = self.study.as_ref() else {
+            if let Some(e) = self.notice {
+                ui.colored_label(ui.visuals().error_fg_color, error(e));
+            }
+            return;
+        };
+        if self.draft != study.setup() {
             ui.small(tr(
                 "Draft changed; load explicitly. Both live comparisons still hold the previous loaded parameters.",
             ));
         }
         ui.separator();
-        let n = self.study.pulses();
+        let n = study.pulses();
         ui.horizontal_wrapped(|ui| {
             let r = ui.add_enabled(n < lab::MAX_PULSES, egui::Button::new(tr("Advance one pulse")));
             #[cfg(test)]
@@ -503,14 +523,21 @@ impl LateralPaperPanel {
         if let Some(e) = self.notice {
             ui.colored_label(ui.visuals().error_fg_color, error(e));
         }
-        ui.label(format!("{}: {}", tr("Completed model pulses"), self.study.pulses()));
+        let Some(study) = self.study.as_ref() else { return };
+        ui.label(format!("{}: {}", tr("Completed model pulses"), study.pulses()));
         ui.small(format!(
             "{}: {} · {}",
             tr("Loaded paper"),
-            pattern_name(self.study.setup().pattern),
-            axis_name(self.study.setup().axis)
+            pattern_name(study.setup().pattern),
+            axis_name(study.setup().axis)
         ));
-        let rates = self.study.setup().rates().expect("validated loaded paper rates"); // i18n: literal
+        let rates = match study.setup().rates() {
+            Ok(v) => v,
+            Err(e) => {
+                ui.colored_label(ui.visuals().error_fg_color, error(e));
+                return;
+            }
+        };
         ui.monospace(format!(
             "{}: x {} / y {} · {}: x {} / y {}",
             tr("Directional"),
@@ -524,10 +551,10 @@ impl LateralPaperPanel {
         ui.small(tr("This is a loaded upper bound on local old surface-water admission in both trials. Cumulative absorption below is the actual admitted stock over completed pulses, not the cap."));
         ui.horizontal_wrapped(|ui| {
             for (i, map) in Map::ALL.into_iter().enumerate() {
-                let r = ui.selectable_value(&mut self.map, map, map.name());
+                let _r = ui.selectable_value(&mut self.map, map, map.name());
                 #[cfg(test)]
                 {
-                    self.maps[i] = Some(r.rect);
+                    self.maps[i] = Some(_r.rect);
                 }
                 #[cfg(not(test))]
                 let _ = i;
@@ -541,7 +568,13 @@ impl LateralPaperPanel {
         });
         ui.small(tr("Display-only pore wetness: 0 counts every cell with any nonzero pore water; 1024 counts only fully saturated pores. Surface water alone does not count, and capacity-zero barriers never count."));
         ui.small(tr("Common map scale: occupancy and threshold use saturation relative to local capacity; labelled stock and capacity use whole-cell quanta out of 1024. Dark end is the zero scale (small nonzero values can share a display code), red means blocked pore, white ring means nonzero surface water. Colours identify model quantities, not pigment or display calibration."));
-        let stats = get_stats(self);
+        let stats = match get_stats(self) {
+            Ok(v) => v,
+            Err(e) => {
+                ui.colored_label(ui.visuals().error_fg_color, error(e));
+                return;
+            }
+        };
         let seed = stats[0];
         ui.label(format!(
             "{}: {} · {}: {} · {}: {}",
@@ -558,29 +591,30 @@ impl LateralPaperPanel {
             self.source_hits.copy = Some(copy.rect);
         }
         if copy.clicked() {
-            ui.ctx().copy_text(self.loaded_chart_receipt_with_stats(stats));
+            match self.loaded_chart_receipt_with_stats(stats) {
+                Ok(receipt) => ui.ctx().copy_text(receipt),
+                Err(e) => {
+                    ui.colored_label(ui.visuals().error_fg_color, error(e));
+                }
+            }
         }
         let titles = [tr("Directional"), tr("Isotropic control")];
-        let cumulative = self.study.transfers();
-        let key = MapColorKey::new(&self.study, self.map, self.threshold);
+        let Some(study) = self.study.as_ref() else { return };
+        let cumulative = study.transfers();
+        let key = MapColorKey::new(study, self.map, self.threshold);
+        let [_, directional, isotropic] = stats;
+        let trials = titles.into_iter().zip(study.fields()).zip([directional, isotropic]).zip(cumulative).enumerate();
         if ui.available_width() >= 520. {
             ui.columns(2, |columns| {
-                for i in 0..2 {
+                for (column, (i, (((title, field), stats), transfer))) in columns.iter_mut().zip(trials) {
                     let paint = FieldColors { owner: &mut self.colors, key, trial: i };
-                    trial::<CACHED>(
-                        &mut columns[i],
-                        titles[i],
-                        &self.study.fields()[i],
-                        stats[i + 1],
-                        cumulative[i],
-                        paint,
-                    );
+                    trial::<CACHED>(column, title, field, stats, transfer, paint);
                 }
             });
         } else {
-            for i in 0..2 {
+            for (i, (((title, field), stats), transfer)) in trials {
                 let paint = FieldColors { owner: &mut self.colors, key, trial: i };
-                trial::<CACHED>(ui, titles[i], &self.study.fields()[i], stats[i + 1], cumulative[i], paint);
+                trial::<CACHED>(ui, title, field, stats, transfer, paint);
             }
         }
         ui.small(tr("Water amounts are conserved integer quanta with closed edges. Old surface water is admitted into old pore headroom. Each lateral face uses old normalized occupancy and a bounded share of remaining old receiver headroom. New arrivals cannot relay in that pulse. A deterministic prefix allocates old labelled volume across admitted faces, which can produce one-quantum directional label asymmetries."));
@@ -605,8 +639,13 @@ fn field_map<const CACHED: bool>(ui: &mut Ui, g: &Grid, paint: FieldColors<'_>) 
     }
     if CACHED {
         // Only a cell map that will actually draw admits its color plane.
-        let colors = current_map_colors(paint.owner, paint.key, paint.trial, g);
-        draw_field(ui, g, rect, |i, _| colors[i]);
+        if let Some(colors) = current_map_colors(paint.owner, paint.key, paint.trial, g) {
+            draw_field(ui, g, rect, |i, c| {
+                colors.get(i).copied().unwrap_or_else(|| paint.key.map.color(c, paint.key.threshold.unwrap_or(0)))
+            });
+        } else {
+            draw_field(ui, g, rect, |_, c| paint.key.map.color(c, paint.key.threshold.unwrap_or(0)));
+        }
     } else {
         // The native paired fixture keeps the exact former direct per-cell
         // projection, without constructing or retaining a color plane.
@@ -701,12 +740,9 @@ mod tests {
             Setup { side: 9, capacity: 512, variation: lab::Q, pattern: Pattern::Stripes, ..Setup::default() };
         let stripe_grid = Comparison::new(stripes).unwrap();
         assert!(
-            stripe_grid
-                .seed()
-                .cells()
-                .iter()
-                .enumerate()
-                .all(|(i, c)| { c.capacity == if i % stripes.side % 2 == 0 { stripes.capacity } else { 1 } })
+            stripe_grid.seed().cells().iter().enumerate().all(|(i, c)| {
+                c.capacity == if (i % stripes.side).is_multiple_of(2) { stripes.capacity } else { 1 }
+            })
         );
         let mottled = Setup { pattern: Pattern::Mottled, ..stripes };
         assert!(Comparison::new(mottled).unwrap().seed().cells().iter().all(|c| c.capacity >= 1));
@@ -715,21 +751,21 @@ mod tests {
         assert_eq!(b.seed().cells().iter().filter(|c| c.capacity == 0).count(), barrier.side - 2);
         assert!(b.seed().cells().iter().all(|c| c.capacity == 0 || c.capacity == barrier.capacity));
 
-        let mut p = LateralPaperPanel::default();
-        p.draft = stripes;
+        let mut p = LateralPaperPanel { draft: stripes, ..LateralPaperPanel::default() };
         p.load();
         let loaded = p.evidence();
         p.map = Map::WetThreshold;
         let ctx = egui::Context::default();
         for threshold in [0, 256, lab::Q] {
             p.threshold = threshold;
-            let out = ctx.run_ui(
+            let mut out = ctx.run_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100., 1800.))),
                     ..Default::default()
                 },
                 |ui| p.show(ui),
             );
+            out.textures_delta.clear();
             fn contains(sh: &egui::Shape, text: &str) -> bool {
                 match sh {
                     egui::Shape::Text(t) => t.galley.text().contains(text),
@@ -834,8 +870,8 @@ mod tests {
         // 450 headroom and all 4096 labelled stock on surface. Sum of
         // admitted old-surface stock after p pulses is min(cap*p,450).
         let verify = |p: &LateralPaperPanel, cap: u32, pulses: u32, absorbed: u32| {
-            assert_eq!(p.study.pulses(), pulses);
-            let setup = p.study.setup();
+            assert_eq!(p.study.as_ref().unwrap().pulses(), pulses);
+            let setup = p.study.as_ref().unwrap().setup();
             assert_eq!(
                 (setup.side, setup.capacity, setup.prewet, setup.source, setup.base, setup.absorption),
                 (9, 900, 512, 4096, 0, cap)
@@ -845,8 +881,8 @@ mod tests {
             for r in rates {
                 assert_eq!((r.absorption, r.horizontal, r.vertical), (cap, 0, 0));
             }
-            assert_eq!(p.study.seed().stats(0).unwrap().pore, 36450);
-            for (i, g) in p.study.fields().iter().enumerate() {
+            assert_eq!(p.study.as_ref().unwrap().seed().stats(0).unwrap().pore, 36450);
+            for (i, g) in p.study.as_ref().unwrap().fields().iter().enumerate() {
                 let s = g.stats(p.threshold).unwrap();
                 assert_eq!(
                     (s.capacity, s.pore, s.surface, s.labelled_pore, s.labelled_surface, s.water(), s.labelled()),
@@ -865,7 +901,7 @@ mod tests {
                 assert_eq!(s.labelled_moment_x4, [0, 0]);
                 assert_eq!(s.mean_square_displacement(), (absorbed > 0).then_some([0., 0.]));
                 assert_eq!(
-                    p.study.transfers()[i],
+                    p.study.as_ref().unwrap().transfers()[i],
                     Transfer {
                         absorbed: u64::from(absorbed),
                         labelled_absorbed: u64::from(absorbed),
@@ -889,7 +925,7 @@ mod tests {
                         .all(|(_, c)| c.pore.volume == 450 && c.pore.labelled == 0 && c.surface.volume == 0)
                 );
             }
-            assert_eq!(p.study.fields()[0], p.study.fields()[1]);
+            assert_eq!(p.study.as_ref().unwrap().fields()[0], p.study.as_ref().unwrap().fields()[1]);
         };
         let verify_report = |p: &LateralPaperPanel, text: &str, cap: u32, pulses: u32, absorbed: u32| {
             for exact in [
@@ -929,9 +965,9 @@ mod tests {
             assert_eq!(lines.next().unwrap().split('\t').count(), 15);
             for i in 0..81 {
                 let row: Vec<u32> = lines.next().unwrap().split('\t').map(|v| v.parse().unwrap()).collect();
-                let s = p.study.seed().cells()[i];
-                let a = p.study.fields()[0].cells()[i];
-                let b = p.study.fields()[1].cells()[i];
+                let s = p.study.as_ref().unwrap().seed().cells()[i];
+                let a = p.study.as_ref().unwrap().fields()[0].cells()[i];
+                let b = p.study.as_ref().unwrap().fields()[1].cells()[i];
                 assert_eq!(
                     row,
                     [
@@ -1015,8 +1051,8 @@ mod tests {
         let at = p.button_rect(2).unwrap().center();
         click(&mut p, at, &mut frame);
         verify(&p, 256, 1, 256);
-        assert_eq!(p.study.fields(), two128_state.fields());
-        assert_eq!(p.study.transfers(), two128_state.transfers());
+        assert_eq!(p.study.as_ref().unwrap().fields(), two128_state.fields());
+        assert_eq!(p.study.as_ref().unwrap().transfers(), two128_state.transfers());
         let one256 = copy(&mut p, &mut frame);
         verify_report(&p, &one256, 256, 1, 256);
         assert_ne!(one256, two128);
@@ -1105,16 +1141,19 @@ mod tests {
                 );
                 (output, MAP_COLOR_CALLS.with(std::cell::Cell::get))
             });
-            let [(old, prior), (new, now)] = outputs;
+            let [(mut old, prior), (mut new, now)] = outputs;
+            let same_textures = old.textures_delta == new.textures_delta;
+            old.textures_delta.clear();
+            new.textures_delta.clear();
+            assert!(same_textures);
             assert_eq!(old.shapes, new.shapes);
-            assert_eq!(old.textures_delta, new.textures_delta);
             assert_eq!(old.platform_output.commands, new.platform_output.commands);
             assert_eq!(panels[0].study, panels[1].study);
             assert!(panels[0].colors.is_none(), "former direct producer retains no color plane");
             let p = &panels[1];
             let owner = p.colors.as_ref().unwrap();
-            assert!(owner.key == MapColorKey::new(&p.study, p.map, p.threshold));
-            for (plane, field) in owner.planes.iter().zip(p.study.fields()) {
+            assert!(owner.key == MapColorKey::new(p.study.as_ref().unwrap(), p.map, p.threshold));
+            for (plane, field) in owner.planes.iter().zip(p.study.as_ref().unwrap().fields()) {
                 assert_eq!(plane.len(), field.cells().len());
                 assert!(plane.capacity() <= lab::MAX_SIDE * lab::MAX_SIDE);
                 assert!(plane.iter().zip(field.cells()).all(|(color, &c)| *color == p.map.color(c, p.threshold)));
@@ -1124,7 +1163,14 @@ mod tests {
             assert_eq!(old_rings, current_rings);
             assert_eq!(
                 current_rings,
-                p.study.fields().iter().flat_map(|g| g.cells()).filter(|c| c.surface.volume != 0).count()
+                p.study
+                    .as_ref()
+                    .unwrap()
+                    .fields()
+                    .iter()
+                    .flat_map(|g| g.cells())
+                    .filter(|c| c.surface.volume != 0)
+                    .count()
             );
             ([prior, now], current_rings)
         };
@@ -1181,7 +1227,7 @@ mod tests {
         let at = panels[1].patterns[2].unwrap().center();
         assert_eq!(click(&mut panels, at), ([cells, 0], 2));
         assert_eq!(panels[1].draft.pattern, Pattern::Mottled);
-        assert_eq!(panels[1].study, initial);
+        assert_eq!(panels[1].evidence(), initial);
         // Occupancy and label maps never consume the display threshold.
         assert_eq!(threshold(&mut panels, 257), ([cells, 0], 2));
         let at = panels[1].maps[3].unwrap().center();
@@ -1212,19 +1258,21 @@ mod tests {
         assert_eq!(threshold(&mut panels, 257), ([cells, 0], 2));
         let at = panels[1].buttons[1].unwrap().center();
         assert_eq!(click(&mut panels, at), ([cells, 0], 0));
-        assert_eq!(panels[1].study.pulses(), 1);
+        assert_eq!(panels[1].study.as_ref().unwrap().pulses(), 1);
         assert_eq!(panels[1].colors.as_ref().unwrap().planes, capacity);
         assert_eq!(panels[1].colors.as_ref().unwrap().planes.each_ref().map(|p| p.as_ptr()), pointers);
-        assert!(panels[1].study.fields().iter().all(|g| g.cells().iter().all(|c| c.surface.volume == 0)));
+        assert!(
+            panels[1].study.as_ref().unwrap().fields().iter().all(|g| g.cells().iter().all(|c| c.surface.volume == 0))
+        );
         let at = panels[1].buttons[2].unwrap().center();
         assert_eq!(click(&mut panels, at), ([cells, 0], 2));
-        assert_eq!(panels[1].study, initial);
+        assert_eq!(panels[1].evidence(), initial);
         // Explicit load at identical pulse but different admitted setup
         // must not reuse even a capacity map's previous spatial colors.
         let at = panels[1].buttons[0].unwrap().center();
         assert_eq!(click(&mut panels, at), ([cells, cells], 2));
-        assert_eq!(panels[1].study.pulses(), 0);
-        assert_eq!(panels[1].study.setup().pattern, Pattern::Mottled);
+        assert_eq!(panels[1].study.as_ref().unwrap().pulses(), 0);
+        assert_eq!(panels[1].study.as_ref().unwrap().setup().pattern, Pattern::Mottled);
         assert_ne!(panels[1].colors.as_ref().unwrap().planes, capacity);
         assert_ne!(panels[1].colors.as_ref().unwrap().planes[0][barrier], BARRIER);
         let admitted = panels[1].evidence();
@@ -1237,18 +1285,18 @@ mod tests {
         let at = panels[1].buttons[0].unwrap().center();
         assert_eq!(click(&mut panels, at), ([cells, 0], 2));
         assert_eq!(panels[1].notice, Some(lab::Error::Setup));
-        assert_eq!(panels[1].study, admitted);
+        assert_eq!(panels[1].evidence(), admitted);
         let at = panels[1].maps[0].unwrap().center();
         assert_eq!(click(&mut panels, at), ([cells, cells], 2));
         let at = panels[1].buttons[1].unwrap().center();
         assert_eq!(click(&mut panels, at), ([cells, cells], 0));
-        assert_eq!(panels[1].study.pulses(), 1);
+        assert_eq!(panels[1].study.as_ref().unwrap().pulses(), 1);
 
         // The existing less-than-two-point visual refusal never constructs
         // colors even when a new source key is pending.
         let ctx = egui::Context::default();
         ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(1).unwrap());
-        let key = MapColorKey::new(&panels[1].study, panels[1].map, panels[1].threshold);
+        let key = MapColorKey::new(panels[1].study.as_ref().unwrap(), panels[1].map, panels[1].threshold);
         for cached in [false, true] {
             let mut owner = None;
             MAP_COLOR_CALLS.with(|n| n.set(0));
@@ -1259,9 +1307,9 @@ mod tests {
                 assert!(child.available_width() < 2.);
                 let paint = FieldColors { owner: &mut owner, key, trial: 0 };
                 if cached {
-                    field_map::<true>(&mut child, &panels[1].study.fields()[0], paint);
+                    field_map::<true>(&mut child, &panels[1].study.as_ref().unwrap().fields()[0], paint);
                 } else {
-                    field_map::<false>(&mut child, &panels[1].study.fields()[0], paint);
+                    field_map::<false>(&mut child, &panels[1].study.as_ref().unwrap().fields()[0], paint);
                 }
             });
             assert!(owner.is_none());
@@ -1289,7 +1337,7 @@ mod tests {
             p.draft = Setup { side: 31, pattern: Pattern::Mottled, ..Setup::default() };
             p.requested = 9;
             p.load();
-            assert_eq!(p.study.pulses(), 9);
+            assert_eq!(p.study.as_ref().unwrap().pulses(), 9);
         }
         let time = std::cell::Cell::new(0.);
         let wide = Rect::from_min_size(Pos2::ZERO, vec2(1100., 1800.));
@@ -1311,7 +1359,7 @@ mod tests {
                         if i == 0 {
                             // Exact former three numerical scans on every
                             // frame, same native map/layout/metric consumers.
-                            panels[i].show_with_stats(ui, |p| comparison_stats(&p.study, p.threshold));
+                            panels[i].show_with_stats(ui, |p| comparison_stats(p.study.as_ref().unwrap(), p.threshold));
                         } else {
                             panels[i].show(ui);
                         }
@@ -1319,17 +1367,31 @@ mod tests {
                 );
                 (out, STATS_CELLS.with(std::cell::Cell::get))
             });
-            let [(old, a), (now, b)] = outputs;
+            let [(mut old, a), (mut now, b)] = outputs;
+            let same_textures = old.textures_delta == now.textures_delta;
+            old.textures_delta.clear();
+            now.textures_delta.clear();
+            assert!(same_textures);
             assert_eq!(old.shapes, now.shapes);
-            assert_eq!(old.textures_delta, now.textures_delta);
             assert_eq!(old.platform_output.commands, now.platform_output.commands);
             assert_eq!(panels[0].study, panels[1].study);
             assert_eq!(panels[0].threshold, panels[1].threshold);
             let p = &panels[1];
-            let fresh = [p.study.seed(), &p.study.fields()[0], &p.study.fields()[1]]
-                .map(|grid| grid.stats(p.threshold).unwrap());
+            let fresh = [
+                p.study.as_ref().unwrap().seed(),
+                &p.study.as_ref().unwrap().fields()[0],
+                &p.study.as_ref().unwrap().fields()[1],
+            ]
+            .map(|grid| grid.stats(p.threshold).unwrap());
             let owner = p.stats.as_ref().unwrap();
-            assert!(owner.key == StatsKey { setup: p.study.setup(), pulses: p.study.pulses(), threshold: p.threshold });
+            assert!(
+                owner.key
+                    == StatsKey {
+                        setup: p.study.as_ref().unwrap().setup(),
+                        pulses: p.study.as_ref().unwrap().pulses(),
+                        threshold: p.threshold
+                    }
+            );
             assert_eq!(owner.values, fresh);
             let [x, y] = [owner.values, fresh];
             for i in 0..3 {
@@ -1439,9 +1501,9 @@ mod tests {
         let at = panels[1].buttons[0].unwrap().center();
         let (mut loaded, n) = click(&mut panels, at);
         assert_eq!(n, [cells, cells]);
-        assert_eq!(panels[1].study.pulses(), initialized.pulses());
-        assert_ne!(panels[1].study.setup(), initialized.setup());
-        assert_eq!(panels[1].study.setup().pattern, Pattern::GappedBarrier);
+        assert_eq!(panels[1].study.as_ref().unwrap().pulses(), initialized.pulses());
+        assert_ne!(panels[1].study.as_ref().unwrap().setup(), initialized.setup());
+        assert_eq!(panels[1].study.as_ref().unwrap().setup().pattern, Pattern::GappedBarrier);
         assert_eq!(panels[1].evidence(), Comparison::replay(panels[1].draft, 9).unwrap());
         loaded.textures_delta.clear();
         let (mut out, n) = pair(&mut panels, wide, vec![]);
@@ -1451,7 +1513,7 @@ mod tests {
         let at = panels[1].buttons[1].unwrap().center();
         let (mut advanced, n) = click(&mut panels, at);
         assert_eq!(n, [cells, cells]);
-        assert_eq!(panels[1].study.pulses(), 10);
+        assert_eq!(panels[1].study.as_ref().unwrap().pulses(), 10);
         advanced.textures_delta.clear();
         let (mut out, _) = pair(&mut panels, wide, vec![]);
         out.textures_delta.clear();
@@ -1475,7 +1537,7 @@ mod tests {
         assert_eq!(panels[1].evidence(), before);
         refused.textures_delta.clear();
         for p in &mut panels {
-            p.draft = p.study.setup();
+            p.draft = p.study.as_ref().unwrap().setup();
         }
         let (mut out, n) = pair(&mut panels, wide, vec![]);
         assert_eq!(n, [cells, 0]);
@@ -1496,8 +1558,13 @@ mod tests {
         let (mut copied, n) = click(&mut panels, at);
         assert_eq!(n, [cells, 0]);
         let p = &panels[1];
-        let fresh = [p.study.seed(), &p.study.fields()[0], &p.study.fields()[1]].map(|g| g.stats(p.threshold).unwrap());
-        let report = p.loaded_chart_receipt_with_stats(fresh);
+        let fresh = [
+            p.study.as_ref().unwrap().seed(),
+            &p.study.as_ref().unwrap().fields()[0],
+            &p.study.as_ref().unwrap().fields()[1],
+        ]
+        .map(|g| g.stats(p.threshold).unwrap());
+        let report = p.loaded_chart_receipt_with_stats(fresh).unwrap();
         assert!(
             copied
                 .platform_output
@@ -1553,8 +1620,8 @@ mod tests {
         frame(&mut p, vec![]);
         assert_eq!(p.evidence(), initial);
         button(&mut p, 1, &mut frame);
-        assert_eq!(p.study.pulses(), 1);
-        for g in p.study.fields() {
+        assert_eq!(p.study.as_ref().unwrap().pulses(), 1);
+        for g in p.study.as_ref().unwrap().fields() {
             assert_eq!(g.stats(0).unwrap().labelled_pore, 256);
             assert_eq!(g.stats(0).unwrap().water(), initial.seed().stats(0).unwrap().water());
         }

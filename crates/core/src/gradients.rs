@@ -68,7 +68,7 @@ pub struct GradientSampler<'a> {
 
 impl<'a> GradientSampler<'a> {
     pub fn new(gradient: &'a GradientInfo) -> Self {
-        let stops = if gradient.stops.windows(2).all(|pair| pair[0].position.total_cmp(&pair[1].position).is_le()) {
+        let stops = if gradient.stops.array_windows::<2>().all(|[a, b]| a.position.total_cmp(&b.position).is_le()) {
             Cow::Borrowed(gradient.stops.as_slice())
         } else {
             let mut ordered = gradient.stops.clone();
@@ -305,10 +305,10 @@ impl Gradients {
             // Another library may have repaired it while we waited.
             // Set aside only the actually re-observed damaged source.
             kept = storage::read_soon(|| read_file(&file));
-            if kept.as_ref().is_err_and(|why| *why == Unread::Damaged) {
-                if let Err(e) = lock.verify().and_then(|()| keep_damaged_gradient(&file)) {
-                    log::warn!("keeping unreadable gradients: {e}");
-                }
+            if kept.as_ref().is_err_and(|why| *why == Unread::Damaged)
+                && let Err(e) = lock.verify().and_then(|()| keep_damaged_gradient(&file))
+            {
+                log::warn!("keeping unreadable gradients: {e}");
             }
         }
         let kept = kept.unwrap_or_else(|_| ours());
@@ -488,7 +488,12 @@ impl Gradients {
         if edit.expected.rgb == rgb {
             return true;
         }
-        kept.entries[edit.index as usize].stops[edit.stop as usize].rgb = rgb;
+        let Some(stop) =
+            kept.entries.get_mut(edit.index as usize).and_then(|gradient| gradient.stops.get_mut(edit.stop as usize))
+        else {
+            return false;
+        };
+        stop.rgb = rgb;
         kept.changed();
         edit.expected.rgb = rgb;
         edit.generation = kept.generation;
@@ -731,10 +736,10 @@ fn write_gradient_file(file: &Path, lock: &GradientWriterLock, text: String) -> 
         .verify()
         .and_then(|()| payload.verify())
         .and_then(|()| std::fs::rename(&tmp, file).map_err(storage::noted));
-    if result.is_err() {
-        if let Err(e) = payload.discard() {
-            log::warn!("leaving changed gradient temporary alone: {e}");
-        }
+    if result.is_err()
+        && let Err(e) = payload.discard()
+    {
+        log::warn!("leaving changed gradient temporary alone: {e}");
     }
     result
 }

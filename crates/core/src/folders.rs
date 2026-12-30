@@ -113,12 +113,6 @@ pub struct FolderBroughtIn {
     pub notice: Option<String>,
 }
 
-impl FolderBroughtIn {
-    fn changed(&self) -> bool {
-        self.added + self.updated + self.copies > 0
-    }
-}
-
 /// A folder a plugin names: whose (its `folder` control kept under `key`), where it is, and where
 /// what was written there and read from it is noted.
 #[derive(Clone, Debug, PartialEq)]

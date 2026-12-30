@@ -2,6 +2,7 @@ package hex.vncvltvred.menrva.mini
 
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import hex.vncvltvred.menrva.core.LayerStats
@@ -35,6 +36,30 @@ class MiniCanvasTabTest {
         near("done", 322f, done)
         near("title", 57f, 47.dp + InfoSize.TitleTop)
         near("rows' width", 298f, 390.dp - InfoSize.RowsX - InfoSize.RowsEnd)
+    }
+
+    @Test
+    fun everyRailCellFitsInsideTheScrollableContentAtFractionalDensities() {
+        assertEquals(0.dp, infoCellTop(0, 0.dp))
+        assertEquals(47.dp, infoCellTop(0, 47.dp))
+        // The actual rail uses independently rounded cell placement and height.
+        // Cover mdpi, common device densities and fractional pixel boundaries.
+        for (dpi in 120..640) with(Density(dpi / 160f)) {
+            val viewport = 176.dp.roundToPx()
+            val height = infoRailHeight(this).roundToPx()
+            val cellHeight = InfoSize.CellHeight.roundToPx()
+            val maxScroll = (height - viewport).coerceAtLeast(0)
+            for (i in InfoPage.entries.indices) {
+                val top = infoCellTop(i, 0.dp).roundToPx()
+                val bottom = top + cellHeight
+                val scroll = (bottom - viewport).coerceAtLeast(0)
+                assertTrue("dpi $dpi cell $i top", top >= 0)
+                assertTrue("dpi $dpi cell $i bottom", bottom <= height)
+                assertTrue("dpi $dpi cell $i reachable", scroll <= maxScroll &&
+                    scroll <= top && bottom <= scroll + viewport)
+            }
+            assertEquals("dpi $dpi last cell", infoCellTop(InfoPage.entries.lastIndex, 0.dp).roundToPx() + cellHeight, height)
+        }
     }
 
     @Test

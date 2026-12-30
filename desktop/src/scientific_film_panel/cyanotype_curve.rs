@@ -397,22 +397,25 @@ impl CyanotypeCurvePanel {
                 ResultData::Forward(e) => {
                     let p = e.point;
                     ui.label(origin_text(e.origin));
-                    ui.monospace(format!(
-                        "{} {:.9e} · {} {:.9e}",
-                        tr("Density A"),
-                        p.density_a,
-                        tr("Signal ratio A"),
-                        p.signal(Trace::A).unwrap()
-                    ));
-                    if let Some(b) = p.density_b {
+                    if let Some(signal_a) = p.signal(Trace::A) {
+                        ui.monospace(format!(
+                            "{} {:.9e} · {} {:.9e}",
+                            tr("Density A"),
+                            p.density_a,
+                            tr("Signal ratio A"),
+                            signal_a
+                        ));
+                    }
+                    if let (Some(b), Some(signal_b), Some(delta)) = (p.density_b, p.signal(Trace::B), p.delta_density())
+                    {
                         ui.monospace(format!(
                             "{} {:.9e} · {} {:.9e}",
                             tr("Density B"),
                             b,
                             tr("Signal ratio B"),
-                            p.signal(Trace::B).unwrap()
+                            signal_b
                         ));
-                        ui.strong(format!("{} {:+.9e}", tr("Density change B − A"), p.delta_density().unwrap()));
+                        ui.strong(format!("{} {:+.9e}", tr("Density change B − A"), delta));
                     }
                 }
                 ResultData::Inverse(ranges) => {
@@ -427,13 +430,13 @@ impl CyanotypeCurvePanel {
                 }
             }
             ui.collapsing(tr("Source interval slopes · density per log₁₀ exposure"), |ui| {
-                for i in 0..report.curve.points().len() - 1 {
-                    let points = report.curve.points();
+                for (i, [left, right]) in report.curve.points().array_windows().enumerate() {
+                    let Some(slope_a) = report.curve.interval_slope(i, Trace::A) else { continue };
                     ui.monospace(format!(
                         "[{:.6e}, {:.6e}] · A {:+.6e} · B {}",
-                        points[i].at.exposure_ratio,
-                        points[i + 1].at.exposure_ratio,
-                        report.curve.interval_slope(i, Trace::A).unwrap(),
+                        left.at.exposure_ratio,
+                        right.at.exposure_ratio,
+                        slope_a,
                         option_text(report.curve.interval_slope(i, Trace::B))
                     )); // i18n: literal
                 }
@@ -457,8 +460,9 @@ impl CyanotypeCurvePanel {
 }
 fn draw_curve(ui: &mut Ui, report: &Report) {
     let points = report.curve.points();
-    let x0 = points[0].at.log10_ratio;
-    let x1 = points[points.len() - 1].at.log10_ratio;
+    let [first, .., last] = points else { return };
+    let x0 = first.at.log10_ratio;
+    let x1 = last.at.log10_ratio;
     let dmax = points.iter().fold(0.1f64, |m, p| m.max(p.density_a).max(p.density_b.unwrap_or(0.)));
     let a_color = Color32::from_rgb(75, 157, 217);
     let b_color = Color32::from_rgb(221, 155, 78);
@@ -485,12 +489,10 @@ fn draw_curve(ui: &mut Ui, report: &Report) {
     painter.line_segment([plot.left_top(), plot.left_bottom()], axis);
     painter.line_segment([plot.left_bottom(), plot.right_bottom()], axis);
     for (trace, color) in [(Trace::A, a_color), (Trace::B, b_color)] {
-        for pair in points.windows(2) {
-            if let (Some(da), Some(db)) = (pair[0].density(trace), pair[1].density(trace)) {
-                painter.line_segment(
-                    [at(pair[0].at.log10_ratio, da), at(pair[1].at.log10_ratio, db)],
-                    Stroke::new(1.5, color),
-                );
+        for [left, right] in points.array_windows() {
+            if let (Some(da), Some(db)) = (left.density(trace), right.density(trace)) {
+                painter
+                    .line_segment([at(left.at.log10_ratio, da), at(right.at.log10_ratio, db)], Stroke::new(1.5, color));
             }
         }
         for p in points {
@@ -610,7 +612,7 @@ mod tests {
             }
             fn frame(&mut self, former: bool, multiline: bool, characters: bool, events: Vec<Event>) -> Observed {
                 self.time += 1. / 60.;
-                let id = Id::new("tonal-text-admission-native");
+                let id = Id::unique("tonal-text-admission-native");
                 let limit = |value: &str| {
                     if characters { value.chars().count() > 8 } else { value.len() > 16 }
                 };

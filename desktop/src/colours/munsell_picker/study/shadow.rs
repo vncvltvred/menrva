@@ -1,7 +1,9 @@
 //! Shadow planning: two explicit reference calculations, never a brush or
 //! palette edit. Inputs are actual selected atlas references; the preview is
 //! a hypothetical signal, not a newly admitted Munsell chip.
-use egui::{Color32, Rect, Sense, Ui, vec2};
+#[cfg(test)]
+use egui::Rect;
+use egui::{Color32, Sense, Ui, vec2};
 
 use super::notation_edit;
 use menrva_core::{
@@ -118,7 +120,7 @@ fn hvc_match(ui: &mut Ui, label: &str, m: shadow::HeuristicMatch) {
     ui.small(label);
     chip(ui, m.index, format!("V error {:+.2} · C error {:+.2}", m.value_error, m.chroma_error));
 }
-fn tsv(plan: &Plan) -> String {
+fn tsv(plan: &Plan) -> Option<String> {
     let mut out = String::from(
         "Shadow reference study — neutral scalar stimulus (not paint, measured light or calibrated display)\n",
     );
@@ -144,7 +146,7 @@ fn tsv(plan: &Plan) -> String {
             || ("n/a".to_owned(), "outside sRGB; no preview"), // i18n: literal — canonical scientific TSV value.
             |rgb| (format!("#{rgb:06X}"), "displayable synthetic signal; not an atlas chip"), // i18n: literal — canonical scientific TSV value.
         );
-        let closest_status = if chips()[r.closest.index].in_gamut {
+        let closest_status = if chips().get(r.closest.index)?.in_gamut {
             "displayable atlas source" // i18n: literal — canonical scientific TSV value.
         } else {
             "outside sRGB atlas source" // i18n: literal — canonical scientific TSV value.
@@ -177,7 +179,7 @@ fn tsv(plan: &Plan) -> String {
         h.closest_in_gamut.value_error,
         h.closest_in_gamut.chroma_error
     ));
-    out
+    Some(out)
 }
 impl ShadowState {
     fn key(&self, first: usize) -> Result<Key, String> {
@@ -355,7 +357,11 @@ impl ShadowState {
             self.copy = Some(copy.rect);
         }
         if copy.clicked() {
-            ui.ctx().copy_text(tsv(plan));
+            if let Some(text) = tsv(plan) {
+                ui.ctx().copy_text(text);
+            } else {
+                ui.label(tr("Target unavailable"));
+            }
         }
         ui.small(tr("Read-only. Brush, candidate, stored palettes and artwork remain unchanged."));
     }
@@ -487,7 +493,7 @@ mod tests {
         assert!(visible(&out, "Ideal signal preview (not a chip) #48FEC6"));
         assert!(has_fill(&out, 0x48fec6));
         assert!(!has_fill(&out, 0x49ffc7));
-        let below_copy = tsv(p);
+        let below_copy = tsv(p).unwrap();
         assert_eq!(copied(hit!(copy)).unwrap(), below_copy);
         let rows = receipt_rows(&below_copy);
         assert_eq!(&rows[0][17..19], &["#48FEC6", "displayable synthetic signal; not an atlas chip"]);
@@ -512,7 +518,7 @@ mod tests {
         }
         assert_eq!(p.ratio[0].ideal_srgb, None);
         let at_unity = p.ratio[0];
-        let expected = tsv(p);
+        let expected = tsv(p).unwrap();
         let unity_copy = copied(hit!(copy)).unwrap();
         assert_eq!(unity_copy, expected);
         let rows = receipt_rows(&unity_copy);
@@ -556,9 +562,13 @@ mod tests {
         let second = lookup_notation("7.5PB 1/38").unwrap();
         state.second = "7.5PB 1/38".into();
         let mut time = 0.;
+        // This fixture has no painter. Retain each frame's actual texture commands alongside the input checks.
+        let mut texture_observations = Vec::new();
+        let mut frame_count = 0usize;
         let mut run = |s: &mut ShadowState, events| {
+            frame_count += 1;
             time += 1. / 60.;
-            ctx.run_ui(
+            let mut out = ctx.run_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600., 2000.))),
                     time: Some(time),
@@ -566,7 +576,11 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| s.show(ui, first),
-            )
+            );
+            texture_observations
+                .push((std::mem::take(&mut out.textures_delta.set), std::mem::take(&mut out.textures_delta.free)));
+            assert!(out.textures_delta.is_empty());
+            out
         };
         let pointer = |at, pressed| {
             vec![
@@ -586,7 +600,7 @@ mod tests {
         let _ = click!(calculate);
         let expected = |p: &Plan| {
             assert_eq!(p.ratio.iter().map(|r| r.light).collect::<Vec<_>>(), [first, second]);
-            let text = tsv(p);
+            let text = tsv(p).unwrap();
             let mut rows = text.lines().skip_while(|l| !l.starts_with("lit\tratio\t"));
             let header: Vec<_> = rows.next().unwrap().split('\t').collect();
             assert_eq!(header.len(), 20);
@@ -664,7 +678,7 @@ mod tests {
         // Real default neutral pair: independent exact polynomial
         // N8=57.61962752%, N5=19.27184375%. Old nine-place
         // copy reconstituted a different factor and different Y.
-        assert!((r.ratio - 0.33446664929082832).abs() < 1e-14);
+        assert!((r.ratio - 0.334_466_649_290_828_3).abs() < 1e-14);
         let old = format!("{:.9}", r.ratio).parse::<f64>().unwrap();
         assert_ne!(old.to_bits(), r.ratio.to_bits());
         assert!((r.light_normalized_y_percent * old - r.shadow_normalized_y_percent).abs() > 1e-8);
@@ -696,6 +710,8 @@ mod tests {
         assert!(
             out.platform_output.commands.iter().any(|c| matches!(c,egui::OutputCommand::CopyText(t) if t==&receipt))
         );
+        assert_eq!(texture_observations.len(), frame_count, "every frame's texture commands observed");
+        assert!(texture_observations.iter().any(|(set, _)| !set.is_empty()), "actual texture updates observed");
         eprintln!("NATIVE SHADOW EXACT NUMERIC SOURCE RECEIPT AND UNCLIPPED DISPLAY ADMISSION EXECUTED");
     }
 
@@ -755,7 +771,7 @@ mod tests {
         assert_eq!(p.ratio.len(), 2);
         assert_eq!(p.heuristic.light, first);
         assert_eq!(p.heuristic.target_chroma, 7.5);
-        let expected_text = tsv(p);
+        let expected_text = tsv(p).unwrap();
         run(&mut state, vec![]);
         let at = state.copy.unwrap().center();
         let output = click(&mut run, &mut state, at);
@@ -778,15 +794,18 @@ mod tests {
     fn native_shadow_second_light_complete_notation_and_refusal_preserves_plan() {
         let mut state = ShadowState::default();
         let ctx = Context::default();
-        crate::look::install_fonts(&ctx);
+        // Keep the input/layout sequence independent of asynchronous system font reloading.
+        crate::look::install_fonts_now(&ctx);
         let first = lookup_notation("10B 7/12").unwrap();
         let old_second = lookup_notation("5R 6/8").unwrap();
         let next_second = lookup_notation("5R 5/2").unwrap();
         state.second = "5R 6/8".into();
         let mut turn = 0;
+        // This fixture has no painter. Retain each frame's actual texture commands alongside the input checks.
+        let mut texture_observations = Vec::new();
         let mut frame = |state: &mut ShadowState, events| {
             turn += 1;
-            ctx.run_ui(
+            let mut out = ctx.run_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480., 1600.))),
                     time: Some(f64::from(turn) / 60.),
@@ -794,7 +813,11 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| state.show(ui, first),
-            )
+            );
+            texture_observations
+                .push((std::mem::take(&mut out.textures_delta.set), std::mem::take(&mut out.textures_delta.free)));
+            assert!(out.textures_delta.is_empty());
+            out
         };
         let pointer = |at, pressed| {
             vec![
@@ -832,7 +855,7 @@ mod tests {
         let _ = frame(&mut state, vec![]);
         let _ = click!(calculate);
         let initial = state.plan.as_ref().unwrap().key;
-        let initial_report = tsv(state.plan.as_ref().unwrap());
+        let initial_report = tsv(state.plan.as_ref().unwrap()).unwrap();
         assert_eq!(initial.second, Some(old_second));
         let _ = click!(second_rect);
         let _ = frame(&mut state, select_all());
@@ -856,7 +879,7 @@ mod tests {
         assert!(state.copy.is_none());
         let _ = click!(calculate);
         assert_eq!(state.plan.as_ref().unwrap().key, initial);
-        assert_eq!(tsv(state.plan.as_ref().unwrap()), initial_report);
+        assert_eq!(tsv(state.plan.as_ref().unwrap()).unwrap(), initial_report);
         assert!(state.copy.is_none());
         let _ = click!(second_rect);
         let _ = frame(&mut state, select_all());
@@ -864,16 +887,21 @@ mod tests {
         assert!(state.second_refusal.is_none());
         assert_eq!(state.second.len(), 64);
         assert!(state.copy.is_none(), "corrected new exact source still requires Calculate");
+        // Calculate was registered disabled before the editor accepted the correction.
+        // Publish its enabled widget for egui's next-pass pointer hit test.
+        let _ = frame(&mut state, vec![]);
         let _ = click!(calculate);
         let p = state.plan.as_ref().unwrap();
         assert_eq!(p.key.second, Some(next_second));
         assert_eq!(p.ratio.iter().map(|r| r.light).collect::<Vec<_>>(), [first, next_second]);
-        let receipt = tsv(p);
+        let receipt = tsv(p).unwrap();
         assert!(receipt.contains("5R 5/2"));
         let out = click!(copy);
         assert!(
             out.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t == &receipt))
         );
+        assert_eq!(texture_observations.len(), turn as usize, "every frame's texture commands observed");
+        assert!(texture_observations.iter().any(|(set, _)| !set.is_empty()), "actual texture updates observed");
         eprintln!("NATIVE SHADOW SECOND LIGHT COMPLETE INPUT, REFUSED STALE PLAN AND EXACT COPY EXECUTED");
     }
 }

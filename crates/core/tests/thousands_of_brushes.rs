@@ -26,6 +26,7 @@ use menrva_engine::brushfile::{Pictures, write_set};
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
 const BRUSHES: usize = 3000;
+const AGAIN_TEST_NAME: &str = "thousands_of_brushes_from_one_file_come_in_and_open_in_bounded_memory_and_time";
 /// The side of each brush's shape and grain in the file, and its preview's size.
 const SIDE: usize = 64;
 const PREVIEW: (u32, u32) = (212, 65);
@@ -125,12 +126,70 @@ fn opened_again(folder: &str) {
     println!("OPENED {ahead_ms:.0} {open_ms:.0} {} {} {screen_ms:.0}", opened.max_bytes, opened.curr_bytes);
 }
 
+/// Read one child receipt, either on its own line or immediately after libtest's
+/// exact test-name prefix. Nothing else is a receipt (including another test's output).
+fn opened_receipt(said: &str) -> Option<(f64, f64, usize, usize, f64)> {
+    let prefix = format!("test {AGAIN_TEST_NAME} ... ");
+    let mut records = said.lines().filter_map(|line| {
+        let line = line.strip_prefix(prefix.as_str()).unwrap_or(line);
+        (line == "OPENED" || line.starts_with("OPENED ")).then_some(line)
+    });
+    let record = records.next()?.strip_prefix("OPENED ")?;
+    if records.next().is_some() {
+        return None;
+    }
+    fn decimal<T: std::str::FromStr>(field: &str) -> Option<T> {
+        if field.is_empty() || !field.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        field.parse().ok()
+    }
+    // Times are printed as rounded milliseconds, bytes as exact integers.
+    let mut fields = record.split(' ');
+    let ahead_ms = decimal::<u64>(fields.next()?)? as f64;
+    let open_ms = decimal::<u64>(fields.next()?)? as f64;
+    let open_peak = decimal::<usize>(fields.next()?)?;
+    let open_held = decimal::<usize>(fields.next()?)?;
+    let screen_ms = decimal::<u64>(fields.next()?)? as f64;
+    if fields.next().is_some() || open_held > open_peak {
+        return None;
+    }
+    Some((ahead_ms, open_ms, open_peak, open_held, screen_ms))
+}
+
+// Before profiling, exercise both libtest output shapes and malformed receipts.
+// Keep this in the parent test: a second test in this binary could overlap DHAT.
+fn check_opened_receipt() {
+    let good = "OPENED 1 2 30 20 3";
+    let prefixed = format!("test {AGAIN_TEST_NAME} ... {good}\nok\n");
+    let wanted = Some((1.0, 2.0, 30, 20, 3.0));
+    assert_eq!(opened_receipt(good), wanted);
+    assert_eq!(opened_receipt(&prefixed), wanted);
+    assert!(opened_receipt(&format!("{good}\n{prefixed}")).is_none());
+    for invalid in [
+        "",
+        "OPENED",
+        "unrelated OPENED 1 2 30 20 3",
+        "test another ... OPENED 1 2 30 20 3",
+        "OPENED 1 2 30 20",
+        "OPENED 1 2 30 20 3 4",
+        "OPENED 1 2 NaN 20 3",
+        "OPENED -1 2 30 20 3",
+        "OPENED 1 2 30.5 20 3",
+        "OPENED 1 2 20 30 3",
+        "OPENED 1 2 999999999999999999999999999999 20 3",
+    ] {
+        assert!(opened_receipt(invalid).is_none(), "accepted invalid receipt: {invalid}");
+    }
+}
+
 #[test]
 fn thousands_of_brushes_from_one_file_come_in_and_open_in_bounded_memory_and_time() {
     if let Ok(folder) = std::env::var("PROCRAFT_THOUSANDS_AGAIN") {
         opened_again(&folder);
         return;
     }
+    check_opened_receipt();
     let dir = std::env::temp_dir().join(format!("procraft-thousands-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -165,24 +224,15 @@ fn thousands_of_brushes_from_one_file_come_in_and_open_in_bounded_memory_and_tim
 
     // the app started again
     let again = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "thousands_of_brushes_from_one_file_come_in_and_open_in_bounded_memory_and_time",
-            "--nocapture",
-        ])
+        .args(["--exact", AGAIN_TEST_NAME, "--nocapture"])
         .env("PROCRAFT_THOUSANDS_AGAIN", &folder)
         .output()
         .unwrap();
     let said = String::from_utf8_lossy(&again.stdout);
-    let numbers: Vec<f64> = said
-        .lines()
-        .find_map(|l| l.strip_prefix("OPENED "))
-        .unwrap_or_else(|| panic!("opened again: {said}{}", String::from_utf8_lossy(&again.stderr)))
-        .split(' ')
-        .map(|n| n.parse().unwrap())
-        .collect();
-    let [ahead_ms, open_ms, open_peak, open_held, screen_ms] = numbers[..] else { panic!("{numbers:?}") };
-    let (open_peak, open_held) = (open_peak as usize, open_held as usize);
+    let stderr = String::from_utf8_lossy(&again.stderr);
+    assert!(again.status.success(), "opened again failed ({}): {said}{stderr}", again.status);
+    let (ahead_ms, open_ms, open_peak, open_held, screen_ms) =
+        opened_receipt(&said).unwrap_or_else(|| panic!("opened again: {said}{stderr}"));
     eprintln!(
         "{BRUSHES} brushes from a file of {} MB (their pictures drawn {} MB): read in {read_ms:.0} ms, in the          library and kept in {in_ms:.0} ms; heap at its fullest {} MB (after reading {} MB), held after {} MB;          after a restart read ahead in {ahead_ms:.0} ms and opened in {open_ms:.0} ms, heap at its fullest {} MB,          held {} MB; first screen of strokes {screen_ms:.0} ms",
         file_bytes / MB,

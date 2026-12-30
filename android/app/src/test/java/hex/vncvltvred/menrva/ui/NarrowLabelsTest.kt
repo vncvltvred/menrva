@@ -41,7 +41,9 @@ class NarrowLabelsTest {
         assertTrue(hex.vncvltvred.menrva.preferredScriptsTakeTracking(listOf("en", "ar"), "ar"))
         assertTrue(hex.vncvltvred.menrva.preferredScriptsTakeTracking(listOf("en"), "ar"))
         assertFalse(hex.vncvltvred.menrva.preferredScriptsTakeTracking(emptyList(), "ar"))
-        assertTrue(source("ui/Type.kt").contains("procraft.interfaceTakesTracking(LocalConfiguration.current.locales"))
+        assertTrue(source("ui/Type.kt").contains(
+            "val tracked = hex.vncvltvred.menrva.interfaceTakesTracking(LocalConfiguration.current.locales.get(0)?.toLanguageTag().orEmpty())"
+        ))
     }
 
     @Test

@@ -635,11 +635,38 @@ impl AndroidBackendChoice {
 }
 
 static ANDROID_BACKEND_CHOICE: OnceLock<AndroidBackendChoice> = OnceLock::new();
+static ANDROID_GRAPHICS_COMPATIBILITY: OnceLock<bool> = OnceLock::new();
+
+fn configured_compatibility(lock: &OnceLock<bool>, enabled: bool) -> bool {
+    *lock.get_or_init(|| enabled) == enabled
+}
+
+fn selected_compatibility(lock: &OnceLock<bool>) -> bool {
+    *lock.get_or_init(|| false)
+}
+
+/// Select the conservative rendering profile once at Android process startup, independently
+/// of the backend. Once graphics policy is observed, a different profile requires a restart.
+pub fn configure_android_graphics_compatibility(enabled: bool) -> bool {
+    cfg!(target_os = "android") && configured_compatibility(&ANDROID_GRAPHICS_COMPATIBILITY, enabled)
+}
+
+/// Read (and freeze) the Android compatibility profile before any graphics selection.
+/// Non-Android applications retain their existing rendering policy.
+pub fn android_graphics_compatibility_enabled() -> bool {
+    cfg!(target_os = "android") && selected_compatibility(&ANDROID_GRAPHICS_COMPATIBILITY)
+}
+
+fn storage_compute_allowed(conservative: bool, available: impl FnOnce() -> bool) -> bool {
+    !conservative && available()
+}
 
 fn android_backend_override() -> Option<wgpu::Backends> {
     if !cfg!(target_os = "android") {
         return None;
     }
+    // Freeze the independent compatibility choice before a backend can be observed or loaded.
+    let _ = android_graphics_compatibility_enabled();
     ANDROID_BACKEND_CHOICE.get_or_init(|| AndroidBackendChoice::Automatic).backend()
 }
 
@@ -674,6 +701,75 @@ mod android_recovery_choice_tests {
         let observed = OnceLock::new();
         observed.get_or_init(|| AndroidBackendChoice::Automatic);
         assert!(!configure_backend_choice(&observed, 1));
+    }
+
+    #[test]
+    fn compatibility_is_opt_in_and_cannot_change_after_first_observation() {
+        let ordinary = OnceLock::new();
+        assert!(!selected_compatibility(&ordinary));
+        assert!(!configured_compatibility(&ordinary, true));
+        assert!(configured_compatibility(&ordinary, false));
+
+        let conservative = OnceLock::new();
+        assert!(configured_compatibility(&conservative, true));
+        assert!(configured_compatibility(&conservative, true));
+        assert!(selected_compatibility(&conservative));
+        assert!(!configured_compatibility(&conservative, false));
+
+        let explicit_ordinary = OnceLock::new();
+        assert!(configured_compatibility(&explicit_ordinary, false));
+        assert!(!selected_compatibility(&explicit_ordinary));
+        assert!(!configured_compatibility(&explicit_ordinary, true));
+    }
+
+    #[test]
+    fn compatibility_selection_is_stable_for_competing_startup_calls() {
+        let profile = OnceLock::new();
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| configured_compatibility(&profile, true));
+            let second = scope.spawn(|| configured_compatibility(&profile, false));
+            let selected = first.join().unwrap();
+            assert_ne!(selected, second.join().unwrap());
+            assert_eq!(selected_compatibility(&profile), selected);
+            assert!(!configured_compatibility(&profile, !selected));
+        });
+    }
+
+    #[test]
+    fn compatibility_matches_all_six_step_startup_sequences() {
+        for mut encoded in 0u32..3u32.pow(6) {
+            let actual = OnceLock::new();
+            let mut expected = None;
+            for _ in 0..6 {
+                match encoded % 3 {
+                    0 => assert_eq!(selected_compatibility(&actual), *expected.get_or_insert(false)),
+                    event => {
+                        let requested = event == 2;
+                        let allowed = expected.is_none_or(|value| value == requested);
+                        expected.get_or_insert(requested);
+                        assert_eq!(configured_compatibility(&actual, requested), allowed);
+                    }
+                }
+                encoded /= 3;
+            }
+        }
+    }
+
+    #[test]
+    fn storage_compute_is_not_queried_in_compatibility_mode() {
+        for conservative in [false, true] {
+            for hardware in [false, true] {
+                let queries = std::cell::Cell::new(0);
+                assert_eq!(
+                    storage_compute_allowed(conservative, || {
+                        queries.set(queries.get() + 1);
+                        hardware
+                    }),
+                    !conservative && hardware
+                );
+                assert_eq!(queries.get(), u32::from(!conservative));
+            }
+        }
     }
 
     #[test]
@@ -760,6 +856,8 @@ pub struct Gpu {
     marks: Arc<proof::Marks>,
     /// Made as an old GPU's (see [`Gpu::headless_old`]).
     old: bool,
+    /// Conservative graphics profile captured before this device is requested.
+    conservative_graphics: bool,
     /// Whether its copies are made as Direct3D 12 without unrestricted copy pitches makes them
     /// (see [`Gpu::emulate_placed_copies`]).
     placed: Arc<placed::Placed>,
@@ -792,6 +890,31 @@ pub struct Gpu {
     rule_each_pixel: Arc<AtomicBool>,
     /// How the pictures laid round a canvas are drawn, once there is one (see `canvas/board.rs`).
     board: Arc<OnceLock<Arc<canvas::BoardDrawing>>>,
+}
+
+/// The exact native device that owns live GPU resources, retained independently of its adapter.
+///
+/// wgpu device IDs are scoped to the wgpu Instance: devices from independent instances may
+/// compare equal as raw `wgpu::Device` handles. Clone-shared ownership must not cross that boundary.
+#[derive(Clone)]
+pub struct DeviceOwner {
+    // Keep the old raw handle alive as well as its unique project-side ownership witness.
+    _device: wgpu::Device,
+    identity: Arc<AtomicU64>,
+}
+
+impl PartialEq for DeviceOwner {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.identity, &other.identity)
+    }
+}
+
+impl Eq for DeviceOwner {}
+
+impl std::fmt::Debug for DeviceOwner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("DeviceOwner").field(&Arc::as_ptr(&self.identity)).finish()
+    }
 }
 
 /// Where the compute passes laying stamps by their stroke's rule write a part of the canvas, to be
@@ -835,7 +958,7 @@ pub struct Sent(Arc<SentDone>, Option<std::time::Instant>);
 /// Private paced-piece receipt, captured immediately after the actual submit.
 #[derive(Debug)]
 pub(crate) struct PacedSubmission {
-    device: wgpu::Device,
+    owner: DeviceOwner,
     index: wgpu::SubmissionIndex,
     completion: Sent,
     registration_error: Option<GpuError>,
@@ -869,6 +992,23 @@ fn with_compiler(desc: wgpu::InstanceDescriptor) -> wgpu::InstanceDescriptor {
 }
 
 impl Gpu {
+    /// Whether both handles came from the same native device request, regardless of the raw
+    /// wgpu device ID or physical adapter. The per-device error counter is allocated once at
+    /// device creation and its Arc is shared by every Gpu clone; no extra identity allocation.
+    pub fn same_device(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.errors, &other.errors)
+    }
+
+    /// Retain live GPU resource ownership across work done outside the session that created it.
+    pub fn device_owner(&self) -> DeviceOwner {
+        DeviceOwner { _device: self.device.clone(), identity: Arc::clone(&self.errors) }
+    }
+
+    /// Whether a retained resource belongs to this exact device, without cloning a handle.
+    pub fn owns_device(&self, owner: &DeviceOwner) -> bool {
+        Arc::ptr_eq(&self.errors, &owner.identity)
+    }
+
     /// A wgpu instance for this platform: Vulkan on Android, the native API elsewhere.
     pub fn instance() -> wgpu::Instance {
         Gpu::instance_after(0).unwrap_or_else(|| {
@@ -910,14 +1050,15 @@ impl Gpu {
 
     /// Whether an Android recovery choice or `WGPU_BACKEND` names the only backends to try.
     pub fn backends_named() -> bool {
-        android_backend_override().is_some()
-            || wgpu::Backends::from_env().is_some_and(|b| !b.is_empty())
+        android_backend_override().is_some() || wgpu::Backends::from_env().is_some_and(|b| !b.is_empty())
     }
 
     /// The GPUs `backends` sees, as each says what it is, from an instance of their own: no device
     /// is made from any (Direct3D 12 makes one of its own for each, to ask what it can do; Vulkan
     /// only asks), e.g. to choose which backend to try first.
     pub fn adapters(backends: wgpu::Backends) -> Vec<wgpu::AdapterInfo> {
+        // This direct enumeration path need not call Gpu::backends.
+        let _ = android_graphics_compatibility_enabled();
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = backends;
         let instance = wgpu::Instance::new(with_compiler(desc));
@@ -1004,7 +1145,7 @@ impl Gpu {
     #[doc(hidden)]
     pub fn headless_limited(limits: wgpu::Limits) -> Result<Gpu, GpuError> {
         let instance = Gpu::instance_after(0).ok_or_else(|| GpuError::NoAdapter("no backend".to_owned()))?;
-        Gpu::create_within(instance, None, Some(limits), false, false)
+        Gpu::create_within(instance, None, Some(limits), false, false, android_graphics_compatibility_enabled())
     }
 
     /// [`Gpu::headless`] on the system's software GPU (Direct3D 12's WARP, Vulkan's lavapipe), where
@@ -1103,7 +1244,14 @@ impl Gpu {
         old: bool,
         software: bool,
     ) -> Result<Gpu, GpuError> {
-        Gpu::create_within(instance, surface, old.then(old_gpu_limits), old, software)
+        Gpu::create_within(
+            instance,
+            surface,
+            old.then(old_gpu_limits),
+            old,
+            software,
+            android_graphics_compatibility_enabled(),
+        )
     }
 
     /// [`Gpu::create`], held to `within` where given (a test's limits; where the GPU's own are
@@ -1114,6 +1262,7 @@ impl Gpu {
         within: Option<wgpu::Limits>,
         old: bool,
         software: bool,
+        conservative_graphics: bool,
     ) -> Result<Gpu, GpuError> {
         // a driver's own description can run over several lines: one line in the log
         fn one_line(text: &str) -> String {
@@ -1183,7 +1332,10 @@ impl Gpu {
         if drawn {
             log::info!("texture copies drawn on this GPU (PowerVR GL)");
         }
-        let wet_storage = !old
+        // Do not request the optional storage-texture feature in the conservative profile.
+        // Its canvas uses the fragment fallback and does not need resident wet storage.
+        let wet_storage = !conservative_graphics
+            && !old
             && !software
             && info.backend != wgpu::Backend::Gl
             && adapter
@@ -1265,6 +1417,7 @@ impl Gpu {
             readbacks: Arc::default(),
             marks: Arc::default(),
             old,
+            conservative_graphics,
             placed: Arc::default(),
             stale: Arc::new(stale::Stale::new(stale, drawn)),
             carry: Arc::default(),
@@ -1298,6 +1451,8 @@ impl Gpu {
         if let Some(i) = best {
             return kept.swap_remove(i);
         }
+        drop(kept);
+        let _allocate = sent::read_stage(sent::ReadStage::Allocate);
         self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("readback"),
             size,
@@ -1323,13 +1478,19 @@ impl Gpu {
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            self.readbacks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(buffer);
+            // Another warmer or a completed readback can fill the pool while we allocate.
+            let mut kept = self.readbacks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if kept.len() >= count && kept.iter().filter(|b| b.size() >= size).take(count).count() == count {
+                break;
+            }
+            kept.push(buffer);
         }
     }
 
     /// Lets go of the readback buffers kept for next time (see [`Gpu::readback_buffer`]).
     pub fn let_go_of_kept_buffers(&self) {
-        self.readbacks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        let retired = std::mem::take(&mut *self.readbacks.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        drop(retired);
     }
 
     /// Whether the device has been lost: nothing it held can be read back.
@@ -1361,7 +1522,7 @@ impl Gpu {
             Err(panic) => (Sent(Arc::new(SentDone::default()), None), told(Err(panic)).err()),
         };
         completion.1 = slow_model::due_for(&self.device, &index);
-        PacedSubmission { device: self.device.clone(), index, completion, registration_error }
+        PacedSubmission { owner: self.device_owner(), index, completion, registration_error }
     }
 
     /// Wait for actual callback completion, without a raw index Wait poll.
@@ -1376,7 +1537,7 @@ impl Gpu {
         let began = std::time::Instant::now();
         let deadline = began + most;
         let result = (|| {
-            if piece.device != self.device {
+            if !self.owns_device(&piece.owner) {
                 return Err(GpuError::Failed("paced submission belongs to another device".to_owned()));
             }
             if self.is_lost() {
@@ -1741,17 +1902,26 @@ impl Gpu {
         features.allowed_usages.contains(usages) && features.flags.contains(flags)
     }
 
+    /// The immutable conservative profile of this device, shared by its clones.
+    pub fn conservative_graphics_compatibility(&self) -> bool {
+        self.conservative_graphics
+    }
+
     /// Whether the GPU runs the compute passes that work in storage buffers (smudging, wet paint,
     /// paint laid in place, stamps laid by their stroke's rule, 3D painting's footprint): four
     /// storage buffers a stage and groups of 256. An old GPU's OpenGL ES 3.1 often has none
     /// outside its compute shaders, which wgpu takes for every stage.
+    /// The conservative profile excludes these passes before their pipelines or compute probes can
+    /// enter a failing vendor compiler. It uses the existing fragment paths, not software rendering.
     pub fn computes(&self) -> bool {
-        let limits = self.device.limits();
-        self.adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
-            && limits.max_storage_buffers_per_shader_stage >= 4
-            && limits.max_compute_invocations_per_workgroup >= 256
-            && limits.max_compute_workgroup_size_x >= 64
-            && limits.max_compute_workgroup_size_y >= 16
+        storage_compute_allowed(self.conservative_graphics, || {
+            let limits = self.device.limits();
+            self.adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
+                && limits.max_storage_buffers_per_shader_stage >= 4
+                && limits.max_compute_invocations_per_workgroup >= 256
+                && limits.max_compute_workgroup_size_x >= 64
+                && limits.max_compute_workgroup_size_y >= 16
+        })
     }
 
     /// Whether the GPU draws into `format` (without blending).
@@ -1770,7 +1940,12 @@ impl Gpu {
                  Liquify's field is kept in integers, 3D painting's distances and light in 8 bits a channel",
             );
         }
-        if !self.computes() {
+        if self.conservative_graphics {
+            lacks.push(
+                "uses the conservative graphics profile: storage-buffer compute disabled, strokes, smudges and wet \
+                 paint use fragment passes; compute plugins unavailable",
+            );
+        } else if !self.computes() {
             lacks.push(
                 "has no compute passes with storage buffers: strokes, smudges and wet paint are laid in fragment \
                  passes instead",
@@ -1859,19 +2034,26 @@ mod tests {
         use std::time::Duration;
         let gpu = super::Gpu::headless().expect("native GPU required");
         let foreign = super::Gpu::headless().expect("second native GPU device required");
+        assert!(gpu.same_device(&gpu.clone()));
+        assert!(!gpu.same_device(&foreign));
+        let owner = gpu.device_owner();
+        assert_eq!(owner, gpu.clone().device_owner());
+        assert_ne!(owner, foreign.device_owner());
+        assert!(gpu.owns_device(&owner));
+        assert!(!foreign.owns_device(&owner));
         let most = Duration::from_secs(5);
         let look = Duration::from_millis(1);
         let piece = gpu.paced_submission(gpu.queue.submit([]));
         assert!(matches!(foreign.wait_paced_submission(&piece, most, look), Err(super::GpuError::Failed(_))));
         gpu.wait_paced_submission(&piece, most, look).unwrap();
         let absent = super::PacedSubmission {
-            device: gpu.device.clone(),
+            owner: gpu.device_owner(),
             index: piece.index.clone(),
             completion: super::Sent(std::sync::Arc::new(super::SentDone::default()), None),
             registration_error: None,
         };
         let failed = super::PacedSubmission {
-            device: gpu.device.clone(),
+            owner: gpu.device_owner(),
             index: piece.index.clone(),
             completion: super::Sent(std::sync::Arc::new(super::SentDone::default()), None),
             registration_error: Some(super::GpuError::Lost),
@@ -2593,6 +2775,34 @@ mod tests {
             })
         };
         let (a, b) = (texture("a"), texture("b"));
+        // Hardware retains the authored 600-copy workload; a user-supplied LONG_WAIT_COPIES
+        // remains authoritative. On a CPU implementation choose work from an actual calibrated
+        // copy duration, targeting about one second so the fixed five-second wait is meaningful.
+        // This changes the stimulus, not the wait limit or inter-slice latency assertion.
+        let calibrated =
+            gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu && std::env::var("LONG_WAIT_COPIES").is_err();
+        let copies = if calibrated {
+            let sample = 8;
+            let mut fastest = Duration::MAX;
+            for _ in 0..2 {
+                let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+                for _ in 0..sample {
+                    encoder.copy_texture_to_texture(a.as_image_copy(), b.as_image_copy(), size);
+                    encoder.copy_texture_to_texture(b.as_image_copy(), a.as_image_copy(), size);
+                }
+                let started = Instant::now();
+                gpu.queue.submit([encoder.finish()]);
+                gpu.wait().unwrap();
+                fastest = fastest.min(started.elapsed());
+            }
+            let chosen = ((Duration::from_secs(1).as_secs_f64() / fastest.as_secs_f64().max(0.000_001)) * sample as f64)
+                .round() as usize;
+            let chosen = chosen.clamp(sample, copies);
+            eprintln!("CPU copy workload: {chosen} pairs, {sample} pilot pairs took {fastest:?}");
+            chosen
+        } else {
+            copies
+        };
         // the work, waited for on a thread of its own (`one_poll`: as one poll, as before), and
         // the longest a call taking the device meanwhile took, and the work's time
         let run = |one_poll: bool| {
@@ -2631,6 +2841,12 @@ mod tests {
         };
         let (before, before_worked) = run(true);
         let (taking, worked) = run(false);
+        if calibrated {
+            assert!(
+                before_worked >= WAIT_SLICE * 2 && worked >= WAIT_SLICE * 2,
+                "calibrated workload must actually span multiple wait slices: {before_worked:?}, {worked:?}"
+            );
+        }
         println!(
             "{}: waited for as one poll, a call taking the device waited {} ms at most (the work took {} ms); in \
              slices, {} ms (the work {} ms)",
@@ -2689,6 +2905,66 @@ mod tests {
         assert!(!gpu.draws_half_floats() && !gpu.computes());
         assert_eq!(gpu.lacks().len(), 2);
         gpu.prepare_canvases();
+        assert_eq!(gpu.errors(), 0);
+    }
+
+    /// Qualifies the actual opt-in pipeline path on whatever native adapter is available.
+    /// This does not establish compatibility with a particular Android driver.
+    #[test]
+    fn conservative_graphics_canvases_use_fragments_and_preserve_undo() {
+        use menrva_engine::{brush::Rendering, document::Document, geom::Vec2, stroke::Stamp};
+        let Some(instance) = Gpu::instance_after(0) else {
+            return eprintln!("skipped: conservative graphics requires a native GPU adapter");
+        };
+        let gpu = match Gpu::create_within(instance, None, None, false, false, true) {
+            Ok(gpu) => gpu,
+            Err(error) => return eprintln!("skipped: {error}"),
+        };
+        assert!(gpu.conservative_graphics_compatibility());
+        assert!(gpu.clone().conservative_graphics_compatibility());
+        assert!(!gpu.computes());
+        assert!(!gpu.device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES));
+        assert!(gpu.begin_window_check().is_none());
+        assert!(!gpu.canvas_pipelines().computes());
+
+        let mut doc = Document::new(48, 32);
+        let layer = doc.current();
+        let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+        canvas.render_finished(&gpu, &mut doc);
+        let before = canvas.read_layer(&gpu, layer).unwrap();
+        let plain = StrokeStyle::new(StrokeTool::Paint, [0.8, 0.2, 0.1], 1.0);
+        let wet = StrokeStyle {
+            wet_pull: Some(0.6),
+            load: 0.4,
+            dilution: 0.3,
+            rendering: Rendering::Gradual,
+            ..StrokeStyle::new(StrokeTool::Paint, [0.2, 0.3, 0.8], 1.0)
+        };
+        let mut history = vec![before];
+        for (style, x) in [(plain, 12.0), (wet, 34.0)] {
+            canvas.begin_stroke(layer, style);
+            for offset in [0.0, 2.0, 4.0] {
+                canvas.add_stamps(&[Stamp::round(Vec2::new(x + offset, 16.0), 7.0, 0.8)]);
+            }
+            canvas.end_stroke();
+            canvas.render_finished(&gpu, &mut doc);
+            assert!(!canvas.take_smudge_refused());
+            let pixels = canvas.read_layer(&gpu, layer).unwrap();
+            assert_ne!(history.last().unwrap(), &pixels);
+            history.push(pixels);
+        }
+        assert_eq!(canvas.undo_steps(), 2);
+        for pixels in history.iter().rev().skip(1) {
+            canvas.undo();
+            canvas.render_finished(&gpu, &mut doc);
+            assert_eq!(canvas.read_layer(&gpu, layer).unwrap(), *pixels);
+        }
+        for pixels in history.iter().skip(1) {
+            canvas.redo();
+            canvas.render_finished(&gpu, &mut doc);
+            assert_eq!(canvas.read_layer(&gpu, layer).unwrap(), *pixels);
+        }
+        assert!(!gpu.is_lost());
         assert_eq!(gpu.errors(), 0);
     }
 

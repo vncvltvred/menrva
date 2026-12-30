@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Resolve the Linux Android prerequisites once before Gradle or native compilation.
 # Release prepare/check require the APK verifiers; CI prepare-ci/check-ci require
-# only the pinned compiler, not release packaging or signing tools.
-# Preparation may restore the pinned NDK; checks never install or reselect.
+# the pinned compiler and compile SDKs, not release packaging or signing tools.
+# Preparation may restore pinned SDK packages; checks never install or reselect.
 set -euo pipefail
 
 fail() { printf '::error::%s\n' "$*" >&2; exit 1; }
@@ -31,6 +31,53 @@ restore_ndk() {
     require_executable "$manager"
     # Preserve the sdkmanager exit status; yes may receive SIGPIPE.
     (set +o pipefail; yes | "$manager" --install "ndk;$version" >/dev/null)
+}
+
+# Mini core retains compileSdk 37.0; the Compose consumers need 37.1.
+# The SDK package IDs include the minor level, even for 37.0.
+platforms=(37.0 37.1)
+
+platform_ready() {
+    local api="$1" directory="$sdk/platforms/android-$1"
+    [[ -f "$directory/android.jar" && -r "$directory/android.jar" && -s "$directory/android.jar" &&
+       -f "$directory/package.xml" && -r "$directory/package.xml" ]] || return 1
+    # Match the actual local package identity, never a beta, newer platform,
+    # or a different minor version stored under the requested directory.
+    python3 - "$directory/package.xml" "$api" <<'PLATFORM_XML'
+import sys
+import xml.etree.ElementTree as ET
+try:
+    package = ET.parse(sys.argv[1]).getroot().find("localPackage")
+    api = sys.argv[2]
+    level = package.findtext("type-details/api-level")
+    valid = (package.get("path") == "platforms;android-" + api
+             and level == api
+             and not (package.findtext("type-details/codename") or "").strip())
+except (OSError, ET.ParseError, AttributeError):
+    valid = False
+sys.exit(0 if valid else 1)
+PLATFORM_XML
+}
+
+prepare_platforms() {
+    local api manager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+    for api in "${platforms[@]}"; do
+        if ! platform_ready "$api"; then
+            require_executable "$manager"
+            # Only request the exact stable SDK package. Do not accept new
+            # licenses automatically; hosted runners already carry SDK licenses.
+            "$manager" --install "platforms;android-$api" --channel=0 </dev/null ||
+                fail "Could not install Android SDK platform $api (preaccepted license required)"
+        fi
+        platform_ready "$api" || fail "Android SDK platform $api is missing or incomplete"
+    done
+}
+
+check_platforms() {
+    local api
+    for api in "${platforms[@]}"; do
+        platform_ready "$api" || fail "Android SDK platform $api is missing or incomplete"
+    done
 }
 
 check_tools() {
@@ -65,6 +112,7 @@ case "${1:-}" in
         require_executable "$llvm/clang"
         require_executable "$readelf"
         ndk_ready || fail "Pinned Android NDK is missing or incomplete: $ndk"
+        prepare_platforms
         # Commit all selected paths only after every required tool is present.
         printf 'ANDROID_NDK_HOME=%s\nMENRVA_ANDROID_BUILD_TOOLS=%s\nMENRVA_ANDROID_READELF=%s\n' \
             "$ndk" "$tools" "$readelf" >>"${GITHUB_ENV:?GITHUB_ENV must be set}"
@@ -78,6 +126,7 @@ case "${1:-}" in
         require_executable "$readelf"
         ndk_ready || fail "Pinned Android NDK is missing or incomplete: $ndk"
         check_tools "${MENRVA_ANDROID_BUILD_TOOLS:?Build-Tools must be prepared before assembly}"
+        check_platforms
         ;;
     prepare-ci)
         [[ $# == 1 ]] || fail "Usage: android-tools.sh prepare-ci"
@@ -86,6 +135,7 @@ case "${1:-}" in
         fi
         require_executable "$llvm/clang"
         ndk_compiler_ready || fail "Pinned Android compiler is missing or incomplete: $ndk"
+        prepare_platforms
         printf 'ANDROID_NDK_HOME=%s\n' "$ndk" >>"${GITHUB_ENV:?GITHUB_ENV must be set}"
         printf 'Android CI compiler prerequisite: NDK %s\n' "$version"
         ;;
@@ -95,6 +145,7 @@ case "${1:-}" in
             fail "Android CI compiler must be prepared before Gradle checks"
         require_executable "$llvm/clang"
         ndk_compiler_ready || fail "Pinned Android compiler is missing or incomplete: $ndk"
+        check_platforms
         ;;
     *) fail "Usage: android-tools.sh prepare|check|prepare-ci|check-ci" ;;
 esac

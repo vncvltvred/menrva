@@ -54,6 +54,7 @@ import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawOutline
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativePaint
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -273,8 +274,15 @@ class DoubleTaps(private val tapMs: Long = 300L, private val betweenMs: Long = 3
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> down(e.x, e.y, e.eventTime, isFinger)
             MotionEvent.ACTION_POINTER_DOWN -> join()
-            MotionEvent.ACTION_MOVE -> move(e.x, e.y, slop)
-            MotionEvent.ACTION_UP -> return up(e.eventTime, near)
+            MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP -> {
+                if (e.flags and MotionEvent.FLAG_CANCELED != 0) {
+                    cancel()
+                    return false
+                }
+                for (i in 0 until e.historySize) move(e.getHistoricalX(i), e.getHistoricalY(i), slop)
+                move(e.x, e.y, slop)
+                if (e.actionMasked == MotionEvent.ACTION_UP) return up(e.eventTime, near)
+            }
             MotionEvent.ACTION_CANCEL -> cancel()
         }
         return false
@@ -413,7 +421,7 @@ private fun QuickCard(k: QuickColours, cx: Dp, cy: Dp, content: @Composable () -
         Modifier.drawWithCache {
             val outline = shape.createOutline(Size(size.width, size.height), layoutDirection, this)
             val paint = Paint().apply { color = Color.Black.copy(alpha = s.ShadowAlpha) }
-            paint.asFrameworkPaint().maskFilter = BlurMaskFilter(blurRadiusFor(s.ShadowSigma.toPx()), BlurMaskFilter.Blur.NORMAL)
+            paint.nativePaint.maskFilter = BlurMaskFilter(blurRadiusFor(s.ShadowSigma.toPx()), BlurMaskFilter.Blur.NORMAL)
             onDrawBehind { drawIntoCanvas { it.drawOutline(outline, paint) } }
         }
     }

@@ -1093,8 +1093,10 @@ pub(crate) struct State {
     library: Vec<brush_library::LibrarySet>,
     pub(crate) libraries: brush_libraries::Libraries,
     shipped: Arc<Vec<BrushSet>>,
-    /// When the library is empty (never, but never panic).
-    fallback: Brush,
+    /// When the library is empty (never, but never panic). A single cold
+    /// fallback for the session; boxed so constructing and moving State
+    /// does not carry another brush by value on small platform stacks.
+    fallback: Box<Brush>,
     /// The brush each tool uses: (set, brush) in the library.
     paint_brush: (usize, usize),
     erase_brush: (usize, usize),
@@ -1112,7 +1114,7 @@ pub(crate) struct State {
     /// Strokes started, to seed each one's randomness.
     strokes: u32,
     /// The small canvas brush previews are drawn on, and the exact device that made it.
-    preview: Option<(Box<Canvas>, Document, menrva_gpu::wgpu::Device)>,
+    preview: Option<(Box<Canvas>, Document, menrva_gpu::DeviceOwner)>,
     /// The library's brushes' shape and grain pictures as its sample strokes draw them: each
     /// brush's own (as the library holds it) beside the twin the strokes drew instead, until the
     /// library closes (see `brushes::preview_twins`).
@@ -1450,7 +1452,9 @@ pub(crate) struct State {
     liquify_kept: Option<liquify_steps::Kept>,
     liquify_set_aside: bool,
     /// The brush studio is open on this (set, brush), and the brush as it opened.
-    studio: Option<((usize, usize), Brush)>,
+    /// Own the snapshot only while a studio is open; even an empty inline
+    /// brush slot costs a brush's worth of space as State moves on the stack.
+    studio: Option<((usize, usize), Box<Brush>)>,
     /// It shows a dual brush's second, not its first.
     studio_second: bool,
     /// The adjustment is painted on (Pencil); cloning, from where, and by how far once it starts.
@@ -1793,11 +1797,26 @@ impl State {
 
     /// Runs the queued canvas work now (without drawing), so the document already reflects an
     /// undo or redo when the call returns.
+    #[cfg_attr(test, track_caller)]
     fn flush(&mut self) {
         // what filter layers run, before they are drawn
         self.give_layer_filters();
         if let (Some(canvas), Some(gpu)) = (self.canvas.as_mut(), self.gpu.as_ref()) {
+            #[cfg(test)]
+            let (before, age) = (canvas.laid_unshown(), self.frame_drawn_at.map(|at| at.elapsed()));
             canvas.render(gpu, &mut self.doc, None);
+            #[cfg(test)]
+            if canvas.laid_unshown() != before
+                && let Some(owner) = self.frame_thread
+                && owner != std::thread::current().id()
+            {
+                eprintln!(
+                    "flush at {} laid {} unshown stamps on {:?}, frame owner {owner:?}, age at entry {age:?}",
+                    std::panic::Location::caller(),
+                    canvas.laid_unshown() - before,
+                    std::thread::current().id(),
+                );
+            }
         }
     }
 
@@ -1827,7 +1846,7 @@ impl State {
 
     fn brush(&self, tool: ToolKind) -> &Brush {
         let (set, index) = self.brush_ref(tool);
-        self.library.get(set).and_then(|s| s.brushes.get(index)).unwrap_or(&self.fallback)
+        self.library.get(set).and_then(|s| s.brushes.get(index)).unwrap_or(self.fallback.as_ref())
     }
 
     /// The brush a stroke of `tool` on `layer` uses, its style, and its diameter at the size
@@ -2531,6 +2550,7 @@ pub(crate) struct Shared {
     /// Fair when it matters: the render thread hands it on to whoever waits.
     state: parking_lot::Mutex<State>,
     pub(crate) wake: parking_lot::Condvar,
+    draw_loops: frame_loop::DrawLoops,
     thread: window_thread::WindowThread,
     /// The screen's refreshes as the app tells them (the iPad's display link), for the frames'
     /// timing.
@@ -2853,7 +2873,10 @@ impl Shared {
             None => {
                 let began = std::time::Instant::now();
                 let guard = self.holder.waiting(|| self.wait_for(at));
-                held::waited(at, began.elapsed(), &self.holder);
+                let elapsed = began.elapsed();
+                held::waited(at, elapsed, &self.holder);
+                #[cfg(test)]
+                held::disk_touch::record(&self.holder, at, began, elapsed, None);
                 guard
             }
         };
@@ -2867,9 +2890,9 @@ impl Shared {
     /// something changes; with a frame begun between each two it waited for as many frames. Never
     /// while a stroke is drawn: its frames wait for nothing (and its input for none of them, put by
     /// for the next: see [`Shared::pen_waits_for_frames`]).
-    pub(crate) fn others_first(&self) {
+    pub(crate) fn others_first(&self, scope: &frame_loop::DrawScope<'_>) {
         let began = std::time::Instant::now();
-        while !self.pen_waits_for_frames() && self.holder.others_due() && began.elapsed() < OTHERS_MOST {
+        while !self.pen_waits_for_frames() && self.holder.others_due(scope) && began.elapsed() < OTHERS_MOST {
             #[cfg(test)]
             self.frames_held_back.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             std::thread::sleep(OTHERS_LOOK);
@@ -2949,7 +2972,10 @@ impl Shared {
                 let began = std::time::Instant::now();
                 let guard = self.state.try_lock_for(wait - held);
                 // (many short ones make a freeze too)
-                held::note_wait(at, began.elapsed(), &self.holder);
+                let elapsed = began.elapsed();
+                held::note_wait(at, elapsed, &self.holder);
+                #[cfg(test)]
+                held::disk_touch::record(&self.holder, at, began, elapsed, Some(guard.is_some()));
                 guard?
             }
         };
@@ -3182,11 +3208,16 @@ impl Shared {
     fn drop_queued_input(&self) {
         if self.input_waiting() {
             use std::sync::atomic::Ordering;
-            *self.queued.lock() = QueuedInput::default();
+            // Retire the flags with this batch. A producer can publish another lift as soon as we unlock.
+            let mut queued = self.queued.lock();
+            let discarded = std::mem::take(&mut *queued);
             self.input_queued.store(false, Ordering::Release);
             self.turn_queued.store(false, Ordering::Release);
-            // (an end that waited among it is no longer waited for)
-            let _ = self.lift.compare_exchange(LIFT_WAITS, LIFT_ENDED, Ordering::AcqRel, Ordering::Acquire);
+            // A lift already taken for processing belongs to that consumer.
+            if discarded.ends() {
+                let _ = self.lift.compare_exchange(LIFT_WAITS, LIFT_ENDED, Ordering::AcqRel, Ordering::Acquire);
+            }
+            drop(queued);
         }
     }
 
@@ -4097,6 +4128,7 @@ impl CanvasSession {
 pub(crate) const DEFAULT_NAME: &str = crate::message!("Untitled Artwork");
 
 impl CanvasSession {
+    #[cfg(test)]
     /// A session on `doc`, with saved pixels for its layers.
     pub(crate) fn with_document(
         doc: Document,
@@ -4175,7 +4207,7 @@ impl CanvasSession {
             library: shelf,
             libraries: brush_libraries::Libraries::default(),
             shipped,
-            fallback: Brush::round_pen(),
+            fallback: Box::new(Brush::round_pen()),
             paint_brush,
             erase_brush,
             smudge_brush,
@@ -4378,6 +4410,7 @@ impl CanvasSession {
             shared: Arc::new(Shared {
                 state: parking_lot::Mutex::new(state),
                 wake: parking_lot::Condvar::new(),
+                draw_loops: frame_loop::DrawLoops::default(),
                 thread: window_thread::WindowThread::default(),
                 refreshes: Arc::new(told_refreshes::ToldRefreshes::default()),
                 projection: Mutex::new(None),
@@ -6189,8 +6222,7 @@ impl CanvasSession {
 
     pub fn clear_layer(&self) {
         self.keep_text_and_fill();
-        self.frames_laid_first();
-        let mut guard = self.shared.lock();
+        let mut guard = self.lock_after_stroke_frames();
         let _ = self.clear_layer_locked(&mut guard);
     }
 
@@ -6265,6 +6297,38 @@ impl CanvasSession {
 }
 
 impl CanvasSession {
+    /// A tool about to flush must check the same owner and work until it takes the canvas.
+    /// The background reader's shorter idle window can expire between two slow frames.
+    /// It also deliberately ignores an open pen's catch-up, which a tool would flush.
+    /// Take queued lifts on every lock, including the one handed straight to the tool.
+    #[track_caller]
+    fn lock_after_stroke_frames(&self) -> parking_lot::MutexGuard<'_, State> {
+        let here = std::thread::current().id();
+        let until = std::time::Instant::now() + FRAMES_LAY_MOST;
+        loop {
+            let st = self.shared.lock();
+            if st.stop
+                || st.frame_thread.is_none_or(|owner| owner == here)
+                || st.gpu.as_ref().is_none_or(menrva_gpu::Gpu::is_lost)
+                || !(st.paced_work_waiting() || st.stamps_for_frames())
+                || std::time::Instant::now() >= until
+            {
+                return st;
+            }
+            // Let an already requested frame go ahead of this poll. The tool still checks
+            // all work on its next lock, regardless of whether the loop took the turn.
+            if st.needs_frame
+                && !st.holding_frames
+                && let Some(owner) = st.frame_thread
+            {
+                self.shared.holder.offer_frame(&self.shared.draw_loops, owner);
+            }
+            drop(st);
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            std::thread::sleep(left.min(std::time::Duration::from_millis(4)));
+        }
+    }
+
     /// Lets the frames, drawn on a thread of their own, lay what they lay a share at a time (a
     /// heavy brush's stroke's end) before what comes next runs the canvas's work, which would lay
     /// it all at once on this thread: that held the app for seconds, and a phone's Vulkan driver

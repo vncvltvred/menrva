@@ -1203,7 +1203,7 @@ impl Interface {
             // Passive badge, within the existing actual button, no overlay hit target.
             let badge =
                 Rect::from_center_size(r.center_bottom() - egui::vec2(0.0, 5.0), egui::vec2(r.width().min(36.0), 10.0));
-            let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("live oil badge")));
+            let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("live oil badge")));
             p.rect_filled(badge, 2.0, Color32::from_rgb(36, 24, 18));
             p.text(
                 badge.center(),
@@ -2722,8 +2722,8 @@ impl Interface {
         let target = sample.at().map_or(HeldTarget::None, |at| self.held_target(ctx, session, at));
         let under = (target == HeldTarget::Gallery).then_some(crate::held_layers::Spring::Gallery);
         let lands = matches!(target, HeldTarget::Rows | HeldTarget::Canvas);
-        let outcome = self.held.as_mut().unwrap().frame(ctx, sample, under, lands);
-        match outcome {
+        let Some(held) = self.held.as_mut() else { return };
+        match held.frame(ctx, sample, under, lands) {
             crate::held_layers::Outcome::Holding => {}
             crate::held_layers::Outcome::Open(_) => self.actions.push(Action::Gallery),
             crate::held_layers::Outcome::Gone => self.held = None,
@@ -4704,7 +4704,7 @@ impl Interface {
             let bars = prior.as_ref().map(|s| s.bars.as_str()).or(self.prefs.bar_layout.as_deref());
             self.floating = crate::floating_panels::Floating::kept(panels, self.prefs.floating);
             self.bars = crate::edit_layout::kept_bars(bars);
-            self.side_bar_shown = prior.map_or(true, |s| s.sidebar);
+            self.side_bar_shown = prior.is_none_or(|s| s.sidebar);
             self.colours.set_workspace_float(self.legacy_colour_float.take().unwrap_or((None, false)));
         }
         self.floating.follow_workspace(&self.prefs.plugins, self.workspaces.selected().native());
@@ -4989,9 +4989,12 @@ impl Interface {
                 "o" => self.actions.push(Action::Open),
                 "=" | "plus" => session.view_gesture(middle.x, middle.y, 0.0, 0.0, menrva_core::KEY_ZOOM, 0.0),
                 "-" => session.view_gesture(middle.x, middle.y, 0.0, 0.0, 1.0 / menrva_core::KEY_ZOOM, 0.0),
-                "0" | ")" if press.shift && !press.alt && !self.model => {
-                    session.turn_view_to(0.0);
-                    ctx.request_repaint();
+                "0" | ")" if press.shift && !press.alt => {
+                    // Both spellings of reset are reserved even where rotation is unavailable.
+                    if !self.model {
+                        session.turn_view_to(0.0);
+                        ctx.request_repaint();
+                    }
                 }
                 "0" => session.settle_to_fit(),
                 _ => {
@@ -8583,10 +8586,7 @@ mod tests {
         let layer = w.session.layers().into_iter().find(|l| l.current).unwrap().id;
         let raw = w.session.copy_layer_contents(layer).unwrap().rgba;
         let pixel = [(expected >> 16) as u8, (expected >> 8) as u8, expected as u8, 255];
-        assert!(
-            raw.as_chunks::<4>().0.iter().any(|p| *p == pixel),
-            "actual opaque exact selected color on painted native layer"
-        );
+        assert!(raw.as_chunks::<4>().0.contains(&pixel), "actual opaque exact selected color on painted native layer");
         assert!(w.session.edits() > initial);
         assert_eq!(w.steps(), (true, false));
         assert!(w.session.undo().is_some());
@@ -9005,6 +9005,35 @@ mod tests {
             w.frame();
             assert!(w.painted() > 0, "it filled");
             assert_eq!(w.ui.drop.filling(), held);
+        }
+    }
+
+    #[test]
+    fn reset_rotation_never_falls_through_to_fit_on_models() {
+        let ctx = egui::Context::default();
+        let mut ui = Interface::with_prefs(Default::default());
+        let session = CanvasSession::new(400, 300);
+        session.set_display_scale(1.0);
+        session.show_in(800, 600);
+        session.view_gesture(400., 300., 47., -31., 1.5, 0.4);
+        let press = |ui: &mut Interface, key: &str, shift| {
+            let combo = KeyCombo { key: key.into(), command: true, shift, alt: false };
+            assert!(ui.press(&ctx, &session, &session.info(), &combo));
+        };
+        // Use the desktop model gate with a nontrivial 2D view so a stray fit is observable.
+        ui.model = true;
+        for key in ["0", ")"] {
+            press(&mut ui, key, true);
+            assert!((session.view_turn() - 0.4).abs() < 1e-5);
+        }
+        press(&mut ui, "0", false);
+        assert!(session.view_turn().abs() < 1e-5);
+        ui.model = false;
+        for key in ["0", ")"] {
+            session.view_gesture(400., 300., 0., 0., 1., 0.1);
+            assert!(session.view_turn().abs() > 0.05);
+            press(&mut ui, key, true);
+            assert!(session.view_turn().abs() < 1e-5);
         }
     }
 }

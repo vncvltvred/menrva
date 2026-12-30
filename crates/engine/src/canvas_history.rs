@@ -94,6 +94,10 @@ impl Pixels {
         let tiles = columns.checked_mul((height as usize).div_ceil(tile))?;
         let data = miniz_oxide::inflate::decompress_to_vec_with_limit(packed, tiles.checked_add(len)?).ok()?;
         let (classes, mut stored) = data.split_at_checked(tiles)?;
+        // Only an explicit CLEAR tile may silently keep the zero-filled rows.
+        if classes.iter().any(|&class| !matches!(class, STORED | CLEAR | AS_IT_IS)) {
+            return None;
+        }
         let mut rows = vec![0; len];
         for [x, y, w, h] in rects(classes, STORED, columns, head.tile, (width, height)) {
             let (from, wide) = (x as usize * 4, w as usize * 4);
@@ -557,6 +561,22 @@ mod tests {
         let region = small.pack().region(w as u32, h as u32).unwrap();
         assert!(region.as_it_is.len() <= RECTS_MOST, "{}", region.as_it_is.len());
         assert!(put_back(&small, &now, w, h) == before);
+    }
+
+    #[test]
+    fn an_unknown_history_tile_is_not_clear_paint() {
+        // A partial tile at the right edge beside a stored tile.
+        let mut pixels = [0; 9 * 4];
+        pixels[..4].copy_from_slice(&[1, 2, 3, 4]);
+        let mut small = Small::of(&pixels, 9, None).unwrap();
+        assert_eq!(small.classes, [STORED, CLEAR]);
+        assert_eq!(small.pack().unpack(pixels.len()).unwrap(), pixels);
+        for unknown in [3, 255] {
+            small.classes[1] = unknown;
+            let packed = small.pack();
+            assert!(packed.region(9, 1).is_none());
+            assert!(packed.unpack(pixels.len()).is_none());
+        }
     }
 
     #[test]

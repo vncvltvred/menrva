@@ -641,10 +641,12 @@ impl CanvasInfo {
                 ui.label(format!("{}: {} → {}",tr("Actual sample encodings"),proof.source_encoding,proof.target_encoding));
                 if let Some(matrix)=proof.matrix{
                     ui.label(tr("Known built-in linear RGB cube, common D65 white. Raw channels before clipping:"));
-                    for (i,ch) in ["R","G","B"].into_iter().enumerate(){
-                        let state=if matrix.below[i]{"below zero"}else if matrix.above[i]{"above one"}else{"inside tolerance"};
+                    let values=matrix.target_linear.into_iter().zip(matrix.margin);
+                    let flags=matrix.below.into_iter().zip(matrix.above);
+                    for ((ch,(value,margin)),(below,above)) in ["R","G","B"].into_iter().zip(values).zip(flags){
+                        let state=if below{"below zero"}else if above{"above one"}else{"inside tolerance"};
                         ui.label(format!("{ch} {:+.7}  {} {:+.7} ({state})",
-                            matrix.target_linear[i],tr("signed margin"),matrix.margin[i]));
+                            value,tr("signed margin"),margin));
                     }
                     ui.label(format!("{}: {}",tr("Known encoding boundary"),if matrix.outside(){"outside"}else{"inside tolerance"}));
                     ui.label(format!("{}: {:.1e}",tr("Float round-off tolerance"),matrix.epsilon));

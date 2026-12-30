@@ -112,9 +112,7 @@ impl WetMaterialPanel {
                 .selected_text(FAMILIES.get(family).map_or("",|f|f.name)).show_ui(ui,|ui|{
                     for (i,f) in FAMILIES.iter().enumerate(){ui.selectable_value(&mut family,i,f.name);}
                 });
-            if family!=prior{
-                if let Some(first)=PRESETS.iter().find(|p|p.family==family){self.study_id=first.id;}
-            }
+            if family!=prior && let Some(first)=PRESETS.iter().find(|p|p.family==family){self.study_id=first.id;}
             let label=|p:&oil_studio::OilPreset|format!("{} · {}",p.key(),p.name);
             ComboBox::from_id_salt("wet oil study id")
                 .selected_text(oil_studio::preset(self.study_id).map_or_else(String::new,label))
@@ -621,5 +619,8 @@ fn control(ui: &mut Ui, n: &mut u16, label: &str) {
 
 fn slot_label(p: WetPigment, palette: Option<&Palette>) -> String {
     let slot = WetPigment::ALL.iter().position(|&v| v == p).unwrap_or(0);
-    palette.map(|v| format!("{} · {}", slot + 1, v.slots()[slot].name())).unwrap_or_else(|| p.label().into())
+    palette
+        .and_then(|v| v.slots().get(slot))
+        .map(|s| format!("{} · {}", slot + 1, s.name()))
+        .unwrap_or_else(|| p.label().into())
 }

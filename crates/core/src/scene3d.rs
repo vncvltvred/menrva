@@ -221,7 +221,9 @@ fn tint_obj_diffuse(picture: &mut image::RgbaImage, tint: [f32; 3]) {
         let a = px.0[3];
         for (c, table) in px.0[..3].iter_mut().zip(&tables) {
             *c = match table {
-                Some(table) => (table[*c as usize] * f32::from(a)).round().clamp(0.0, f32::from(a)) as u8,
+                Some(table) => (table.get(usize::from(*c)).copied().unwrap_or(0.0) * f32::from(a))
+                    .round()
+                    .clamp(0.0, f32::from(a)) as u8,
                 None => ((u16::from(*c) * u16::from(a) + 127) / 255) as u8,
             };
         }
@@ -271,10 +273,8 @@ impl ModelEnvironmentCompass {
         // but finite linear-light samples without overflowing the ratios.
         let relative_y =
             linear_rgb.map(|[r, g, b]| 0.2126 * f64::from(r) + 0.7152 * f64::from(g) + 0.0722 * f64::from(b));
-        let opposite_contrast = std::array::from_fn(|i| {
-            let (a, b) = (relative_y[2 * i], relative_y[2 * i + 1]);
-            (a + b > 0.0).then(|| (a - b) / (a + b))
-        });
+        let [xp, xn, yp, yn, zp, zn] = relative_y;
+        let opposite_contrast = [[xp, xn], [yp, yn], [zp, zn]].map(|[a, b]| (a + b > 0.0).then(|| (a - b) / (a + b)));
         let min = relative_y.iter().copied().fold(f64::INFINITY, f64::min);
         let max = relative_y.iter().copied().fold(0.0, f64::max);
         let six_plane_fill_ratio = (max > 0.0).then(|| min / max);
@@ -1075,7 +1075,7 @@ struct AlbedoUpdate {
 impl PendingAlbedoFrame {
     fn update(&self, part: usize) -> Option<AlbedoUpdate> {
         let i = self.updates.binary_search_by_key(&part, |u| u.part).ok()?;
-        Some(self.updates[i])
+        self.updates.get(i).copied()
     }
 
     fn binding(&self, part: usize) -> Option<ModelCompositeBinding> {
@@ -1345,8 +1345,8 @@ fn carry_material_preview(
     let Some(paint) = scene.material_paint else { return S::Done };
     if paint
         .iter()
-        .enumerate()
-        .any(|(k, p)| linked_material_source(scene.material_sources[k].as_ref(), p.source).is_none())
+        .zip(&scene.material_sources)
+        .any(|(p, source)| linked_material_source(source.as_ref(), p.source).is_none())
     {
         return S::LostOwner;
     }
@@ -1413,7 +1413,7 @@ fn carry_material_preview(
     };
     while preview.next < 2 {
         let k = preview.next;
-        let Some(set) = channels[k].as_mut() else {
+        let Some(set) = channels.get_mut(k).and_then(Option::as_mut) else {
             preview.next += 1;
             continue;
         };
@@ -1452,7 +1452,7 @@ fn carry_material_preview(
                 }
             }
         }
-        let material = paint[k];
+        let Some(&material) = paint.get(k) else { return S::LostOwner };
         let Some(source) =
             linked_material_source(scene.material_sources.get(k).and_then(Option::as_ref), material.source)
         else {
@@ -1530,8 +1530,8 @@ fn carry_material_preview(
 /// role needs no extra texture. Neither output is resampled or copied.
 fn prove_final_materials(gpu: &Gpu, scene: &mut Scene, color: &Canvas, layer: LayerId) -> Option<Option<SharedStroke>> {
     let Some(paint) = scene.material_paint else { return Some(None) };
-    for (k, p) in paint.iter().enumerate() {
-        linked_material_source(scene.material_sources[k].as_ref(), p.source)?;
+    for (p, source) in paint.iter().zip(&scene.material_sources) {
+        linked_material_source(source.as_ref(), p.source)?;
     }
     let part = scene.current;
     if scene.channel != 0 || !color.has_stroke() {
@@ -2188,8 +2188,13 @@ impl Scene {
             log::warn!("model albedo levels were not proved: {e}");
         }
         for AlbedoUpdate { part, binding, .. } in updates {
-            Arc::make_mut(&mut self.composites_shown)[part][0] = proved.then_some(binding);
-            self.albedo_uncertain[part] = !proved;
+            let Some(row) = Arc::make_mut(&mut self.composites_shown).get_mut(part) else { continue };
+            let Some(uncertain) = self.albedo_uncertain.get_mut(part) else {
+                row[0] = None;
+                continue;
+            };
+            row[0] = proved.then_some(binding);
+            *uncertain = !proved;
         }
     }
 
@@ -2742,7 +2747,7 @@ impl CanvasSession {
             {
                 let uploaded = scene.surface_uploaded.get(part);
                 for (k, map) in maps.iter().enumerate() {
-                    match (map, uploaded.and_then(|pair| pair[k].as_ref())) {
+                    match (map, uploaded.and_then(|pair| pair.get(k)).and_then(Option::as_ref)) {
                         (None, None) => {}
                         (Some(raw), Some(receipt)) if Arc::as_ptr(raw) == receipt.as_ptr() => {}
                         _ => return None,
@@ -3475,7 +3480,8 @@ impl CanvasSession {
                 return false;
             };
             // Copy on write only if a prior panel snapshot still owns these revisions.
-            Arc::make_mut(&mut scene.surface_revisions)[set] = next;
+            let Some(revision) = Arc::make_mut(&mut scene.surface_revisions).get_mut(set) else { return false };
+            *revision = next;
             *slot = Some(Arc::new(rgba));
             scene.surface_shown = false;
             // The map is not an undo step, but replacing it is an artwork edit.
@@ -4356,7 +4362,14 @@ impl State {
                         } else {
                             scene.sets.get(part).and_then(Option::as_ref).map(|set| &set.doc)
                         };
-                        (scene.channels.get_mut(part).and_then(|pair| pair[channel - 1].as_mut()), shared)
+                        (
+                            scene
+                                .channels
+                                .get_mut(part)
+                                .and_then(|pair| pair.get_mut(channel - 1))
+                                .and_then(Option::as_mut),
+                            shared,
+                        )
                     };
                     match set {
                         Some(set) => Some(waiting_picture(gpu, set, &stroke, shared).map_err(failed)?),
@@ -4382,7 +4395,7 @@ impl State {
         if !scene.albedo_part_proved(part) {
             return false;
         }
-        (0..3).all(|channel| {
+        bindings.iter().enumerate().all(|(channel, binding)| {
             let canvas = if part == scene.current && channel == scene.channel {
                 self.canvas.as_deref()
             } else if channel == 0 {
@@ -4391,10 +4404,11 @@ impl State {
                 scene
                     .channels
                     .get(part)
-                    .and_then(|pair| pair[channel - 1].as_ref())
+                    .and_then(|pair| pair.get(channel - 1))
+                    .and_then(Option::as_ref)
                     .and_then(|set| set.canvas.as_deref())
             };
-            canvas.map(ModelRenderedComposite::of) == bindings[channel].map(|b| b.source)
+            canvas.map(ModelRenderedComposite::of) == binding.map(|b| b.source)
         })
     }
 
@@ -4419,7 +4433,7 @@ impl State {
             let set = if channel == 0 {
                 scene.sets.get(part).and_then(Option::as_ref)
             } else {
-                scene.channels.get(part).and_then(|pair| pair[channel - 1].as_ref())
+                scene.channels.get(part).and_then(|pair| pair.get(channel - 1)).and_then(Option::as_ref)
             };
             let Some(set) = set else { return Source::Missing };
             (&set.doc, set.canvas.as_deref())
@@ -4457,7 +4471,7 @@ impl State {
         let set = if channel == 0 {
             scene.sets.get_mut(part)?.as_mut()?
         } else {
-            scene.channels.get_mut(part)?[channel - 1].as_mut()?
+            scene.channels.get_mut(part)?.get_mut(channel - 1)?.as_mut()?
         };
         if set.doc.layer(id).is_none_or(|l| l.kind == LayerKind::Group) {
             return None;
@@ -6350,10 +6364,9 @@ impl State {
                     *step = made(target, &mut set.doc);
                     if k == 0
                         && let Some(shared) = restore.as_ref()
+                        && !target.draw_strokes_in(gpu, shared)
                     {
-                        if !target.draw_strokes_in(gpu, shared) {
-                            log::warn!("final material target still has queued work");
-                        }
+                        log::warn!("final material target still has queued work");
                     }
                 } else {
                     target.render(gpu, &mut set.doc, None);
@@ -6571,7 +6584,10 @@ impl State {
                     let key = ModelCompositeBinding::of(c, i == scene.current);
                     match pending.binding(i) {
                         Some(queued) => queued != key,
-                        None => scene.albedo_uncertain[i] || scene.composites_shown[i][0] != Some(key),
+                        None => {
+                            scene.albedo_uncertain.get(i).copied().unwrap_or(true)
+                                || scene.composites_shown.get(i).is_none_or(|row| row[0] != Some(key))
+                        }
                     }
                 })
             })
@@ -6587,8 +6603,12 @@ impl State {
                 };
                 let Some(c) = canvas else { continue };
                 let key = ModelCompositeBinding::of(c, i == scene.current);
-                let filtered = scene.composites_shown[i][0];
-                let uncertain = scene.albedo_uncertain[i];
+                let (Some(filtered), Some(uncertain_slot)) =
+                    (scene.composites_shown.get(i).map(|row| row[0]), scene.albedo_uncertain.get_mut(i))
+                else {
+                    continue;
+                };
+                let uncertain = *uncertain_slot;
                 if filtered == Some(key) && !uncertain {
                     continue;
                 }
@@ -6603,7 +6623,7 @@ impl State {
                     scene.albedo_frame_work.2 += 1;
                 }
                 view.set_albedo_filtered(gpu, &mut encoder, i, c.composite_view(), changed.as_deref());
-                scene.albedo_uncertain[i] = true;
+                *uncertain_slot = true;
                 albedo_updates.push(AlbedoUpdate { part: i, binding: key, retains_prefix: changed.is_some() });
             }
         }
@@ -6622,9 +6642,13 @@ impl State {
                         .and_then(|s| s.canvas.as_deref())
                 };
                 let key = canvas.map(|c| ModelCompositeBinding::of(c, session_own));
-                if scene.composites_shown[part][k] != key {
+                if scene.composites_shown.get(part).and_then(|row| row.get(k)).is_some_and(|old| *old != key) {
                     view.set_channel_view(gpu, part, k, canvas.map(Canvas::composite_view));
-                    Arc::make_mut(&mut scene.composites_shown)[part][k] = key;
+                    if let Some(slot) =
+                        Arc::make_mut(&mut scene.composites_shown).get_mut(part).and_then(|row| row.get_mut(k))
+                    {
+                        *slot = key;
+                    }
                 }
             }
         }
@@ -6659,7 +6683,7 @@ impl State {
         // One unresolved batch requests another nonblocking frame. A
         // sustained refusal cannot keep an otherwise idle window spinning.
         self.needs_frame |= scene.pending_albedo.is_some() && scene.albedo_failures < 2;
-        let view = scene.view.as_mut().unwrap();
+        let Some(view) = scene.view.as_mut() else { return };
         // frosted panels over the model: it drawn again, small, and blurred under each
         let glass = !self.backdrops.is_empty() || !self.backdrop_windows.is_empty();
         if let Some(canvas) = self.canvas.as_mut().filter(|_| glass) {
@@ -6703,10 +6727,10 @@ fn prepare_material_strokes(
     let amounts = [brush.setting("roughness_amount"), brush.setting("metallic_amount")].map(|v| v.clamp(0.0, 1.0));
     let scales = [brush.setting("roughness_scale"), brush.setting("metallic_scale")];
     let follows_camera = brush.setting("grain_follows_camera") >= 0.5;
-    let mut paint = std::array::from_fn::<_, 2, _>(|k| MaterialPaint {
+    let mut paint = [(amounts[0], scales[0]), (amounts[1], scales[1])].map(|(amount, scale)| MaterialPaint {
         owner: None,
-        amount: amounts[k],
-        tile: (scales[k] * MAX_GRAIN_SCALE).max(4.0),
+        amount,
+        tile: (scale * MAX_GRAIN_SCALE).max(4.0),
         source: None,
         follows_camera,
     });
@@ -6717,9 +6741,12 @@ fn prepare_material_strokes(
     }
     let Some(channels) = scene.channels.get_mut(part) else { return false };
     let into_base = layer == base_layer() && structure.layer(layer).is_some();
-    let wanted = std::array::from_fn::<_, 2, _>(|k| {
-        channels[k].is_some()
-            || !(into_base && keys[k].is_none() && style.tool == StrokeTool::Paint && same_texel(amounts[k], values[k]))
+    let wanted = [
+        (channels[0].is_some(), keys[0], amounts[0], values[0]),
+        (channels[1].is_some(), keys[1], amounts[1], values[1]),
+    ]
+    .map(|(exists, key, amount, value)| {
+        exists || !(into_base && key.is_none() && style.tool == StrokeTool::Paint && same_texel(amount, value))
     });
     if !wanted.iter().any(|v| *v) {
         scene.material_paint = Some(paint);
@@ -6734,10 +6761,19 @@ fn prepare_material_strokes(
     let mut staged_sources: [Option<ModelMaterialSource>; 2] = [None, None];
     let mut serial = scene.material_source_serial;
     for k in 0..2 {
-        let Some(key) = keys[k].filter(|_| wanted[k]) else { continue };
-        let source = sources[k];
-        if let Some(cached) = scene.material_sources[k].as_ref().filter(|s| s.matches(source, key)) {
-            paint[k].source = Some(cached.receipt);
+        let (Some(&needed), Some(&source), Some(&key), Some(material), Some(staged_source), Some(cached)) = (
+            wanted.get(k),
+            sources.get(k),
+            keys.get(k),
+            paint.get_mut(k),
+            staged_sources.get_mut(k),
+            scene.material_sources.get(k),
+        ) else {
+            return false;
+        };
+        let Some(key) = key.filter(|_| needed) else { continue };
+        if let Some(cached) = cached.as_ref().filter(|s| s.matches(source, key)) {
+            material.source = Some(cached.receipt);
             continue;
         }
         let Some(next) = serial.checked_add(1) else { return false };
@@ -6770,8 +6806,8 @@ fn prepare_material_strokes(
         };
         serial = next;
         let receipt = MaterialSourceReceipt { key, serial };
-        paint[k].source = Some(receipt);
-        staged_sources[k] = Some(ModelMaterialSource { receipt, owner, view });
+        material.source = Some(receipt);
+        *staged_source = Some(ModelMaterialSource { receipt, owner, view });
     }
     let shared = match &scene.strokes[1] {
         Some(stroke) => stroke.clone(),
@@ -6785,17 +6821,22 @@ fn prepare_material_strokes(
     };
     let mut staged: [Option<TextureSet>; 2] = [None, None];
     for k in 0..2 {
-        if !wanted[k] {
+        let (Some(&needed), Some(channel), Some(material), Some(&value), Some(candidate)) =
+            (wanted.get(k), channels.get_mut(k), paint.get_mut(k), values.get(k), staged.get_mut(k))
+        else {
+            return false;
+        };
+        if !needed {
             continue;
         }
-        if let Some(set) = channels[k].as_mut() {
+        if let Some(set) = channel.as_mut() {
             let Some(c) = set.canvas.as_mut() else { return false };
             if !c.draw_strokes_in(gpu, &shared) || !c.admits_drawn_stroke_begin(layer, Some(&shared)) {
                 return false;
             }
-            paint[k].owner = Some(c.id());
+            material.owner = Some(c.id());
         } else {
-            let mut set = TextureSet::filled(side, structure, opaque([values[k]; 3]));
+            let mut set = TextureSet::filled(side, structure, opaque([value; 3]));
             #[cfg(test)]
             if scene.refuse_material_begin == Some(k) {
                 gpu.refuse_canvases(true);
@@ -6803,14 +6844,14 @@ fn prepare_material_strokes(
             // This is a new local default candidate, not the ordinary
             // persisted-layer loader. Prove its actual base before it
             // can become an admitted role.
-            let made = Canvas::for_drawn_strokes(gpu, &set.doc, &shared);
+            let made = gpu.checked(|| Canvas::for_drawn_strokes(gpu, &set.doc, &shared));
             #[cfg(test)]
             if scene.refuse_material_begin == Some(k) {
                 gpu.refuse_canvases(false);
             }
             let mut c = match made {
-                Ok(c) => Box::new(c),
-                Err(e) => {
+                Ok(Ok(c)) => Box::new(c),
+                Ok(Err(e)) | Err(e) => {
                     log::warn!("opening linked material role {k}: {e}");
                     return false;
                 }
@@ -6840,8 +6881,8 @@ fn prepare_material_strokes(
             if !c.admits_drawn_stroke_begin(layer, Some(&shared)) {
                 return false;
             }
-            paint[k].owner = Some(c.id());
-            staged[k] = Some(set);
+            material.owner = Some(c.id());
+            *candidate = Some(set);
         }
     }
     // All required actual owners are now admitted, including the second
@@ -6849,23 +6890,23 @@ fn prepare_material_strokes(
     // a member of the model. No subsequent allocation refusal can leave
     // the first material stroke open by itself.
     scene.material_source_serial = serial;
-    for (k, candidate) in staged_sources.into_iter().enumerate() {
+    for (slot, candidate) in scene.material_sources.iter_mut().zip(staged_sources) {
         if let Some(source) = candidate {
-            scene.material_sources[k] = Some(source);
+            *slot = Some(source);
         }
     }
     scene.strokes[1] = Some(shared);
-    for (k, candidate) in staged.into_iter().enumerate() {
+    for (slot, candidate) in channels.iter_mut().zip(staged) {
         if let Some(set) = candidate {
-            channels[k] = Some(set);
+            *slot = Some(set);
         }
     }
-    for k in 0..2 {
-        let Some(set) = channels[k].as_mut() else { continue };
+    for (slot, amount) in channels.iter_mut().zip(amounts) {
+        let Some(set) = slot.as_mut() else { continue };
         follow_layers(set, structure, None);
         let Some(c) = set.canvas.as_mut() else { return false };
         let plain =
-            StrokeStyle { color: [amounts[k]; 3], blend: 0, burnt_edges: 0.0, grain: None, wet_pull: None, ..style };
+            StrokeStyle { color: [amount; 3], blend: 0, burnt_edges: 0.0, grain: None, wet_pull: None, ..style };
         c.begin_drawn_stroke(layer, plain);
     }
     scene.material_paint = Some(paint);
@@ -7260,7 +7301,9 @@ fn usable_model_camera(orbit: &Orbit, size: (u32, u32)) -> bool {
     }
     // The same length and cross-product admission as the renderer's look-at,
     // without substituting the fallback direction for a collapsed camera.
-    let forward = std::array::from_fn::<_, 3, _>(|k| orbit.target[k] - eye[k]);
+    let [tx, ty, tz] = orbit.target;
+    let [ex, ey, ez] = eye;
+    let forward = [tx - ex, ty - ey, tz - ez];
     let length = forward.iter().map(|v| v * v).sum::<f32>().sqrt();
     if !(length > 1e-12 && length.is_finite()) {
         return false;
@@ -7440,6 +7483,56 @@ pub fn model_warning_name(warning: ModelWarning) -> String {
     .to_owned()
 }
 
+// A fixture may wait for already issued receipts, but must not sample an old
+// complete Color checkpoint while input still waits on the screen canvas.
+#[cfg(test)]
+fn settle_model_preview_for_test(s: &CanvasSession, gpu: &Gpu, advance: Option<(u64, u64)>) {
+    let mut owner = None;
+    for _ in 0..12 {
+        gpu.wait().unwrap();
+        let mut guard = s.shared.lock();
+        assert!(!s.shared.input_waiting());
+        let st = &mut *guard;
+        let scene = st.scene.as_mut().unwrap();
+        assert!(scene.stroking && !scene.ending);
+        let canvas = st.canvas.as_deref().unwrap();
+        let screen = &scene.screen.as_ref().unwrap().1;
+        assert!(canvas.has_stroke() && screen.has_stroke());
+        let source = (st.strokes, canvas.id(), screen.id(), scene.current, scene.channel, st.doc.current());
+        assert_eq!(*owner.get_or_insert(source), source, "fixture stroke owner must not change");
+        let advanced = advance.is_none_or(|(id, before)| {
+            assert_eq!(screen.id(), id);
+            screen.composites() > before
+        });
+        if advanced
+            && !screen.stroke_stamps_queued()
+            && !screen.wants_frame()
+            && !screen.lays_over_frames()
+            && screen.waiting_to_composite().is_empty()
+            && scene.carried_at == Some(screen.composites())
+            && scene.pending_color.is_none()
+            && scene.material_preview.is_none()
+            && !scene.color_recovering
+            && scene.view.as_mut().unwrap().carried_matches_landing(scene.current, st.window_size)
+        {
+            return;
+        }
+        if scene.material_preview.is_some() {
+            // Claim only the outstanding real role(s). A normal extra carry
+            // can immediately enqueue a redundant whole-reference projection.
+            assert!(!matches!(
+                carry_material_preview(gpu, scene, canvas, st.doc.current(), st.window_size, None),
+                MaterialPreviewStatus::LostOwner
+            ));
+        } else {
+            // Includes the screen's actual queued stamps and a pending Color
+            // producer. In particular, completing an old role isn't enough.
+            st.carry_stroke();
+        }
+    }
+    panic!("native model preview did not prove the current completed screen");
+}
+
 #[cfg(test)]
 #[path = "scene3d_smooth_tests.rs"]
 mod smooth_tests;
@@ -7450,6 +7543,61 @@ mod tests {
 
     use super::ModelFile;
     use crate::{CanvasSession, PenSample, PointerKind};
+
+    // A successful unnamed model step can return None from undo/redo.
+    // Witness the exact committed stack movement instead of requiring a name.
+    fn assert_model_history_move(s: &CanvasSession, undo: bool, linked: bool) {
+        type History = (u64, (usize, usize, u64), [Option<u64>; 2], [Option<String>; 2]);
+        let from = usize::from(!undo);
+        let to = 1 - from;
+        let capture = |c: &menrva_gpu::Canvas| -> History {
+            let counts = c.history_at();
+            assert_eq!(c.undo_steps(), counts.0);
+            assert_eq!(c.steps_made(), counts.2);
+            (c.id(), counts, [c.undo_step(), c.redo_step()], [c.undo_name(), c.redo_name()])
+        };
+        let read = || {
+            let st = s.shared.state.lock();
+            let scene = st.scene.as_ref().unwrap();
+            let active = capture(st.canvas.as_deref().unwrap());
+            let roles = linked.then(|| {
+                assert_eq!(scene.channel, 0);
+                scene.channels[scene.current]
+                    .each_ref()
+                    .map(|set| capture(set.as_ref().unwrap().canvas.as_deref().unwrap()))
+            });
+            ((scene.current, scene.channel), active, roles)
+        };
+        let before = read();
+        if let Some(roles) = &before.2 {
+            let st = s.shared.state.lock();
+            let scene = st.scene.as_ref().unwrap();
+            let receipt = |owner: &History| super::JointChannelStep { canvas: owner.0, made: owner.2[from].unwrap() };
+            let color = receipt(&before.1);
+            let joint = scene.joint_steps[&scene.current].iter().find(|j| j.steps[0] == Some(color)).unwrap();
+            assert_eq!(joint.steps, [Some(color), Some(receipt(&roles[0])), Some(receipt(&roles[1]))]);
+        }
+        let named = if undo { s.undo() } else { s.redo() };
+        let after = read();
+        assert_eq!(after.0, before.0);
+        let moved = |before: &History, after: &History| {
+            let made = before.2[from].unwrap();
+            assert_eq!(after.0, before.0);
+            let (u, r, n) = before.1;
+            assert_eq!(after.1, if undo { (u - 1, r + 1, n) } else { (u + 1, r - 1, n) });
+            assert_eq!(after.2[to], Some(made));
+            assert_ne!(after.2[from], Some(made));
+            assert_eq!(after.3[to], before.3[from]);
+        };
+        moved(&before.1, &after.1);
+        assert_eq!(named, before.1.3[from]);
+        if let Some(roles) = before.2 {
+            let after_roles = after.2.unwrap();
+            for (before, after) in roles.iter().zip(&after_roles) {
+                moved(before, after);
+            }
+        }
+    }
 
     /// A cube whose every face covers the whole texture.
     const CUBE: &str = "v -1 -1 -1\nv 1 -1 -1\nv 1 1 -1\nv -1 1 -1\nv -1 -1 1\nv 1 -1 1\nv 1 1 1\nv -1 1 1\n\
@@ -8094,6 +8242,7 @@ mod tests {
             return eprintln!("SKIPPED NATIVE MODEL SMUDGE BASELINE");
         }
         frame(&s, 200);
+        let initial = texels(&s);
         s.set_color(1.0, 0.0, 0.0);
         pen_across(&s, 55.0, 80.0, 100.0, 0.0);
         let warm = {
@@ -8111,10 +8260,11 @@ mod tests {
             assert_eq!(screen.read_layer(gpu, doc.current()).unwrap(), pixels);
             pixels
         };
-        assert!(warm.chunks_exact(4).any(|p| p[0] > 200 && p[2] < 100));
+        assert!(warm.as_chunks::<4>().0.iter().any(|p| p[0] > 200 && p[2] < 100));
         // Replace the actual texture set's artwork, not the scratch
         // layer in the screen canvas, with a blue band.
-        assert!(s.undo().is_some());
+        assert_model_history_move(&s, true, false);
+        assert_eq!(texels(&s), initial);
         s.set_color(0.0, 0.0, 1.0);
         pen_across(&s, 55.0, 80.0, 100.0, 500.0);
         let blue = texels(&s);
@@ -8156,7 +8306,7 @@ mod tests {
             menrva_gpu::read_texture(gpu, &image, 200, 200).unwrap()
         };
         assert_ne!(expected_blue, warm);
-        assert!(expected_blue.chunks_exact(4).any(|p| p[2] > 200 && p[0] < 100));
+        assert!(expected_blue.as_chunks::<4>().0.iter().any(|p| p[2] > 200 && p[0] < 100));
         assert_eq!(screen_pixels(), warm);
         s.shared.lock().tool = crate::ToolKind::Smudge;
         let history = || {
@@ -8206,9 +8356,9 @@ mod tests {
         assert_eq!(ended.3, before.3 + 1);
         assert_eq!(ended.4, before.4.wrapping_add(1));
         assert_eq!(ended.5, before.5.saturating_add(1));
-        assert!(s.undo().is_some());
+        assert_model_history_move(&s, true, false);
         assert_eq!(texels(&s), blue);
-        assert!(s.redo().is_some());
+        assert_model_history_move(&s, false, false);
         assert_eq!(texels(&s), after);
     }
 
@@ -8788,20 +8938,38 @@ mod tests {
             let c = st.canvas.as_ref().unwrap();
             (c.id(), c.steps_made(), c.steps_ahead(), c.undo_step(), c.redo_step())
         };
+        let finish_history = || {
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let gpu = st.gpu.as_ref().unwrap().clone();
+            st.canvas.as_mut().unwrap().render_finished(&gpu, &mut st.doc);
+        };
+        let before_colour = history();
         assert!(s.change_profile(Profile::DisplayP3.name().to_owned()));
+        finish_history();
         let colour_history = history();
+        assert_eq!(
+            colour_history,
+            (before_colour.0, before_colour.1 + 1, (before_colour.2.0 + 1, 0), Some(before_colour.1 + 1), None)
+        );
         s.set_model_channel(1);
         assert_eq!(s.profile(), Profile::Srgb.name());
+        let before_rough = history();
         assert!(s.change_profile(Profile::SrgbV4Appearance.name().to_owned()));
+        finish_history();
         let rough_history = history();
+        assert_eq!(
+            rough_history,
+            (before_rough.0, before_rough.1 + 1, (before_rough.2.0 + 1, 0), Some(before_rough.1 + 1), None)
+        );
         s.set_model_channel(2);
         assert_eq!(s.profile(), Profile::Srgb.name());
         let metal_history = history();
         // Same asymmetric opaque numeric sample into all roles, without a
         // color-space conversion or implicit gray rewrite of layer contents.
         let raw = [230u8, 40, 91, 255].repeat(64 * 64);
-        for k in 0..3 {
-            expected[0][k] = raw.clone();
+        for (k, expected) in expected[0].iter_mut().enumerate() {
+            *expected = raw.clone();
             assert!(s.set_model_texture(0, k as u32, raw.clone()));
         }
         frame(&s, 200);
@@ -8943,7 +9111,7 @@ mod tests {
         };
         let different = |a: &[u8], b: &[u8]| {
             assert_eq!(a.len(), b.len());
-            a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(a, b)| a != b).count()
+            a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0.iter()).filter(|(a, b)| a != b).count()
         };
         let same = |actual: &[u8], want: &[u8]| assert_eq!(different(actual, want), 0, "saved thumbnail differs");
         let full = capture();
@@ -9055,7 +9223,7 @@ mod tests {
         frame(&s, 200);
         let b_rows = rows(&s);
         let b_raw = raw(&s, menrva_engine::document::LayerId(b));
-        assert!(b_raw.chunks_exact(4).any(|p| p[3] > 0));
+        assert!(b_raw.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
         s.choose_texture_set(0);
         let a_rows = rows(&s);
         let owner = start(&s);
@@ -9162,7 +9330,7 @@ mod tests {
                 .as_mut()
                 .unwrap()
                 .begin_drawn_stroke(layer, menrva_gpu::StrokeStyle::new(menrva_gpu::StrokeTool::Paint, [0.0; 3], 1.0));
-            assert!(!old.current(&st));
+            assert!(!old.current(st));
         }
         let kept = rows(&exact);
         exact.model_picture_end(true);
@@ -9175,7 +9343,7 @@ mod tests {
         let owner = start(&keep);
         keep.model_picture_end(true);
         assert!(keep.model_picture_box().is_none());
-        assert!(raw(&keep, owner.layer).chunks_exact(4).any(|p| p[3] > 0));
+        assert!(raw(&keep, owner.layer).as_chunks::<4>().0.iter().any(|p| p[3] > 0));
         assert_eq!(gpu.errors(), 0);
     }
 
@@ -9274,9 +9442,9 @@ mod tests {
         let committed = history(&s);
         assert_eq!(committed.0, before.0 + 1);
         assert_eq!(committed.3, before.3 + 1);
-        assert!(s.undo().is_some());
+        assert_model_history_move(&s, true, false);
         assert_eq!(raw(&s), initial);
-        assert!(s.redo().is_some());
+        assert_model_history_move(&s, false, false);
         assert_eq!(raw(&s), expected);
 
         // A pending old pose may finish after a newer request. Only the
@@ -9559,10 +9727,10 @@ mod tests {
             frame_now();
             let committed = composite();
             assert_ne!(committed, base);
-            assert!(s.undo().is_some());
+            assert_model_history_move(&s, true, false);
             frame_now();
             assert_eq!(composite(), base);
-            assert!(s.redo().is_some());
+            assert_model_history_move(&s, false, false);
             frame_now();
             assert_eq!(composite(), committed);
             if let Some((old_projected, old_committed)) = &previous {
@@ -11371,9 +11539,16 @@ mod tests {
 
     #[test]
     fn native_refused_color_checkpoint_retries_unchanged_and_disjoint_accumulated_paint() {
+        let require_software = std::env::var_os("PROCRAFT_REQUIRE_SOFTWARE_VULKAN").is_some();
         let Ok(gpu) = Gpu::headless() else {
+            assert!(!require_software, "CI software Vulkan device is unavailable");
             return eprintln!("SKIPPED NATIVE MODEL COLOR PROJECTION PROOF");
         };
+        if require_software {
+            let info = gpu.adapter.get_info();
+            assert_eq!(info.backend, wgpu::Backend::Vulkan);
+            assert_eq!(info.device_type, wgpu::DeviceType::Cpu);
+        }
         let setup = |whole: bool, former: bool| {
             let s =
                 CanvasSession::open_model(TWO_MESHES.into(), "two.obj".into(), Vec::new(), "Two".into(), 128).unwrap();
@@ -11387,6 +11562,8 @@ mod tests {
             s.set_model_channel(2);
             s.set_model_channel(0);
             frame(&s, 200);
+            assert_eq!(s.submesh_at(55.0, 82.0), Some(0));
+            assert_eq!(s.submesh_at(136.0, 116.0), Some(1));
             {
                 let mut st = s.shared.lock();
                 st.color = [0.15, 0.25, 0.9];
@@ -11423,25 +11600,71 @@ mod tests {
                 pair[1].as_ref().unwrap().canvas.as_ref().unwrap().steps_made(),
             ]
         };
+        // Tile bounds are conservative. Check the actual projected alpha in
+        // each mesh's half of TWO_MESHES as well as comparing every raw byte.
+        fn covered_halves<T: Copy + Into<f32>>(pixels: &[T]) -> [bool; 2] {
+            assert_eq!(pixels.len(), 128 * 128 * 4);
+            let mut hit = [false; 2];
+            for (i, p) in pixels.as_chunks::<4>().0.iter().enumerate() {
+                let alpha = p[3].into();
+                assert!(alpha.is_finite());
+                if alpha > 0.0 {
+                    hit[(i % 128) / 64] = true;
+                }
+            }
+            hit
+        }
         let projection = |s: &CanvasSession| {
             let st = s.shared.lock();
             let c = st.canvas.as_ref().unwrap();
             if c.stroke_format() == wgpu::TextureFormat::Rgba8Unorm {
                 let (w, h) = c.size();
-                menrva_gpu::read_texture(&gpu, c.stroke_view().texture(), w, h).unwrap()
+                let pixels = menrva_gpu::read_texture(&gpu, c.stroke_view().texture(), w, h).unwrap();
+                let hit = covered_halves(&pixels);
+                (pixels, hit)
             } else {
-                c.stroke_floats(&gpu).unwrap().into_iter().flatten().flat_map(|v| v.to_bits().to_le_bytes()).collect()
+                let pixels = c.stroke_floats(&gpu).unwrap();
+                let hit = covered_halves(&pixels[0]);
+                (pixels.into_iter().flatten().flat_map(|v| v.to_bits().to_le_bytes()).collect(), hit)
             }
         };
-        let settle_preview = |s: &CanvasSession| {
-            // Real production commands, deterministic completion for the
-            // fixture only. Production preview never waits in this loop.
+        let settle_preview = |s: &CanvasSession, former: bool, advance: Option<(u64, u64)>| {
+            if !former {
+                super::settle_model_preview_for_test(s, &gpu, advance);
+                return;
+            }
+            // Always exercise the former eager retry before checking its
+            // receipt. Require the same screen progress as the proved path.
+            let mut owner = None;
             for _ in 0..12 {
                 gpu.wait().unwrap();
-                let mut st = s.shared.lock();
+                let mut guard = s.shared.lock();
+                assert!(!s.shared.input_waiting());
+                let st = &mut *guard;
                 st.carry_stroke();
-                let sc = st.scene.as_ref().unwrap();
-                if sc.carried_at.is_some() && sc.pending_color.is_none() && sc.material_preview.is_none() {
+                let sc = st.scene.as_mut().unwrap();
+                assert!(sc.stroking && !sc.ending);
+                assert!(sc.former_unproved_color_carry && sc.former_unproved_material_preview);
+                let canvas = st.canvas.as_deref().unwrap();
+                let screen = &sc.screen.as_ref().unwrap().1;
+                assert!(canvas.has_stroke() && screen.has_stroke());
+                let source = (st.strokes, canvas.id(), screen.id(), sc.current, sc.channel, st.doc.current());
+                assert_eq!(*owner.get_or_insert(source), source, "former retry must keep its stroke owner");
+                let advanced = advance.is_none_or(|(id, before)| {
+                    assert_eq!(screen.id(), id);
+                    screen.composites() > before
+                });
+                if advanced
+                    && !screen.stroke_stamps_queued()
+                    && !screen.wants_frame()
+                    && !screen.lays_over_frames()
+                    && screen.waiting_to_composite().is_empty()
+                    && sc.carried_at == Some(screen.composites())
+                    && sc.pending_color.is_none()
+                    && sc.material_preview.is_none()
+                    && !sc.color_recovering
+                    && sc.view.as_mut().unwrap().carried_matches_landing(sc.current, st.window_size)
+                {
                     return;
                 }
             }
@@ -11473,14 +11696,18 @@ mod tests {
                 assert_eq!(screen.composited_since(at), Some(Vec::new()));
                 assert!(screen.waiting_to_composite().is_empty());
             }
-            settle_preview(&s);
+            settle_preview(&s, former, None);
             {
                 let st = s.shared.lock();
                 let sc = st.scene.as_ref().unwrap();
                 assert_eq!(sc.screen.as_ref().unwrap().1.composites(), at);
                 assert_eq!(sc.carried_at, Some(at));
             }
-            let first = projection(&s);
+            let (first, hit) = projection(&s);
+            assert!(!hit[1], "the first dab must spare the right mesh");
+            if !former {
+                assert!(hit[0], "the unchanged screen must project onto the left mesh");
+            }
             let first_right = s
                 .shared
                 .lock()
@@ -11496,12 +11723,21 @@ mod tests {
                 .max()
                 .unwrap_or(0);
             if second {
-                {
+                let advance = {
                     let mut st = s.shared.lock();
-                    st.scene_stroke_add(&[sample(136.0, 116.0, 100.0), sample(150.0, 116.0, 150.0)], false);
+                    // Streamline holds the newest sample and the curve needs
+                    // a point ahead. Let the x=136 segment emit before lift.
+                    st.scene_stroke_add(
+                        &[sample(136.0, 116.0, 100.0), sample(150.0, 116.0, 150.0), sample(151.0, 116.0, 200.0)],
+                        false,
+                    );
+                    let screen = &st.scene.as_ref().unwrap().screen.as_ref().unwrap().1;
+                    assert!(screen.stroke_stamps_queued());
+                    let before = (screen.id(), screen.composites());
                     st.carry_stroke();
-                }
-                settle_preview(&s);
+                    before
+                };
+                settle_preview(&s, former, Some(advance));
                 let st = s.shared.lock();
                 assert!(
                     st.scene
@@ -11513,10 +11749,15 @@ mod tests {
                         .carried_parts()
                         .iter()
                         .any(|r| r.x1 > first_right),
-                    "the second screen dab adds actual disjoint UV reach"
+                    "the second screen dab adds actual disjoint UV reach (whole={whole}, former={former}, first_right={first_right}, bounds={:?})",
+                    st.scene.as_ref().unwrap().bounds
                 );
             }
-            let accumulated = projection(&s);
+            let (accumulated, hit) = projection(&s);
+            assert_eq!(hit[1], second, "right mesh coverage (whole={whole}, former={former})");
+            if !former {
+                assert!(hit[0], "the accumulated projection keeps the left mesh");
+            }
             {
                 let mut st = s.shared.lock();
                 st.scene_stroke_add(&[], true);
@@ -11528,9 +11769,9 @@ mod tests {
                     assert_ne!(after[k], initial[k], "actual channel {k} changed");
                     assert_eq!(steps(&s)[k], before[k] + 1);
                 }
-                assert!(s.undo().is_some());
+                assert_model_history_move(&s, true, true);
                 assert_eq!(paint(&s), initial);
-                assert!(s.redo().is_some());
+                assert_model_history_move(&s, false, true);
                 assert_eq!(paint(&s), after);
             }
             (initial, first, accumulated, after)
@@ -11634,10 +11875,12 @@ mod tests {
                 let (w, h) = c.size();
                 menrva_gpu::read_texture(&gpu, c.stroke_view().texture(), w, h)
                     .unwrap()
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .any(|p| p[3] > 0)
             } else {
-                c.stroke_floats(&gpu).unwrap().iter().any(|v| v.chunks_exact(4).any(|p| p[3] > 0.0))
+                c.stroke_floats(&gpu).unwrap().iter().any(|v| v.as_chunks::<4>().0.iter().any(|p| p[3] > 0.0))
             }
         };
         let run = |cancel_first: bool, former: bool, intervening_frame: bool| {
@@ -11724,9 +11967,9 @@ mod tests {
                     assert_eq!(joints.len(), 1);
                     assert!(joints[0].steps.iter().all(Option::is_some));
                 }
-                assert!(s.undo().is_some());
+                assert_model_history_move(&s, true, true);
                 assert_eq!(pixels(&s.shared.lock()), initial, "one linked undo removes only B");
-                assert!(s.redo().is_some());
+                assert_model_history_move(&s, false, true);
                 assert_eq!(pixels(&s.shared.lock()), after, "one linked redo restores exact B bytes");
             }
             (initial, after)
@@ -11897,9 +12140,9 @@ mod tests {
             begin(&s, None);
             finish(&s);
             assert_eq!(capture(&s).0, expected);
-            assert!(s.undo().is_some());
+            assert_model_history_move(&s, true, true);
             assert_eq!(capture(&s).0, before.0);
-            assert!(s.redo().is_some());
+            assert_model_history_move(&s, false, true);
             assert_eq!(capture(&s).0, expected);
         }
 
@@ -12043,12 +12286,12 @@ mod tests {
                 assert_eq!(joints.len(), 1);
                 assert!(joints[0].steps.iter().all(Option::is_some));
             }
-            assert!(s.undo().is_some());
+            assert_model_history_move(&s, true, true);
             let undone = capture(&s).0;
             assert_eq!(undone[0], before.0[0]);
             assert_eq!(undone[1], Some(vec![255; 64 * 64 * 4]));
             assert_eq!(undone[2], Some([0, 0, 0, 255].repeat(64 * 64)));
-            assert!(s.redo().is_some());
+            assert_model_history_move(&s, false, true);
             assert_eq!(capture(&s).0, expected.0);
         }
 
@@ -12075,12 +12318,12 @@ mod tests {
             begin(&s, None);
             finish(&s);
             assert_eq!(capture(&s).0, expected.0);
-            assert!(s.undo().is_some());
+            assert_model_history_move(&s, true, true);
             let undone = capture(&s).0;
             assert_eq!(undone[0], before.0[0]);
             assert_eq!(undone[1], Some(vec![255; 64 * 64 * 4]));
             assert_eq!(undone[2], Some([0, 0, 0, 255].repeat(64 * 64)));
-            assert!(s.redo().is_some());
+            assert_model_history_move(&s, false, true);
             assert_eq!(capture(&s).0, expected.0);
         }
 
@@ -12283,9 +12526,9 @@ mod tests {
             assert_eq!((recovered.0, recovered.2), (before.0.clone(), before.2));
             finish(&s);
             assert_eq!(capture(&s).0, finished);
-            assert!(s.undo().is_some());
+            assert_model_history_move(&s, true, true);
             assert_eq!(capture(&s).0, before.0);
-            assert!(s.redo().is_some());
+            assert_model_history_move(&s, false, true);
             assert_eq!(capture(&s).0, finished);
         }
 
@@ -12313,6 +12556,73 @@ mod tests {
         assert_eq!(capture(&held).1, warm.1, "even a completed but unclaimed real producer is not a preview receipt");
         finish(&held);
         assert_eq!(capture(&held).0, finished, "final full role proofs supersede a held preview");
+
+        // New actual screen stamps can queue behind an unclaimed role. The
+        // first role's completion isn't a receipt for the next input batch.
+        let queued = setup(false);
+        let before = capture(&queued);
+        {
+            let mut st = queued.shared.lock();
+            st.scene_stroke_begin(PointerKind::Stylus, &[sample(65.0, 80.0, 0.0)]);
+            st.scene_stroke_add(&[sample(75.0, 80.0, 35.0)], false);
+            st.scene.as_mut().unwrap().defer_preview_material_poll = true;
+            st.carry_stroke();
+        }
+        for _ in 0..12 {
+            gpu.wait().unwrap();
+            let mut st = queued.shared.lock();
+            st.carry_stroke();
+            if st.scene.as_ref().unwrap().material_preview.as_ref().is_some_and(|p| p.pending.is_some()) {
+                break;
+            }
+        }
+        let advance = {
+            let mut st = queued.shared.lock();
+            assert!(st.scene.as_ref().unwrap().material_preview.as_ref().unwrap().pending.is_some());
+            st.scene_stroke_add(&[sample(132.0, 114.0, 100.0), sample(145.0, 122.0, 150.0)], false);
+            let sc = st.scene.as_ref().unwrap();
+            let screen = &sc.screen.as_ref().unwrap().1;
+            assert!(screen.stroke_stamps_queued());
+            assert_eq!(sc.carried_at, Some(screen.composites()));
+            (screen.id(), screen.composites())
+        };
+        queued.shared.lock().scene.as_mut().unwrap().defer_preview_material_poll = false;
+        for _ in 0..12 {
+            gpu.wait().unwrap();
+            let mut guard = queued.shared.lock();
+            let st = &mut *guard;
+            let status = super::carry_material_preview(
+                &gpu,
+                st.scene.as_mut().unwrap(),
+                st.canvas.as_deref().unwrap(),
+                st.doc.current(),
+                st.window_size,
+                None,
+            );
+            match status {
+                super::MaterialPreviewStatus::Done => break,
+                super::MaterialPreviewStatus::Waiting(true) => {}
+                _ => panic!("old role must complete at its original landing"),
+            }
+        }
+        {
+            let st = queued.shared.lock();
+            let sc = st.scene.as_ref().unwrap();
+            let screen = &sc.screen.as_ref().unwrap().1;
+            assert_eq!((screen.id(), screen.composites()), advance);
+            assert_eq!(sc.carried_at, Some(advance.1));
+            assert!(sc.pending_color.is_none() && sc.material_preview.is_none());
+            assert!(screen.stroke_stamps_queued(), "old complete receipt has not consumed the next input");
+        }
+        let first = capture(&queued);
+        assert_eq!(first.1, warm.1);
+        assert_eq!((first.0, first.2), (before.0.clone(), before.2));
+        super::settle_model_preview_for_test(&queued, &gpu, Some(advance));
+        let proved = capture(&queued);
+        assert_eq!((proved.0, proved.2), (before.0, before.2));
+        assert_eq!(proved.1, expected.1);
+        finish(&queued);
+        assert_eq!(capture(&queued).0, finished);
 
         // A different real camera landing cannot combine a pending
         // old Roughness producer with a new Metallic orientation.
@@ -12466,10 +12776,12 @@ mod tests {
                         let (w, h) = c.size();
                         menrva_gpu::read_texture(&gpu, shared.texture(), w, h)
                             .unwrap()
-                            .chunks_exact(4)
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
                             .any(|p| p[3] > 0)
                     } else {
-                        c.stroke_floats(&gpu).unwrap().iter().any(|v| v.chunks_exact(4).any(|p| p[3] > 0.0))
+                        c.stroke_floats(&gpu).unwrap().iter().any(|v| v.as_chunks::<4>().0.iter().any(|p| p[3] > 0.0))
                     };
                     assert!(has_coverage, "real shared preview is warm, not an empty synthetic target");
                     return;
@@ -12553,9 +12865,9 @@ mod tests {
                 assert_eq!(joints.len(), 1);
                 assert!(joints[0].steps.iter().all(Option::is_some));
             }
-            assert!(s.undo().is_some());
+            assert_model_history_move(&s, true, true);
             assert_eq!(pixels(&s), initial);
-            assert!(s.redo().is_some());
+            assert_model_history_move(&s, false, true);
             assert_eq!(pixels(&s), expected);
         }
         assert_eq!(gpu.errors(), 0);
@@ -12751,7 +13063,7 @@ mod tests {
         finish(&clean);
         let expected = pixels(&clean);
         let changes = |before: &[u8], after: &[u8]| {
-            before.chunks_exact(4).zip(after.chunks_exact(4)).filter(|(a, b)| a != b).count()
+            before.as_chunks::<4>().0.iter().zip(after.as_chunks::<4>().0.iter()).filter(|(a, b)| a != b).count()
         };
         let counts = std::array::from_fn::<_, 3, _>(|k| changes(&initial[k], &expected[k]));
         assert!(
@@ -12795,9 +13107,9 @@ mod tests {
             assert_eq!((ended.0[k].0, ended.0[k].3), (before.0[k].0 + 1, before.0[k].3 + 1));
         }
         assert_eq!((ended.1, ended.2), (before.1.wrapping_add(1), before.2.saturating_add(1)));
-        assert!(s.undo().is_some());
+        assert_model_history_move(&s, true, true);
         assert_eq!(pixels(&s), initial);
-        assert!(s.redo().is_some());
+        assert_model_history_move(&s, false, true);
         assert_eq!(pixels(&s), expected);
         assert_eq!(gpu.errors(), 0);
     }
@@ -16521,8 +16833,8 @@ f 1/1 2/2",
         let picture = || {
             let (w, h, rgba) = s.model_picture(true).unwrap();
             assert_eq!((w, h, rgba.len()), (200, 200, 200 * 200 * 4));
-            assert!(rgba.chunks_exact(4).any(|p| p[3] == 255));
-            assert!(rgba.chunks_exact(4).any(|p| p[3] == 0));
+            assert!(rgba.as_chunks::<4>().0.iter().any(|p| p[3] == 255));
+            assert!(rgba.as_chunks::<4>().0.iter().any(|p| p[3] == 0));
             rgba
         };
         let check_current = || {
@@ -16662,7 +16974,7 @@ f 1/1 2/2",
         let mut kept = None;
         assert!(s.desktop_model_info_with_submesh_pose(&mut kept).1);
         let old = s.submesh_thumbnail(0, 96).unwrap().rgba;
-        assert!(old.chunks_exact(4).any(|p| p[3] == 255));
+        assert!(old.as_chunks::<4>().0.iter().any(|p| p[3] == 255));
         assert_eq!(s.desktop_submesh_thumbnail(0, 96, kept.as_ref().unwrap()).unwrap().rgba, old);
         let first_orbit = kept.as_ref().unwrap().orbit;
         s.turn_model(21.0, 9.0);
@@ -17304,14 +17616,14 @@ f 1/1 2/2",
                 Route::Turntable(bgra) => {
                     let picture = s.model_turntable_picture(1, 8, turntable, 120, 100, bgra).unwrap();
                     assert_eq!((picture.width, picture.height, picture.rgba.len()), (120, 100, 120 * 100 * 4));
-                    assert!(picture.rgba.chunks_exact(4).all(|p| p[3] == 255));
+                    assert!(picture.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
                     picture.rgba
                 }
                 Route::Submesh => {
                     let picture = s.submesh_thumbnail(0, 96).unwrap();
                     assert_eq!((picture.width, picture.height, picture.rgba.len()), (96, 96, 96 * 96 * 4));
                     assert_eq!(picture.rgba[3], 0);
-                    assert!(picture.rgba.chunks_exact(4).any(|p| p[3] == 255));
+                    assert!(picture.rgba.as_chunks::<4>().0.iter().any(|p| p[3] == 255));
                     picture.rgba
                 }
             }
@@ -17405,6 +17717,7 @@ f 1/1 2/2",
             return;
         }
         frame(&s, 200);
+        let initial = texels(&s);
         dab(&s);
         let history = || {
             let st = s.shared.lock();
@@ -17418,7 +17731,8 @@ f 1/1 2/2",
         assert!(s.set_model_texture(0, 4, [173, 173, 173, 255].repeat(64 * 64)));
         assert_eq!(s.edits(), edits + 2);
         assert_eq!(history(), before, "surface map edits must not add or consume a paint step");
-        assert!(s.undo().is_some());
+        assert_model_history_move(&s, true, false);
+        assert_eq!(texels(&s), initial);
         {
             let st = s.shared.lock();
             let maps = &st.scene.as_ref().unwrap().surface_maps;
@@ -17709,9 +18023,15 @@ f 1/1 2/2",
         let changed = [62, 95, 120, 255].repeat(64 * 64);
         assert!(s.set_model_texture(0, 0, changed.clone()));
         assert!(!s.material_thumbnail_current(0, 0, id, returned, true));
+        // The queued replacement is not a rendered thumbnail. Draw it
+        // before requiring the next read, exactly as the UI's frame does.
+        frame(&s, 200);
         let after = s.mobile_active_model_layer_thumbnail(0, 0, id, 64).unwrap();
         assert_eq!(after.image.rgba, changed);
-        assert_ne!(after.version, returned);
+        assert_eq!(after.version.canvas, returned.canvas);
+        assert_ne!(after.version.pixels, returned.pixels);
+        assert!(s.material_thumbnail_current(0, 0, id, after.version, true));
+        assert!(!s.material_thumbnail_current(0, 0, id, returned, true));
         assert_eq!(s.shared.lock().gpu.as_ref().unwrap().errors(), 0);
     }
 
@@ -17801,11 +18121,11 @@ f 1/1 2/2",
         };
         // Warm each actual waiting texture and leave genuine, independent document
         // steps on it. No new layer ID or raw paint is introduced by these steps.
-        for channel in 0..3 {
-            read(channel, &raw[channel], true, 1.0);
+        for (channel, pixels) in raw.iter().enumerate() {
+            read(channel, pixels, true, 1.0);
             assert!(s.set_layer_opacity(base.0, 0.0, true));
             assert!(s.set_layer_opacity(base.0, 1.0, true));
-            read(channel, &raw[channel], true, 1.0);
+            read(channel, pixels, true, 1.0);
         }
         type History = (u64, u64, u64, (usize, usize), Option<u64>, Option<u64>);
         let history = || -> [History; 3] {
@@ -17849,13 +18169,22 @@ f 1/1 2/2",
         // bytes, retain their exact step identities, and export the adopted picture.
         for (i, (visible, opacity)) in [(false, 1.0), (true, 1.0), (true, 0.0), (true, 1.0)].into_iter().enumerate() {
             assert_eq!(s.model_channel(), 0);
+            let prior = history();
             if i < 2 {
                 assert!(s.set_layer_visible(base.0, visible));
             } else {
                 assert!(s.set_layer_opacity(base.0, opacity, true));
             }
-            let before = history();
             let shown = visible && opacity > 0.0;
+            // Count the explicit Color edit after its queued history
+            // production, before measuring the read-only channel switches.
+            read(0, if shown { &raw[0] } else { &clear }, visible, opacity);
+            let before = history();
+            assert_eq!(
+                before[0],
+                (prior[0].0, prior[0].1 + 1, prior[0].2, (prior[0].3.0 + 1, 0), Some(prior[0].1 + 1), None)
+            );
+            assert_eq!(before[1..], prior[1..]);
             for channel in [1, 2, 0] {
                 read(channel, if shown { &raw[channel] } else { &clear }, visible, opacity);
                 assert_eq!(history(), before, "switching with identical topology must keep actual history owners");
@@ -17934,15 +18263,15 @@ f 1/1 2/2",
                 }
             };
             let mut out = Vec::new();
-            for p in 0..2 {
-                for k in 0..3 {
+            for (p, part_raw) in raw.iter().enumerate() {
+                for (k, pixels) in part_raw.iter().enumerate() {
                     let entry = if (p, k) == (current, channel) {
                         keep(&mut st.doc, st.canvas.as_deref_mut().unwrap())
                     } else {
                         let set = scene.slot(p, k).unwrap().as_mut().unwrap();
                         keep(&mut set.doc, set.canvas.as_deref_mut().unwrap())
                     };
-                    assert_eq!(entry.raw, raw[p][k]);
+                    assert_eq!(&entry.raw, pixels);
                     assert!(entry.history.3.is_some(), "real retained step on every map");
                     out.push(entry);
                 }
@@ -18083,15 +18412,15 @@ f 1/1 2/2",
                 composites: c.composites(),
             };
             let mut found = Vec::new();
-            for p in 0..2 {
-                for k in 0..3 {
+            for (p, part_raw) in raw.iter().enumerate() {
+                for (k, pixels) in part_raw.iter().enumerate() {
                     let entry = if (p, k) == (current, channel) {
                         keep(&st.doc, st.canvas.as_deref().unwrap())
                     } else {
                         let set = scene.slot(p, k).unwrap().as_ref().unwrap();
                         keep(&set.doc, set.canvas.as_deref().unwrap())
                     };
-                    assert_eq!(&entry.raw, &raw[p][k]);
+                    assert_eq!(&entry.raw, pixels);
                     assert!(entry.history.3.is_some());
                     found.push(entry);
                 }
@@ -18250,8 +18579,7 @@ f 4/4/2 5/5/2 6/6/2 7/7/2
         let position = accessor_bytes(0, 12);
         let normal = accessor_bytes(1, 12);
         let uv = accessor_bytes(2, 8);
-        let words =
-            |bytes: &[u8]| bytes.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect::<Vec<_>>();
+        let words = |bytes: &[u8]| bytes.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect::<Vec<_>>();
         let mut index_view = None;
         for (i, m) in mesh.submeshes.iter().enumerate() {
             assert_eq!(doc["nodes"][i], serde_json::json!({ "mesh": i, "name": m.name }));
@@ -18284,9 +18612,9 @@ f 4/4/2 5/5/2 6/6/2 7/7/2
             assert_eq!((reader.info().width, reader.info().height), (64, 64));
             let mut px = vec![0; reader.output_buffer_size().unwrap()];
             reader.next_frame(&mut px).unwrap();
-            assert!(px.chunks_exact(4).all(|p| p[3] == 255));
+            assert!(px.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
             if key == "metallicRoughnessTexture" {
-                assert!(px.chunks_exact(4).all(|p| p[1] == 255 && p[2] == 0));
+                assert!(px.as_chunks::<4>().0.iter().all(|p| p[1] == 255 && p[2] == 0));
             }
         }
         assert_eq!(s.model_info().unwrap(), before);
@@ -19096,7 +19424,7 @@ f 4/4/2 5/5/2 6/6/2 7/7/2
             s.set_model_channel(0);
         };
         let paint = |at: (f32, f32), i: usize| {
-            let alternate = i % 2 == 0;
+            let alternate = i.is_multiple_of(2);
             let (rgb, rough, metal) =
                 if alternate { ((0.8, 0.15, 0.1), 0.2, 0.8) } else { ((0.12, 0.2, 0.85), 0.8, 0.2) };
             s.set_color(rgb.0, rgb.1, rgb.2);
@@ -19138,7 +19466,7 @@ f 4/4/2 5/5/2 6/6/2 7/7/2
         let a2 = pictures(&s);
         assert!((0..3).all(|k| a0[k] != a1[k] && a1[k] != a2[k]));
         // Keep one link in undo and a second link only in redo while visiting B.
-        assert!(s.undo().is_some());
+        assert_model_history_move(&s, true, true);
         assert!(pictures(&s) == a1, "all three maps undid the second A stroke");
 
         s.choose_texture_set(1);
@@ -19178,23 +19506,23 @@ f 4/4/2 5/5/2 6/6/2 7/7/2
         }
         let (b_prior, b_last) = (b_prior.unwrap(), b_last.unwrap());
         assert!((0..3).all(|k| b_prior[k] != b_last[k]));
-        assert!(s.undo().is_some());
+        assert_model_history_move(&s, true, true);
         assert!(pictures(&s) == b_prior, "B's own linked history remains intact");
-        assert!(s.redo().is_some());
+        assert_model_history_move(&s, false, true);
         assert!(pictures(&s) == b_last);
 
         s.choose_texture_set(0);
         assert!(pictures(&s) == a1);
-        assert!(s.redo().is_some());
+        assert_model_history_move(&s, false, true);
         assert!(pictures(&s) == a2, "A's retained redo still follows both material maps after B churn");
-        assert!(s.undo().is_some());
+        assert_model_history_move(&s, true, true);
         assert!(pictures(&s) == a1);
-        assert!(s.undo().is_some());
+        assert_model_history_move(&s, true, true);
         assert!(pictures(&s) == a0, "A's retained undo still follows both material maps");
-        assert!(s.redo().is_some());
+        assert_model_history_move(&s, false, true);
         assert!(pictures(&s) == a1);
         // No additional step was inserted by retaining or following the links.
-        assert!(s.redo().is_some());
+        assert_model_history_move(&s, false, true);
         assert!(pictures(&s) == a2);
         assert!(!s.info().can_redo);
 

@@ -107,8 +107,10 @@ pub fn compare(input: Input, pigments: [&Pigment; 2]) -> Result<Study, Error> {
     let ground = [f64::from(input.backing_permille) / 1000.; N];
     let depth = f64::from(input.depth_milli) / 1000.;
     let build = |parts: Parts| -> Result<Condition, Error> {
-        let portions: [Portion<'_>; 2] =
-            std::array::from_fn(|i| Portion { pigment: pigments[i], volume: parts.values[i] as f64 });
+        let portions = [
+            Portion { pigment: pigments[0], volume: parts.values[0] as f64 },
+            Portion { pigment: pigments[1], volume: parts.values[1] as f64 },
+        ];
         let mixture = Mixture::new(&portions)?;
         let film = mixture.film(depth, &ground)?;
         Ok(Condition { parts, mixture, film })

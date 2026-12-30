@@ -411,8 +411,7 @@ mod tests {
         let a = r.levels[0].x;
         assert_eq!((a.possible, a.admitted), (4, 2));
         assert!((a.support - (1. + 128. / 255.) / 4.).abs() < 1e-12);
-        let mut strict = Options::default();
-        strict.min_chroma = 1.;
+        let strict = Options { min_chroma: 1., ..Options::default() };
         assert_eq!(report(5, 1, &[[255, 0, 0, 255], [0, 148, 0, 128], E, B, W], strict).near.x_count, 0);
         let neutral = report(2, 1, &[B, B], Options::default());
         assert_eq!(neutral.near.flags, [0, 0]);
@@ -435,8 +434,7 @@ mod tests {
         assert_eq!(b.value.masses[0].bounds, [0, 0, 3, 1]);
         let diagonal = [W, E, E, W];
         let four = report(2, 2, &diagonal, Options::default());
-        let mut o = Options::default();
-        o.adjacency = Adjacency::Eight;
+        let o = Options { adjacency: Adjacency::Eight, ..Options::default() };
         let eight = report(2, 2, &diagonal, o);
         assert_eq!((four.value.masses.len(), eight.value.masses.len()), (2, 1));
         assert_eq!(eight.value.masses[0].perimeter, 8);

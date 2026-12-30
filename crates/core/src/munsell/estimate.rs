@@ -65,7 +65,7 @@ fn plane_y() -> Option<&'static [f64; 9]> {
             for (slot, v) in values.iter_mut().zip(out) {
                 *slot = v?;
             }
-            if !values.windows(2).all(|w| w[0] < w[1]) {
+            if !values.array_windows::<2>().all(|[a, b]| a < b) {
                 return None;
             }
             Some(values)
@@ -243,15 +243,15 @@ pub fn forward(mut h: Hvc) -> Option<Estimate> {
                     return sampled(h, p, t, [1. - v, v * u, v * (1. - u)]);
                 }
             } else {
-                if u >= v {
-                    if let Some(t) = triangle(sector, c, false, p) {
-                        return sampled(h, p, t, [1. - u, (u - v).max(0.), v]);
-                    }
+                if u >= v
+                    && let Some(t) = triangle(sector, c, false, p)
+                {
+                    return sampled(h, p, t, [1. - u, (u - v).max(0.), v]);
                 }
-                if v >= u {
-                    if let Some(t) = triangle(sector, c, true, p) {
-                        return sampled(h, p, t, [1. - v, u, (v - u).max(0.)]);
-                    }
+                if v >= u
+                    && let Some(t) = triangle(sector, c, true, p)
+                {
+                    return sampled(h, p, t, [1. - v, u, (v - u).max(0.)]);
                 }
             }
         }

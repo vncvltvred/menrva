@@ -106,7 +106,7 @@ impl Film {
             if flux[i] == [0; 4] {
                 continue;
             }
-            let (_, portions) = split_face_stock(donor, flux[i]);
+            let (_, portions) = split_face_stock(donor, flux[i]).unwrap();
             for (d, &q) in flux[i].iter().enumerate() {
                 if q == 0 {
                     continue;

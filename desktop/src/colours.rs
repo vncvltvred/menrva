@@ -498,7 +498,10 @@ impl Colours {
         let coords = self.model_coords();
         let tracks = classic_tracks(model, coords);
         let Some((place, colours)) = tracks.get(channel) else { return false };
-        let Some(to) = slider_row(ui, rect, id, *place, colours) else { return false };
+        let step = if channel == 0 { SliderStep::Hue(coords[0]) } else { SliderStep::Linear(0.01) };
+        let Some(to) = slider_row_stepped(ui, rect, id, *place, colours, self.steps.then_some(step)) else {
+            return false;
+        };
         let slid = model.slid(coords, channel, to);
         let changed = slid != coords;
         if changed {
@@ -1848,9 +1851,9 @@ impl Colours {
                     Rect::from_center_size(pos2(row.left() + 32.0 + 132.0, row.center().y), vec2(264.0, SLIDER_ROW));
                 // a plugin's steps: a degree of hue, a percent, a level of red, green or blue
                 let unit = match (k, i) {
-                    (0, 0) if model != ColourModel::Oklab => 1.0 / 360.0,
-                    (0, _) => 0.01,
-                    _ => 1.0 / 255.0,
+                    (0, 0) if model != ColourModel::Oklab => SliderStep::Hue(coords[0]),
+                    (0, _) => SliderStep::Linear(0.01),
+                    _ => SliderStep::Linear(1.0 / 255.0),
                 };
                 let Some(to) =
                     slider_row_stepped(ui, track, ("value", k, i), value, &colours, self.steps.then_some(unit))
@@ -2357,7 +2360,7 @@ impl Colours {
     }
     fn palette_note_dialog(&mut self, ctx: &egui::Context) {
         let Some(editor) = self.palette_note.as_mut() else { return };
-        let response = egui::Modal::new(egui::Id::new("palette notes")).show(ctx, |ui| {
+        let response = egui::Modal::new(egui::Id::unique("palette notes")).show(ctx, |ui| {
             ui.set_min_width(260.0);
             ui.set_max_width(420.0);
             ui.heading(tr("Palette notes"));
@@ -2524,16 +2527,31 @@ pub(crate) fn slider_row(
 /// How far in from either end of a slider a click steps it, while a plugin has them step.
 const STEP_END: f32 = 18.0;
 
-/// [`slider_row`], stepping `step` (a share of the track) at a click within [`STEP_END`] of either
+enum SliderStep {
+    Hue(f32),
+    Linear(f32),
+}
+
+impl SliderStep {
+    fn position(self, value: f32, side: f32) -> f32 {
+        match self {
+            // A degree is a hue interval. The displayed track is not linear in hue.
+            Self::Hue(h) => hue_position(HueControl::Slider, (h + side / 360.0).clamp(0.0, 1.0)),
+            Self::Linear(unit) => (value + side * unit).clamp(0.0, 1.0),
+        }
+    }
+}
+
+/// [`slider_row`], stepping by one channel unit at a click within [`STEP_END`] of either
 /// end, while a plugin has the sliders step: a drag from anywhere, or a click between, goes where it
 /// is.
-pub(crate) fn slider_row_stepped(
+fn slider_row_stepped(
     ui: &Ui,
     rect: Rect,
     id: impl std::hash::Hash + std::fmt::Debug,
     value: f32,
     colours: &[Color32],
-    step: Option<f32>,
+    step: Option<SliderStep>,
 ) -> Option<f32> {
     let response = ui.interact(rect, ui.scope_id().with(id), Sense::click_and_drag());
     let y = rect.center().y;
@@ -2558,7 +2576,7 @@ pub(crate) fn slider_row_stepped(
         };
         if side != 0.0 && !response.dragged() {
             // pressed at an end: a step as it is let go, nothing until then
-            return response.clicked().then(|| (value + side * unit).clamp(0.0, 1.0));
+            return response.clicked().then(|| unit.position(value, side));
         }
     }
     Some(((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0))
@@ -2680,11 +2698,7 @@ fn palette_card_filled(colors: &[Option<u32>], cards: bool) -> Vec<(usize, u32)>
 /// whole-row omission for any malformed short snapshot. Paint all cells in
 /// a row before registering their same ordered touch actions.
 fn compact_palette_grid(ui: &Ui, below: Rect, colors: &[Option<u32>], mut visit: impl FnMut(Rect, usize, Option<u32>)) {
-    let cells = &colors[..colors.len().min(30)];
-    for row in 0..3 {
-        let Some(part) = cells.get(row * 10..row * 10 + 10).and_then(|part| part.try_into().ok()) else {
-            continue;
-        };
+    for (row, part) in colors.as_chunks::<10>().0.iter().take(3).enumerate() {
         let line = Rect::from_min_size(pos2(below.left(), below.top() + 36.0 * row as f32), vec2(below.width(), 36.0));
         let corners = match row {
             0 => [8.0, 8.0, 0.0, 0.0],
@@ -2814,12 +2828,13 @@ pub(crate) fn paint_fixed_row<const N: usize>(
 ) -> [(Rect, Option<u32>); N] {
     let n = N.max(1);
     let w = rect.width() / n as f32;
-    std::array::from_fn(|i| {
-        let cell = swatch_cell(rect, w, i);
-        let rgb = cells[i];
+    let mut column = 0;
+    cells.map(|rgb| {
+        let cell = swatch_cell(rect, w, column);
         if paint {
-            paint_swatch_cell(ui, cell, i == 0, i + 1 == n, rgb, empty, corners);
+            paint_swatch_cell(ui, cell, column == 0, column + 1 == n, rgb, empty, corners);
         }
+        column += 1;
         (cell, rgb)
     })
 }
@@ -3007,8 +3022,9 @@ mod tests {
         let (old_session, new_session) = (CanvasSession::new(16, 16), CanvasSession::new(16, 16));
         let (mut old_drop, mut new_drop) = (ColourDrop::default(), ColourDrop::default());
         let (old_ctx, new_ctx) = (egui::Context::default(), egui::Context::default());
-        crate::look::install_fonts(&old_ctx);
-        crate::look::install_fonts(&new_ctx);
+        // Both contexts compare actual output at the same installed font state.
+        crate::look::install_fonts_now(&old_ctx);
+        crate::look::install_fonts_now(&new_ctx);
         old.set_rgb(&old_session, 0xC1358A);
         current.set_rgb(&new_session, 0xC1358A);
         let panel = Rect::from_min_size(pos2(100., 100.), vec2(PANEL_WIDTH, 180.));
@@ -3020,7 +3036,7 @@ mod tests {
                     time: f64,
                     events: Vec<Event>| {
             let mut ids = Vec::new();
-            let output = ctx.clone().run_ui(
+            let mut output = ctx.clone().run_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 830.))),
                     time: Some(time),
@@ -3082,16 +3098,27 @@ mod tests {
                     );
                 },
             );
-            (output, ids)
+            // This fixture observes actual painter commands; it has no screen painter.
+            // Take both real sets before another context or any assertion can panic.
+            let uploads = std::mem::take(&mut output.textures_delta.set);
+            let frees = std::mem::take(&mut output.textures_delta.free);
+            assert!(output.textures_delta.is_empty());
+            (output, uploads, frees, ids)
         };
         let key = |key, pressed| {
             vec![Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: Modifiers::NONE }]
         };
         let mut time = 0.;
+        let mut observed_upload = false;
         let mut frame = |old: &mut Colours, current: &mut Colours, events: Vec<Event>| {
             time += 1. / 60.;
-            let (a, ids_a) = draw(&old_ctx, old, &old_session, &mut old_drop, true, time, events.clone());
-            let (b, ids_b) = draw(&new_ctx, current, &new_session, &mut new_drop, false, time, events);
+            let (a, uploads_a, frees_a, ids_a) =
+                draw(&old_ctx, old, &old_session, &mut old_drop, true, time, events.clone());
+            let (b, uploads_b, frees_b, ids_b) =
+                draw(&new_ctx, current, &new_session, &mut new_drop, false, time, events);
+            observed_upload |= !uploads_a.is_empty();
+            assert!(uploads_a == uploads_b, "actual palette texture upload commands");
+            assert_eq!(frees_a, frees_b, "actual palette texture free commands");
             assert_eq!(ids_a, ids_b);
             assert_eq!(a.shapes, b.shapes, "actual active palette title, cell geometry and swatch focus art");
             assert_eq!(old.rgb(), current.rgb());
@@ -3127,6 +3154,7 @@ mod tests {
         current.palettes.choose_default(4);
         frame(&mut old, &mut current, vec![]);
         assert_eq!(current.palette_name(), rows[4].name);
+        assert!(observed_upload, "the egui painter emitted real texture uploads");
     }
 
     #[test]
@@ -3160,7 +3188,7 @@ mod tests {
         crate::look::install_fonts_now(&b_ctx);
         let geometry = |ctx: &egui::Context, colors: &[Option<u32>], old: bool| {
             let mut slots = Vec::new();
-            let output = ctx.clone().run_ui(
+            let mut output = ctx.clone().run_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 800.))),
                     ..Default::default()
@@ -3175,7 +3203,11 @@ mod tests {
                     }
                 },
             );
-            (output, slots)
+            // This fixture compares painter commands without a screen painter.
+            let uploads = std::mem::take(&mut output.textures_delta.set);
+            let frees = std::mem::take(&mut output.textures_delta.free);
+            assert!(output.textures_delta.is_empty());
+            (output, uploads, frees, slots)
         };
         for n in [0, 1, 9, 10, 12, 19, 20, 29, 30, 31, 40, 30] {
             let colors = &colors[..n];
@@ -3183,8 +3215,10 @@ mod tests {
             let compact = palette_card_filled(colors, false);
             assert!(compact.is_empty() && compact.capacity() == 0);
             assert_eq!(palette_card_filled(colors, true), old_filled, "named projection retains every original slot");
-            let (a, slots_a) = geometry(&a_ctx, colors, true);
-            let (b, slots_b) = geometry(&b_ctx, colors, false);
+            let (a, uploads_a, frees_a, slots_a) = geometry(&a_ctx, colors, true);
+            let (b, uploads_b, frees_b, slots_b) = geometry(&b_ctx, colors, false);
+            assert!(uploads_a == uploads_b, "actual grid texture upload commands");
+            assert_eq!(frees_a, frees_b, "actual grid texture free commands");
             assert_eq!(slots_a, slots_b, "all actual hit rectangles, colors and original slots");
             assert_eq!(slots_a.len(), n.min(30) / 10 * 10);
             assert_eq!(a.shapes, b.shapes);
@@ -3231,11 +3265,12 @@ mod tests {
         let mut look = Look::default();
         let body = Rect::from_min_size(pos2(80., 80.), vec2(PANEL_WIDTH, 600.));
         let visible_filled = authored.iter().map(|p| p.colors.iter().flatten().count()).sum::<usize>();
+        let mut list_texture_observations = Vec::new();
         for cards in [false, false, true, true, false] {
             current.palette_cards = cards;
             PALETTE_CARD_WORK.with(|work| work.set([0; 3]));
             let mut passes = 0;
-            let _ = ctx.clone().run_ui(
+            let mut output = ctx.clone().run_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 900.))),
                     ..Default::default()
@@ -3245,10 +3280,17 @@ mod tests {
                     current.palettes_view(ui, &mut look, &current_session, body, body.top(), 500.);
                 },
             );
+            list_texture_observations.push((
+                std::mem::take(&mut output.textures_delta.set),
+                std::mem::take(&mut output.textures_delta.free),
+            ));
+            assert!(output.textures_delta.is_empty());
             assert!(passes > 0);
             let expected = if cards { [90 * passes, visible_filled * passes, 0] } else { [0, 0, 9 * passes] };
             assert_eq!(PALETTE_CARD_WORK.with(std::cell::Cell::get), expected);
         }
+        assert_eq!(list_texture_observations.len(), 5);
+        assert!(list_texture_observations.iter().any(|(uploads, _)| !uploads.is_empty()));
         assert_eq!(std::fs::read_to_string(scratch.0.join("current.json")).unwrap(), original);
 
         // Old and current native grid with the exact swatch action/identity
@@ -3259,7 +3301,7 @@ mod tests {
         crate::look::install_fonts_now(&b_ctx);
         let draw = |ctx: &egui::Context, c: &mut Colours, session: &CanvasSession, old: bool, time, events| {
             let mut placed = Vec::new();
-            let output = ctx.clone().run_ui(
+            let mut output = ctx.clone().run_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 800.))),
                     time: Some(time),
@@ -3285,13 +3327,19 @@ mod tests {
                     );
                 },
             );
-            (output, placed)
+            // This fixture compares painter commands without a screen painter.
+            let uploads = std::mem::take(&mut output.textures_delta.set);
+            let frees = std::mem::take(&mut output.textures_delta.free);
+            assert!(output.textures_delta.is_empty());
+            (output, uploads, frees, placed)
         };
         let mut time = 0.;
         let mut pair = |former: &mut Colours, current: &mut Colours, events: Vec<Event>| {
             time += 1. / 60.;
-            let (a, ids_a) = draw(&a_ctx, former, &former_session, true, time, events.clone());
-            let (b, ids_b) = draw(&b_ctx, current, &current_session, false, time, events);
+            let (a, uploads_a, frees_a, ids_a) = draw(&a_ctx, former, &former_session, true, time, events.clone());
+            let (b, uploads_b, frees_b, ids_b) = draw(&b_ctx, current, &current_session, false, time, events);
+            assert!(uploads_a == uploads_b, "actual palette grid action texture upload commands");
+            assert_eq!(frees_a, frees_b, "actual palette grid action texture free commands");
             assert_eq!(ids_a, ids_b);
             assert_eq!(a.shapes, b.shapes);
             assert_eq!(former.rgb(), current.rgb());
@@ -3426,7 +3474,7 @@ mod tests {
                     time: f64,
                     events: Vec<Event>| {
             let mut ids = Vec::new();
-            let output = ctx.clone().run_ui(
+            let mut output = ctx.clone().run_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 1600.))),
                     time: Some(time),
@@ -3460,13 +3508,21 @@ mod tests {
                     );
                 },
             );
-            (output, ids)
+            // Compare the real painter commands without a screen painter.
+            let uploads = std::mem::take(&mut output.textures_delta.set);
+            let frees = std::mem::take(&mut output.textures_delta.free);
+            assert!(output.textures_delta.is_empty());
+            (output, uploads, frees, ids)
         };
         let mut time = 0.;
         let mut pair = |former: &mut Colours, current: &mut Colours, events: Vec<Event>| {
             time += 1. / 60.;
-            let (a, ids_a) = draw(&former_ctx, former, &former_session, &mut former_look, true, time, events.clone());
-            let (b, ids_b) = draw(&current_ctx, current, &current_session, &mut current_look, false, time, events);
+            let (a, uploads_a, frees_a, ids_a) =
+                draw(&former_ctx, former, &former_session, &mut former_look, true, time, events.clone());
+            let (b, uploads_b, frees_b, ids_b) =
+                draw(&current_ctx, current, &current_session, &mut current_look, false, time, events);
+            assert!(uploads_a == uploads_b, "actual named palette tile texture upload commands");
+            assert_eq!(frees_a, frees_b, "actual named palette tile texture free commands");
             assert_eq!(ids_a, ids_b);
             assert_eq!(
                 a.shapes, b.shapes,
@@ -3552,9 +3608,11 @@ mod tests {
             palette: u32,
             panel: Rect,
             tick: &mut usize,
+            settled: &std::cell::Cell<bool>,
             events: Vec<Event>,
         ) -> (egui::FullOutput, Vec<(Id, Rect)>) {
             let mut ids = Vec::new();
+            settled.set(false);
             let mut output = ctx.clone().run_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 830.))),
@@ -3564,6 +3622,7 @@ mod tests {
                 },
                 |ui| {
                     egui::Area::new(Id::unique("R85 actual palette focus")).fixed_pos(panel.min).show(ui.ctx(), |ui| {
+                        settled.set(!ui.is_sizing_pass() && ui.is_visible() && ui.painter().opacity() == 1.0);
                         let p = c.palettes.list()[palette as usize].clone();
                         let filled: Vec<_> = p
                             .colors
@@ -3633,10 +3692,20 @@ mod tests {
             let mut drop = ColourDrop::default();
             let panel = Rect::from_min_size(pos2(100., 100.), vec2(PANEL_WIDTH, 220.));
             let mut tick = 0;
+            let settled = std::cell::Cell::new(false);
             let mut run = |c: &mut Colours, events| {
-                frame(&ctx, c, &session, &mut drop, &mut look, mode, index, panel, &mut tick, events)
+                frame(&ctx, c, &session, &mut drop, &mut look, mode, index, panel, &mut tick, &settled, events)
             };
-            let (_, ids) = run(&mut c, vec![]);
+            // Area's first sizing frame is invisible, and its normal fade-in
+            // premultiplies the focus strokes. Observe the actual fully
+            // visible palette before checking its exact steady-state inks.
+            let warm_frames = (ctx.global_style().animation_time * 60.0).ceil() as usize + 4;
+            let (_, ids) = (0..warm_frames)
+                .find_map(|_| {
+                    let output = run(&mut c, vec![]);
+                    settled.get().then_some(output)
+                })
+                .expect("actual palette area reached full opacity before requesting focus");
             ctx.memory_mut(|m| m.request_focus(ids[0].0));
             for (slot, rgb) in values.into_iter().enumerate() {
                 if slot > 0 {
@@ -3963,6 +4032,8 @@ mod tests {
         let ctx = egui::Context::default();
         let rect = Rect::from_min_size(pos2(100.0, 100.0), vec2(200.0, 200.0));
         let mut time = 0.0;
+        // No screen painter runs here. Observe the actual texture commands for every frame.
+        let texture_observations = std::cell::RefCell::new(Vec::new());
         let mut run = |pickers: &mut Pickers, hsv: &mut [f32; 3], events| {
             time += 1.0 / 60.0;
             let raw = RawInput {
@@ -3971,17 +4042,29 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            ctx.clone().run_ui(raw, |ui| {
+            let mut output = ctx.clone().run_ui(raw, |ui| {
                 ui.allocate_rect(rect, egui::Sense::hover());
                 pickers.disc(ui, hsv, rect);
-            })
+            });
+            let uploads = std::mem::take(&mut output.textures_delta.set);
+            let frees = std::mem::take(&mut output.textures_delta.free);
+            assert!(output.textures_delta.is_empty());
+            let mut observations = texture_observations.borrow_mut();
+            let frame = observations.len();
+            observations.push((uploads, frees));
+            frame
         };
         let mut picker = Pickers::default();
         let mut hsv = [0.65, 0.72, 0.86];
         let original = hsv;
-        run(&mut picker, &mut hsv, vec![]);
+        let initial = run(&mut picker, &mut hsv, vec![]);
         let ring = picker.ring.as_ref().unwrap().2.id();
         let disc = picker.disc.as_ref().unwrap().3.id();
+        {
+            let observations = texture_observations.borrow();
+            let (uploads, _) = observations.get(initial).unwrap();
+            assert!(uploads.contains_key(&ring) && uploads.contains_key(&disc));
+        }
         run(&mut picker, &mut hsv, vec![Event::PointerMoved(pos2(5.0, 5.0)), Event::Zoom(1.5)]);
         assert!(picker.disc_pinch.is_none());
         run(&mut picker, &mut hsv, vec![Event::PointerMoved(rect.center()), Event::Zoom(1.0)]);
@@ -4000,7 +4083,12 @@ mod tests {
         assert_eq!(now.shown.to_bits(), menrva_core::disc_pinch_scale(product).to_bits());
         assert_eq!(picker.ring.as_ref().unwrap().2.id(), ring);
         assert_eq!(picker.disc.as_ref().unwrap().3.id(), disc);
-        assert!(!out.textures_delta.set.contains_key(&disc) && !out.textures_delta.set.contains_key(&ring));
+        {
+            let observations = texture_observations.borrow();
+            let (uploads, frees) = observations.get(out).unwrap();
+            assert!(!uploads.contains_key(&disc) && !uploads.contains_key(&ring));
+            assert!(!frees.contains(&disc) && !frees.contains(&ring));
+        }
         picker.disc_pinch.as_mut().unwrap().last = Instant::now() + Duration::from_secs(5);
         run(&mut picker, &mut hsv, vec![]);
         assert_eq!(picker.disc_pinch.unwrap().fingers.unwrap().to_bits(), product.to_bits());
@@ -4035,6 +4123,7 @@ mod tests {
         );
         run(&mut picker, &mut hsv, vec![button(false)]);
         assert_eq!(hsv, original);
+        assert_eq!(texture_observations.borrow().len(), 10, "every actual frame observed");
     }
 
     /// Let go, the pinched disc springs to where it settles in about a third of a second, at any
@@ -4072,6 +4161,53 @@ mod tests {
         assert!((h2 - h).abs() < 0.01 && (s2 - s).abs() < 0.02, "{h2} {s2} (was {h} {s})");
         // a colour set elsewhere is worked out afresh
         assert_eq!(pickers.harmony_hsv(0xFF0000, false), p3_hsv_of(0xFF0000, false));
+    }
+
+    #[test]
+    fn classic_end_taps_step_model_channels_and_keep_drag_mapping() {
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+        let rect = Rect::from_min_size(pos2(40., 40.), vec2(200., 36.));
+        let start = [0.92, 0.5, 0.75];
+        let tap = |steps: bool, channel, x, drag: Option<f32>| {
+            let mut c = Colours { hsv: start, steps, ..Colours::default() };
+            c.set_model(ColourModel::Hsb);
+            let ctx = egui::Context::default();
+            let mut run = |events| {
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400., 200.))),
+                    events,
+                    ..Default::default()
+                };
+                let mut output = ctx.clone().run_ui(input, |ui| {
+                    ui.allocate_rect(rect, Sense::hover());
+                    c.model_slider(ui, rect, "classic test", channel);
+                });
+                output.textures_delta.clear();
+                c.hsv
+            };
+            let at = |x| pos2(rect.left() + x, rect.center().y);
+            let button = |x, pressed| Event::PointerButton {
+                pos: at(x),
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            run(vec![Event::PointerMoved(at(x))]);
+            let down = run(vec![button(x, true)]);
+            if let Some(to) = drag {
+                run(vec![Event::PointerMoved(at(to))]);
+            }
+            let up = run(vec![button(drag.unwrap_or(x), false)]);
+            (down, up)
+        };
+        assert_eq!(tap(true, 1, 4., None), (start, [0.92, 0.49, 0.75]));
+        assert_eq!(tap(true, 2, 196., None), (start, [0.92, 0.5, 0.76]));
+        let (down, [h, s, v]) = tap(true, 0, 196., None);
+        assert_eq!((down, s, v), (start, 0.5, 0.75));
+        assert!(((h - start[0]) * 360.0 - 1.0).abs() < 0.001);
+        assert_eq!(tap(false, 1, 4., None).1, [0.92, 0.02, 0.75]);
+        assert_eq!(tap(true, 1, 4., Some(120.)).1, [0.92, 0.6, 0.75]);
+        assert_eq!(tap(true, 0, 100., None).1, [hue_at(HueControl::Slider, 0.5), 0.5, 0.75]);
     }
 
     #[test]

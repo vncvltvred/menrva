@@ -176,16 +176,16 @@ impl Panel {
                             if !side.dabs.is_empty(){
                                 *index=(*index).min(side.dabs.len()-1);
                                 ui.add(egui::Slider::new(index,0..=side.dabs.len()-1).text(tr("Dab index")));
-                                let d=&side.dabs[*index];
+                                let Some(d)=side.dabs.get(*index) else{return};
                                 ui.small(format!("x {:.2}  y {:.2}  radius {:.2}  α {:.3}",d.center[0],d.center[1],d.radius,d.alpha));
                                 ui.small(format!("angle {:.2} rad  roundness {:.2}  transfer {:.3} • {:.2} px, {:.0} ms",d.angle,d.roundness,d.transfer,d.distance,d.time_ms));
                             }
                         };
                         if ui.available_width()>700.0{
                             let [a,b]=&mut self.index;
-                            ui.columns(2,|columns|{
-                                draw(&mut columns[0],"Studio opened",&report.original,self.textures[0].as_ref(),a);
-                                draw(&mut columns[1],"Current draft",&report.current,self.textures[1].as_ref(),b);
+                            ui.columns_const(|[opened,current]|{
+                                draw(opened,"Studio opened",&report.original,self.textures[0].as_ref(),a);
+                                draw(current,"Current draft",&report.current,self.textures[1].as_ref(),b);
                             });
                         }else{
                             draw(ui,"Studio opened",&report.original,self.textures[0].as_ref(),&mut self.index[0]);

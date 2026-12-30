@@ -39,7 +39,7 @@ fn actual_native_relief_skimming_plain_material_exact_history_and_full_load_iden
     // Exact synthetic prior relief, committed through the existing native
     // owner/renderer transaction, not invented from a visible RGB layer.
     let seed = |x: usize, y: usize| {
-        Some(if (36..=60).contains(&x) && (36..=60).contains(&y) && (x + y) % 2 == 0 {
+        Some(if (36..=60).contains(&x) && (36..=60).contains(&y) && (x + y).is_multiple_of(2) {
             ridge
         } else {
             t::Cell::default()

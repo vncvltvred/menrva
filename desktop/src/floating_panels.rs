@@ -69,12 +69,7 @@ impl Floating {
         floating
     }
 
-    /// Which panels float, and how they are laid out, as `plugins` say now (asked again only when
-    /// they change).
-    pub fn follow(&mut self, plugins: &Arc<Plugins>) {
-        self.follow_workspace(plugins, false);
-    }
-
+    /// Follow plugin and native workspace changes when deciding which panels can float.
     pub(crate) fn follow_workspace(&mut self, plugins: &Arc<Plugins>, native: bool) {
         let now = (plugins.generation(), native);
         if self.allowed_for != Some(now) {

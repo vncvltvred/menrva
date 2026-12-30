@@ -34,10 +34,10 @@ pub struct SamplingGrid {
 }
 impl SamplingGrid {
     pub fn new(spacing_nm: u16, phase_nm: u16) -> Result<Self, GridError> {
-        if !(STEP_NM..=MAX_SPACING_NM).contains(&spacing_nm) || spacing_nm % STEP_NM != 0 {
+        if !(STEP_NM..=MAX_SPACING_NM).contains(&spacing_nm) || !spacing_nm.is_multiple_of(STEP_NM) {
             return Err(GridError::Spacing);
         }
-        if phase_nm >= spacing_nm || phase_nm % STEP_NM != 0 {
+        if phase_nm >= spacing_nm || !phase_nm.is_multiple_of(STEP_NM) {
             return Err(GridError::Phase);
         }
         Ok(Self { stride: spacing_nm / STEP_NM, offset: phase_nm / STEP_NM })

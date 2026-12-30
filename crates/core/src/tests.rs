@@ -1827,6 +1827,7 @@ fn a_dropped_colour_reads_its_layer_with_the_canvas_let_go() {
         }
     });
     let mut waited = 0.0f64;
+    let _ = crate::held::take_longest_wait();
     while !fill.is_finished() {
         let t = Instant::now();
         drop(s.shared.lock());
@@ -1835,6 +1836,10 @@ fn a_dropped_colour_reads_its_layer_with_the_canvas_let_go() {
     }
     assert!(fill.join().unwrap(), "poured");
     println!("the GPU busy {busy_ms:.0} ms ({passes} clears): the canvas waited for at most {waited:.1} ms meanwhile");
+    report_read_contention();
+    let current = s.shared.lock().doc.current().0;
+    let pixels = layer_rgba(&s, current);
+    assert_eq!(differ(&pixels, &[230, 51, 26, 255].repeat(512 * 512)), (0, 0), "the whole layer filled");
     assert!(waited < busy_ms / 2.0, "waited {waited:.1} ms on the canvas with the GPU busy {busy_ms:.0} ms");
     assert_eq!(gpu.errors(), 0);
 }
@@ -6552,12 +6557,12 @@ fn a_transform_s_box_is_found_from_its_rows_ends_not_its_pixels() {
         let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
         canvas.render(gpu, &mut st.doc, None);
         gpu.flush();
-        let area = transform_area(canvas, gpu, targets, st.selection.as_ref(), size);
+        let (area, layer_bounds) = transform_area(canvas, gpu, targets, st.selection.as_ref(), size);
         let (mut on_gpu, mut read) = (f64::MAX, f64::MAX);
         let (mut a, mut b) = (None, None);
         for _ in 0..5 {
             let t = std::time::Instant::now();
-            a = shape_on_gpu(canvas, gpu, targets, area, st.selection.as_ref());
+            a = shape_on_gpu(canvas, gpu, targets, area, &layer_bounds, st.selection.as_ref());
             on_gpu = on_gpu.min(ms(t));
             let t = std::time::Instant::now();
             b = shape_read_back(canvas, gpu, targets, area, st.selection.as_ref());
@@ -7166,7 +7171,9 @@ fn actual_selection_copy_capacity_and_destination_proof_preserve_redo_and_exact_
     assert!(!copied.0.has_room(1));
     let expected = available
         .5
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .zip(&available.3.as_ref().unwrap().data)
         .flat_map(|(px, &m)| px.iter().map(move |&v| ((u16::from(v) * u16::from(m) + 127) / 255) as u8))
         .collect::<Vec<_>>();
@@ -7175,7 +7182,7 @@ fn actual_selection_copy_capacity_and_destination_proof_preserve_redo_and_exact_
         st.flush();
         st.canvas.as_ref().unwrap().read_layer(st.gpu.as_ref().unwrap(), menrva_engine::document::LayerId(id)).unwrap()
     };
-    assert!(expected.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255));
+    assert!(expected.as_chunks::<4>().0.iter().any(|&[_, _, _, a]| a > 0 && a < 255));
     assert_eq!(actual(), expected);
     assert!(s.undo().is_some());
     let restored = snap();
@@ -10644,6 +10651,16 @@ fn a_cmyk_canvas_s_reference_window_shows_its_colours_as_the_canvas_does() {
     assert_eq!(rgb_window, purple, "an RGB canvas's window keeps its numbers");
 }
 
+/// Separate the sampled wall time (which includes scheduling) from the
+/// thread's recorded contended take and its previous holder.
+fn report_read_contention() {
+    if let Some((wait, _)) = crate::held::take_longest_wait() {
+        println!("longest contended take {wait:?} behind {}", crate::held::longest_wait_behind());
+    } else {
+        println!("no contended take recorded");
+    }
+}
+
 /// Watches `s`'s canvas from a thread of its own until `done`: how long each take of it waited, at
 /// most (a touch on the app's thread waits so).
 fn watch_waits(
@@ -10659,6 +10676,7 @@ fn watch_waits(
             most = most.max(asked.elapsed());
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+        report_read_contention();
         most
     })
 }
@@ -10934,13 +10952,30 @@ fn reads_wait_for_the_gpus_copy_with_the_canvas_let_go() {
         }
         renders *= 2;
     }
-    type Read = Box<dyn Fn(&CanvasSession) -> bool + Send + Sync>;
+    struct Image {
+        size: (u32, u32),
+        pick: Option<(Option<u32>, bool)>,
+        pixels: Vec<u8>,
+    }
+    type Read = Box<dyn Fn(&CanvasSession) -> Option<Image> + Send + Sync>;
     let reads: [(&str, Read); 2] = [
-        ("the eyedropper's read", Box::new(|s| s.pick(500.0, 500.0, 64).is_some())),
-        ("a layer's thumbnail", Box::new(move |s| s.layer_thumbnail(current, 64).is_some())),
+        (
+            "the eyedropper's read",
+            Box::new(|s| {
+                let p = s.pick(500.0, 500.0, 64)?;
+                Some(Image { size: (p.side, p.side), pick: Some((p.rgb, p.from_layer)), pixels: p.pixels })
+            }),
+        ),
+        (
+            "a layer's thumbnail",
+            Box::new(move |s| {
+                let t = s.layer_thumbnail(current, 64)?;
+                Some(Image { size: (t.width, t.height), pick: None, pixels: t.rgba })
+            }),
+        ),
     ];
     for (name, read) in reads {
-        assert!(read(&s), "{name} read nothing");
+        let expected = read(&s).expect("warm read");
         let read = Arc::new(read);
         let _ = keep_gpu_busy(&s, renders);
         let done = Arc::new(AtomicBool::new(false));
@@ -10950,15 +10985,15 @@ fn reads_wait_for_the_gpus_copy_with_the_canvas_let_go() {
             let (s, read) = (Arc::clone(&s), Arc::clone(&read));
             std::thread::spawn(move || {
                 let started = Instant::now();
-                let ok = read(&s);
-                (ok, started.elapsed())
+                let image = read(&s);
+                (image, started.elapsed())
             })
         };
         while !reader.is_finished() {
             let _ = gpu.device.poll(menrva_gpu::wgpu::PollType::Poll);
             std::thread::sleep(Duration::from_millis(1));
         }
-        let (ok, took) = reader.join().unwrap();
+        let (image, took) = reader.join().unwrap();
         done.store(true, Ordering::Relaxed);
         let waited = watcher.join().unwrap();
         println!(
@@ -10966,7 +11001,10 @@ fn reads_wait_for_the_gpus_copy_with_the_canvas_let_go() {
             took.as_secs_f64() * 1000.0,
             waited.as_secs_f64() * 1000.0
         );
-        assert!(ok, "{name} read nothing");
+        let actual = image.expect("read under load");
+        assert_eq!(actual.size, expected.size, "{name} size");
+        assert_eq!(actual.pick, expected.pick, "{name} colour and source");
+        assert_eq!(differ(&expected.pixels, &actual.pixels), (0, 0), "{name} pixels");
         if took >= Duration::from_millis(20) {
             assert!(waited * 2 <= took, "{name} held the canvas through the GPU's wait: {waited:?} of {took:?}");
         }
@@ -11894,6 +11932,21 @@ fn a_layer_s_options_follow_what_it_is() {
     assert!(s.set_layer_locked(mask, true));
     assert!(options(mask).is_empty());
     assert!(s.set_layer_locked(mask, false));
+    // An unshown new artwork holds the actual white mask source. A merge
+    // must wait until that source has been uploaded, rather than discard it.
+    assert!(!s.merge_mask(bottom));
+    assert_eq!(options(bottom), with_mask);
+    {
+        let st = s.shared.lock();
+        assert!(st.pixels_waiting());
+        assert!(st.pending_pixels.iter().any(|(id, _)| id.0 == mask));
+    }
+    let gpu = Gpu::headless().expect("merge-mask qualification requires an actual GPU backend"); // i18n: literal
+    crate::history_size_tests::show(&s, &gpu);
+    {
+        let st = s.shared.lock();
+        assert!(st.canvas.is_some() && st.pending_pixels.is_empty());
+    }
     // chosen, the mask goes into its layer; with none left, Mask is back
     assert!(s.merge_mask(bottom));
     assert!(s.layers().iter().all(|l| l.kind != LayerType::Mask));
@@ -12858,6 +12911,11 @@ fn playing_an_animation_draws_each_frame_within_its_time() {
     assert!(s.set_animation_assist(true));
     let gpu = s.shared.lock().gpu.clone().unwrap();
     let view = window_view(&s, 1600);
+    // A separate, explicitly opted-in diagnostic run; ordinary gate below is unchanged.
+    if std::env::var("MENRVA_ANIMATION_PHASE_DIAGNOSTICS").as_deref() == Ok("1") {
+        trace_animation_playback(&s, &gpu, &view, FRAMES);
+        return;
+    }
     let draw = || {
         let started = Instant::now();
         s.draw(
@@ -12901,6 +12959,132 @@ fn playing_an_animation_draws_each_frame_within_its_time() {
     println!(
         "playing {FRAMES} frames of a 2048 canvas on this GPU: median {:.2} ms, longest {:.2} ms a frame \
          (a still frame {:.2} ms; a frame's time at 24 a second {:.1} ms)",
+        median.as_secs_f64() * 1000.0,
+        longest.as_secs_f64() * 1000.0,
+        still.as_secs_f64() * 1000.0,
+        budget.as_secs_f64() * 1000.0
+    );
+    assert!(longest < budget, "a frame took {longest:?}, over a frame's time {budget:?}");
+}
+
+/// Same test fixture and deadline, with extra observation only in an explicitly opted-in run.
+/// GPU timestamp receipts may arrive a cohort late; no extra draw, poll, wait or readback is issued.
+fn trace_animation_playback(s: &CanvasSession, gpu: &Gpu, view: &menrva_gpu::wgpu::TextureView, frames: u32) {
+    use std::time::{Duration, Instant};
+
+    let ids: [u64; 12] = s.animation_frames().try_into().expect("the playback fixture has twelve frames");
+    assert_eq!(ids.len(), frames as usize);
+    let snapshot = || {
+        let st = s.shared.lock();
+        let c = st.canvas.as_ref().unwrap();
+        let resident = ids.map(|id| c.layer_on_gpu(menrva_engine::document::LayerId(id)));
+        (
+            [
+                st.frames,
+                c.composites(),
+                c.composited_pixels(),
+                c.layers_composited(),
+                c.layers_left_out(),
+                c.copied_pixels(),
+            ],
+            (c.resident_budget(), c.history_bytes(), c.most_resident(), resident),
+            (c.play_frame(), c.busy(), c.packing(), c.wants_frame()),
+            (c.last_copies_read(), c.last_shown_cost(), c.last_render(), gpu.errors()),
+        )
+    };
+    // Only collect the timestamps already being gathered by the renderer, without waiting for any.
+    let pass_times = || s.shared.lock().canvas.as_mut().and_then(|c| c.take_pass_times());
+    let initial = snapshot();
+    let initial_passes = pass_times();
+    let mut rows = Vec::with_capacity(3 + 10 + 3 * frames as usize);
+    let mut draw = |phase: u32, slot: u32, frame: Option<u32>| {
+        let work_before = menrva_gpu::work_here();
+        let waited_before = menrva_gpu::gpu_waited_here();
+        let started = Instant::now();
+        if let Some(frame) = frame {
+            s.set_play_frame(Some(frame));
+        }
+        let draw_started = Instant::now();
+        s.draw(
+            view,
+            menrva_gpu::wgpu::TextureFormat::Rgba8Unorm,
+            (1600, 1600),
+            menrva_engine::profile::Profile::Srgb,
+            draw_started,
+        );
+        let returned = Instant::now();
+        let (done, drawn) = std::sync::mpsc::channel();
+        gpu.queue.on_submitted_work_done(move || {
+            let _ = done.send(());
+        });
+        let registered = Instant::now();
+        let mut polls = 0u64;
+        while drawn.try_recv().is_err() {
+            let _ = gpu.device.poll(menrva_gpu::wgpu::PollType::Poll);
+            std::thread::sleep(Duration::from_micros(200));
+            polls += 1;
+        }
+        let completed = Instant::now();
+        let elapsed = completed.duration_since(if frame.is_some() { started } else { draw_started });
+        // Everything below is outside the measured interval. No per-frame log formatting or output.
+        let work = menrva_gpu::work_here().since(work_before);
+        let waited = menrva_gpu::gpu_waited_here().saturating_sub(waited_before);
+        rows.push((
+            (phase, slot, frame),
+            [
+                draw_started.duration_since(started).as_nanos(),
+                returned.duration_since(draw_started).as_nanos(),
+                registered.duration_since(returned).as_nanos(),
+                completed.duration_since(registered).as_nanos(),
+                elapsed.as_nanos(),
+            ],
+            (polls, work.submissions, work.passes, work.stamps, waited.as_nanos()),
+            snapshot(),
+        ));
+        elapsed
+    };
+    for slot in 0..3 {
+        draw(0, slot, None);
+    }
+    let setup_passes = pass_times();
+    let still = (0..10).map(|slot| draw(1, slot, None)).max().unwrap_or_default();
+    let still_passes = pass_times();
+    let sequence = s.animation_sequence();
+    let mut times = Vec::with_capacity(2 * frames as usize);
+    let mut played_passes = Vec::with_capacity(3);
+    for round in 0..3 {
+        for slot in s.animation_played_places() {
+            let took = draw(round + 2, slot, Some(sequence[slot as usize]));
+            if round > 0 {
+                times.push(took);
+            }
+        }
+        played_passes.push(pass_times());
+    }
+    s.set_play_frame(None);
+    println!(
+        "animation phase observations (separate opt-in run; not presentation): {:?}; frame IDs {ids:?}",
+        gpu.adapter.get_info()
+    );
+    println!(
+        "snapshot columns: frames/composites/composited pixels/layers composited/layers left out/copied pixels; budget/history/most/resident by ID; play/busy/packing/wants frame; copies/shown work/render/errors"
+    );
+    println!("initial snapshot: {initial:?}");
+    println!(
+        "rows: (phase 0 setup, 1 still, 2 warm playback, 3-4 measured; slot; frame index); ns set/draw/register/callback tail/total; polls/submissions/render passes/stamps/wrapped GPU wait ns; post-frame snapshot"
+    );
+    for row in rows {
+        println!("{row:?}");
+    }
+    println!(
+        "available GPU timestamp cohorts (may contain earlier work or omit pending receipts): initial {initial_passes:?}; setup {setup_passes:?}; still {still_passes:?}; playback {played_passes:?}"
+    );
+    assert_eq!(times.len(), 2 * frames as usize);
+    times.sort();
+    let (median, longest) = (times[times.len() / 2], times[times.len() - 1]);
+    let budget = Duration::from_secs_f64(1.0 / 24.0);
+    println!(
+        "opt-in animation phases: median {:.2} ms, longest {:.2} ms, still {:.2} ms; budget {:.1} ms",
         median.as_secs_f64() * 1000.0,
         longest.as_secs_f64() * 1000.0,
         still.as_secs_f64() * 1000.0,
@@ -15255,20 +15439,20 @@ fn procedural_tip_native_studio_preview_and_actual_selected_canvas_mark() {
         assert_eq!(s.studio_source_picture(Shape), mask);
         // Genuine native studio renderer, not the workshop's grayscale tip image.
         let preview = s.studio_preview(530, 162).expect("native Studio sample").rgba;
-        assert!(preview.chunks_exact(4).filter(|p| p[3] > 0).count() > 50);
+        assert!(preview.as_chunks::<4>().0.iter().filter(|&&[_, _, _, a]| a > 0).count() > 50);
         previews.push(preview);
         s.studio_end(true);
         let layer = s.add_layer();
         s.stroke_begin(PointerKind::Finger, vec![sample(128.0, 128.0, 100.0 * i as f64)]);
         s.stroke_end(vec![]);
         let rgba = s.shared.lock().layer_pixels(menrva_engine::document::LayerId(layer)).unwrap();
-        let alpha: Vec<_> = rgba.chunks_exact(4).map(|p| p[3]).collect();
+        let alpha: Vec<_> = rgba.as_chunks::<4>().0.iter().map(|&[_, _, _, a]| a).collect();
         let covered = alpha.iter().filter(|&&a| a > 32).count();
         assert!(covered > 20, "actual admitted selected mark: {family:?}, {covered}");
         assert_eq!(alpha[0], 0);
         println!(
             "actual procedural tip {family:?}: {covered} canvas alpha>32; {} native Studio preview alpha>0",
-            previews.last().unwrap().chunks_exact(4).filter(|p| p[3] > 0).count()
+            previews.last().unwrap().as_chunks::<4>().0.iter().filter(|&&[_, _, _, a]| a > 0).count()
         );
         marks.push(alpha);
     }
@@ -15340,11 +15524,16 @@ fn issue_64_round_pen_reported_three_sample_taps_eleven_sample_dabs_and_library_
         draw(160.0, 276.0, 0.0, 3, 1.0, at);
         let rgba = s.shared.lock().layer_pixels(id).expect("actual committed native paint");
         let total = |lo: usize, hi: usize| {
-            rgba[(lo * 320 * 4)..(hi * 320 * 4)].chunks_exact(4).map(|p| u64::from(p[3])).sum::<u64>()
+            rgba[(lo * 320 * 4)..(hi * 320 * 4)]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&[_, _, _, a]| u64::from(a))
+                .sum::<u64>()
         };
         let sums = [total(0, 72), total(72, 152), total(152, 236)];
         let full = rgba[(236 * 320 * 4)..].to_vec();
-        assert!(sums.iter().all(|&n| n > 0) && full.chunks_exact(4).any(|p| p[3] > 0));
+        assert!(sums.iter().all(|&n| n > 0) && full.as_chunks::<4>().0.iter().any(|&[_, _, _, a]| a > 0));
         assert!(s.delete_layer(id.0), "leave one ordinary active layer");
         (sums, full)
     };
@@ -15414,8 +15603,8 @@ fn stroke_lab_actual_studio_original_current_gpu_trace_and_nonmutation() {
     let before = s.studio_stroke_lab(Scenario::Uniform, 32).expect("actual paired native preview");
     assert!(before.same_final_stamps);
     assert_eq!(before.original.dabs, before.current.dabs);
-    assert!(before.original.image.rgba.chunks_exact(4).filter(|p| p[3] > 0).count() > 50);
-    assert!(before.current.image.rgba.chunks_exact(4).filter(|p| p[3] > 0).count() > 50);
+    assert!(before.original.image.rgba.as_chunks::<4>().0.iter().filter(|&&[_, _, _, a]| a > 0).count() > 50);
+    assert!(before.current.image.rgba.as_chunks::<4>().0.iter().filter(|&&[_, _, _, a]| a > 0).count() > 50);
     assert_eq!(s.saved_brush_library(), library);
     let doc_before = s.shared.lock().doc.clone();
     s.set_studio_setting("spacing".into(), 0.9);
@@ -19740,7 +19929,7 @@ fn explicit_memory_trim_releases_dormant_full_native_sources_not_paint() {
         c.end_stroke();
         c.render_finished(g, &mut st.doc);
         let pixels = c.read_layer(g, id).unwrap();
-        assert!(pixels.chunks_exact(4).any(|p| p[3] > 0));
+        assert!(pixels.as_chunks::<4>().0.iter().any(|&[_, _, _, a]| a > 0));
         (id, pixels, c.full_image_bytes(), c.steps_made())
     };
     assert!(bytes > 0);
@@ -23511,19 +23700,44 @@ fn a_studio_slider_swept_draws_only_the_newest_sample_stroke_and_stays_quick() {
     assert!(*drawn >= 1, "{drawn} {last}");
     // 41 asks let go together, quicker than any GPU draws a stroke: the newest alone is drawn (the
     // first to take its turn too, should it have taken it before the others had asked)
+    use std::sync::atomic::Ordering::SeqCst;
+    // A barrier alone only releases workers before their requests arrive.
+    // On a busy host, some workers can be scheduled after a whole draw.
+    // Hold the real drawing turn until all 41 have actually registered.
+    let turn = crate::brushes::studio_preview_turn_for_test();
+    let first = s.shared.studio_previews.load(SeqCst);
+    let newest_ask = first.wrapping_add(41);
     let gate = std::sync::Arc::new(std::sync::Barrier::new(41));
     let at_once: Vec<_> = (0..41)
         .map(|_| {
             let (asker, gate) = (std::sync::Arc::clone(&s), std::sync::Arc::clone(&gate));
             std::thread::spawn(move || {
                 gate.wait();
-                asker.studio_preview(1060, 324).is_some()
+                crate::brushes::studio_preview_admission_for_test(&asker, 1060, 324)
             })
         })
         .collect();
-    let burst = at_once.into_iter().map(|h| h.join().unwrap_or(false)).filter(|&d| d).count();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while s.shared.studio_previews.load(SeqCst) != newest_ask && std::time::Instant::now() < until {
+        std::thread::yield_now();
+    }
+    let registered = s.shared.studio_previews.load(SeqCst);
+    // Release the real turn even when registration timed out, before joining.
+    drop(turn);
+    let results: Vec<_> = at_once.into_iter().map(|h| h.join().expect("real Studio request worker")).collect();
+    assert_eq!(registered, newest_ask, "not all 41 asks were admitted together");
+    let mut asks: Vec<_> = results.iter().map(|(ask, _)| ask.wrapping_sub(first)).collect();
+    asks.sort_unstable();
+    assert_eq!(asks, (1..=41).collect::<Vec<_>>());
+    let burst = results.iter().filter(|(_, image)| image.is_some()).count();
     eprintln!("41 asked at once: {burst} drawn");
     assert!((1..=2).contains(&burst), "{burst} of 41 asked at once drawn");
+    assert_eq!(burst, 1, "all 41 requests were admitted before the drawing turn");
+    let (ask, image) = results.into_iter().find_map(|(ask, image)| image.map(|image| (ask, image))).unwrap();
+    assert_eq!(ask, newest_ask, "only the actual newest request may return its sample");
+    assert_eq!((image.width, image.height), (1060, 324));
+    assert_eq!(image.rgba.len(), 1060 * 324 * 4);
+    assert!(image.rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0), "the sample really shows a stroke");
     // nothing piles up: done within two strokes' time of the last step, or (on a machine busy
     // enough to slow every stroke) at least four times sooner than the old way, timed alongside
     assert!(
@@ -27345,6 +27559,58 @@ fn a_long_press_reloads_the_selection_last_made() {
     assert_eq!(mask(&s), round);
 }
 
+/// The fastest completed run still has to meet the frame bound. Check all
+/// completed runs against the original pixels before choosing by time alone.
+fn checked_brush_runs(
+    name: &str,
+    at_once: &[u8],
+    mut draw: impl FnMut() -> Option<(Vec<u8>, u64, std::time::Duration)>,
+) -> Option<(u64, std::time::Duration)> {
+    let mut best = None;
+    for run in 1..=3 {
+        let Some((paced, work, elapsed)) = draw() else {
+            continue;
+        };
+        let delta = differ(at_once, &paced);
+        println!(
+            "{name} paced run {run}: slowest frame {elapsed:?}, largest channel delta and changed channels {delta:?}"
+        );
+        assert_eq!(delta, (0, 0), "{name}: paced run {run} unlike all at once");
+        if best.is_none_or(|(_, earlier)| elapsed < earlier) {
+            best = Some((work, elapsed));
+        }
+        if elapsed <= std::time::Duration::from_millis(200) {
+            break;
+        }
+    }
+    best
+}
+
+#[test]
+fn a_missing_brush_retry_cannot_hide_a_measured_overrun() {
+    use std::time::Duration;
+    let pixel = [1, 2, 3, 255];
+    let slow = (pixel.to_vec(), 9, Duration::from_millis(438));
+    let slower = (pixel.to_vec(), 7, Duration::from_millis(450));
+    let mut runs = [Some(slow.clone()), None, Some(slower)].into_iter();
+    assert_eq!(checked_brush_runs("retry", &pixel, || runs.next().unwrap()), Some((9, slow.2)));
+    let mut runs = [None, Some(slow), Some((pixel.to_vec(), 5, Duration::from_millis(200)))].into_iter();
+    assert_eq!(checked_brush_runs("retry", &pixel, || runs.next().unwrap()), Some((5, Duration::from_millis(200))));
+    assert_eq!(checked_brush_runs("missing", &pixel, || None), None);
+}
+
+#[test]
+#[should_panic(expected = "paced run 1 unlike all at once")]
+fn a_faster_brush_retry_cannot_hide_a_changed_channel() {
+    use std::time::Duration;
+    let mut runs = [
+        Some((vec![1, 2, 2, 255], 9, Duration::from_millis(438))),
+        Some((vec![1, 2, 3, 255], 9, Duration::from_millis(150))),
+    ]
+    .into_iter();
+    let _ = checked_brush_runs("retry", &[1, 2, 3, 255], || runs.next().unwrap());
+}
+
 /// The library's first brush (set, place) `wanted` says yes to.
 /// Stamps laid in a stroke's textures in a frame that shows the canvas go no faster than the GPU
 /// gets through them in a while (see `PACED_MOST_MS`), the rest left to the frames after: a heavy
@@ -27369,14 +27635,14 @@ fn a_heavy_brushs_stamps_are_laid_a_frames_share_at_a_time_and_come_out_the_same
     let (width, height) = (2560u32, 1600u32);
     // (`paced`: none, at a crawl taken as the GPU's pace, at a set share, or at its own; the layer,
     // the most work a frame laid, and the slowest frame's GPU work)
-    #[derive(Clone, Copy, PartialEq)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
     enum Pace {
         Off,
         Crawl,
         Share,
         Own,
     }
-    let drawn = |name: &str, pace: Pace| -> Option<(Vec<u8>, u64, u64, Duration)> {
+    let drawn = |name: &str, pace: Pace| -> Option<(Vec<u8>, u64, Duration)> {
         let gpu = Gpu::headless().ok()?;
         let s = CanvasSession::new(width, height);
         {
@@ -27429,17 +27695,55 @@ fn a_heavy_brushs_stamps_are_laid_a_frames_share_at_a_time_and_come_out_the_same
             view_formats: &[],
         });
         let view = target.create_view(&Default::default());
+        // Separate diagnostic only. Keep the existing flush timer and every draw and comparison.
+        let observe = std::env::var("MENRVA_HEAVY_BRUSH_DIAGNOSTICS").as_deref() == Ok("1");
+        let mut previous = None;
+        let mut peak = None;
+        let mut drained = [false; 3];
         let started = Instant::now();
         let mut slowest = Duration::ZERO;
+        let mut slowest_frame = None;
+        let mut ordinal = 0;
         let mut frame = |s: &CanvasSession| -> bool {
-            let more = {
+            let before = observe.then(|| (Instant::now(), menrva_gpu::gpu_waited_here(), menrva_gpu::work_here()));
+            let mut context = None;
+            let (more, note) = {
                 let mut st = s.shared.lock();
                 st.draw_frame(&view, format, (width, height), menrva_engine::profile::Profile::Srgb, started);
-                st.needs_frame || st.canvas.as_ref().is_some_and(|c| c.lays_over_frames())
+                let more = st.needs_frame || st.canvas.as_ref().is_some_and(|c| c.lays_over_frames());
+                if observe {
+                    context = st.canvas.as_ref().map(|c| {
+                        (
+                            c.strokes_ended(),
+                            c.has_stroke(),
+                            c.dry_share_said(),
+                            c.last_ms(),
+                            c.kept_up(),
+                            c.paced_spent().1,
+                        )
+                    });
+                }
+                (more, st.canvas.as_ref().map(|c| c.last_render()))
             };
+            let entering = observe.then(menrva_gpu::gpu_waited_here);
             let t = Instant::now();
             gpu.flush();
-            slowest = slowest.max(t.elapsed());
+            let elapsed = t.elapsed();
+            if elapsed > slowest {
+                slowest = elapsed;
+                slowest_frame = Some((ordinal, note));
+                if let (Some((began, waited, work)), Some(entering)) = (before, entering) {
+                    let pre_wait = entering.saturating_sub(waited);
+                    let flush_wait = menrva_gpu::gpu_waited_here().saturating_sub(entering);
+                    let work = menrva_gpu::work_here().since(work);
+                    peak =
+                        Some((ordinal, t.duration_since(began), pre_wait, flush_wait, work, previous, context, more));
+                }
+            }
+            if observe {
+                previous = note;
+            }
+            ordinal += 1;
             more
         };
         frame(&s);
@@ -27465,37 +27769,48 @@ fn a_heavy_brushs_stamps_are_laid_a_frames_share_at_a_time_and_come_out_the_same
             s.stroke_end(vec![at(111)]);
             for _ in 0..2000 {
                 if !frame(&s) {
+                    if observe {
+                        drained[n as usize] = true;
+                    }
                     break;
                 }
             }
         }
+        println!("{name} {pace:?} slowest flush {slowest:?}, frame (0 = initial) and last render {slowest_frame:?}");
+        if let Some((frame, pre, pre_wait, flush_wait, work, prior, context, more)) = peak {
+            // Wait times are nested wall times. Thread work includes the empty flush submission.
+            println!(
+                "HEAVY {name} {pace:?} frame={frame} pre_flush_ns={} pre_wait_ns={} flush_ns={} flush_wait_ns={} \
+                 submissions={} passes={} stamp_work={} prior={prior:?} \
+                 (ended,open,dry,last_estimate_ms,kept,uploaded)={context:?} more={more} drained={drained:?}",
+                pre.as_nanos(),
+                pre_wait.as_nanos(),
+                slowest.as_nanos(),
+                flush_wait.as_nanos(),
+                work.submissions,
+                work.passes,
+                work.stamps,
+            );
+        }
         let (most, _) = s.shared.lock().canvas.as_ref()?.dry_laid_most();
         let current = s.layers().iter().find(|l| l.current).map_or(0, |l| l.id);
-        Some((layer_rgba(&s, current), most, 0, slowest))
+        Some((layer_rgba(&s, current), most, slowest))
     };
     let ms = |d: Duration| d.as_secs_f64() * 1e3;
     for name in ["Quicksilver", "Verbena"] {
         let (
-            Some((at_once, most_at_once, _, slowest_at_once)),
+            Some((at_once, most_at_once, slowest_at_once)),
             Some((crawl, most_crawl, ..)),
             Some((share, most_share, ..)),
         ) = (drawn(name, Pace::Off), drawn(name, Pace::Crawl), drawn(name, Pace::Share))
         else {
             continue;
         };
-        // the GPU's own pace: the quietest of up to three runs (other tests' GPU work beside it can
-        // hold a frame up)
-        let mut own = drawn(name, Pace::Own);
-        for _ in 0..2 {
-            if own.as_ref().is_some_and(|o| o.3 <= Duration::from_millis(200)) {
-                break;
-            }
-            let again = drawn(name, Pace::Own);
-            if again.as_ref().map(|a| a.3) < own.as_ref().map(|o| o.3) {
-                own = again;
-            }
-        }
-        let Some((paced, most_paced, _, slowest)) = own else { continue };
+        assert_eq!(at_once.len(), width as usize * height as usize * 4, "{name} layer extent");
+        assert_eq!(differ(&at_once, &crawl), (0, 0), "{name}: laid at a crawl unlike all at once");
+        assert_eq!(differ(&at_once, &share), (0, 0), "{name}: laid at a set share unlike all at once");
+        let (most_paced, slowest) = checked_brush_runs(name, &at_once, || drawn(name, Pace::Own))
+            .expect("no paced run after three completed reference draws");
         println!(
             "{name}: the most work a frame laid {most_at_once} at once, {most_crawl} at a crawl, {most_share} at a set share, \
              {most_paced} at the GPU's pace; the slowest frame's GPU work {:.1} ms at once, {:.1} ms at the GPU's pace",
@@ -27512,9 +27827,6 @@ fn a_heavy_brushs_stamps_are_laid_a_frames_share_at_a_time_and_come_out_the_same
         // within the most a frame may take (`PACED_MOST_MS`, 150 ms of the GPU as seen), with room
         // for other tests' GPU work beside it
         assert!(slowest <= Duration::from_millis(200), "{name}: a frame's GPU work took {slowest:?}");
-        assert_eq!(differ(&at_once, &crawl), (0, 0), "{name}: laid at a crawl unlike all at once");
-        assert_eq!(differ(&at_once, &share), (0, 0), "{name}: laid at a set share unlike all at once");
-        assert_eq!(differ(&at_once, &paced), (0, 0), "{name}: laid at the GPU's pace unlike all at once");
     }
 }
 
@@ -30494,10 +30806,11 @@ impl Drop for LoopRunning {
             st.stop = true;
             self.shared.wake.notify_all();
         }
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
-        self.shared.lock().stop = false;
+        let mut st = match self.thread.take() {
+            Some(t) => self.shared.join_frame_thread(t),
+            None => self.shared.lock(),
+        };
+        st.stop = false;
     }
 }
 
@@ -30919,10 +31232,11 @@ impl Drop for SwapchainRunning {
             st.stop = true;
             self.shared.wake.notify_all();
         }
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
-        self.shared.lock().stop = false;
+        let mut st = match self.thread.take() {
+            Some(t) => self.shared.join_frame_thread(t),
+            None => self.shared.lock(),
+        };
+        st.stop = false;
     }
 }
 
@@ -31758,15 +32072,26 @@ fn a_wet_dual_brushs_stroke_gone_back_to_a_mark_ends_as_with_its_second_put_toge
                 }
                 frame();
             }
+            let st = s.shared.lock();
+            let canvas = st.canvas.as_ref().expect("actual wet dual canvas");
+            assert!(!canvas.wants_frame(), "a frame still owed: {}", canvas.queued_work());
+            assert!(canvas.queued_work().is_empty(), "stroke work still queued: {}", canvas.queued_work());
+            assert!(st.stroke.is_none() && !canvas.has_stroke(), "a stroke still open");
         };
         {
             let mut st = s.shared.lock();
             let canvas = st.canvas.as_mut()?;
-            // a piece of a stroke's end a frame, paint laid in place all at once, and no render cut
-            // for taking long to record: the same frames each time, whatever the time. (A render
-            // cut so, the PC busy, left its paint a level apart on a few pixels, on any backend)
+            // A piece of the stroke's end a frame, but neither the paint nor its dry second
+            // paced by measured GPU throughput. Otherwise their different synthesis costs can
+            // split different frames even with the record timer disabled. Compare the two
+            // synthesis orders, not two independently measured pacing schedules.
             canvas.set_relay_at_once(std::time::Duration::ZERO);
             canvas.set_in_place_paced(false);
+            canvas.set_dry_paced(false, None);
+            // The per-frame switches above still leave pieces_within cutting both parts
+            // by measured rates. Use the fixed work_at_once cuts on both runs. This
+            // pacing control leaves the actual GPU and the one-piece relay unchanged.
+            canvas.pace_as_on_gl(true);
             canvas.set_record_most(std::time::Duration::MAX);
             canvas.join_synthesis(joined);
         }
@@ -31809,9 +32134,13 @@ fn a_wet_dual_brushs_stroke_gone_back_to_a_mark_ends_as_with_its_second_put_toge
                 }
                 frame();
             }
+            // An actual live rewind owner can retain mark storage only when its compute
+            // path was constructed and admitted. Read it before the lift retires the stroke.
+            let marks_at_lift = s.shared.lock().canvas.as_ref().expect("actual wet dual canvas").rewinds_made();
             s.stroke_end(vec![]);
             frame();
             settle();
+            marks_at_lift
         };
         // slow and waving, fast across, then pressed from nothing to full along a line
         stroke(24, &|k, _| {
@@ -31819,10 +32148,23 @@ fn a_wet_dual_brushs_stroke_gone_back_to_a_mark_ends_as_with_its_second_put_toge
             pen(150.0 + t * 2.5, 220.0 + 30.0 * (t * 0.05).sin(), 0.5 + 0.3 * (t * 0.07).sin(), 0.3, 1.0, k)
         });
         stroke(8, &|k, _| pen(100.0 + k as f32 * 40.0, 420.0 + k as f32 * 8.0, 0.8, 0.2, 0.5, k));
-        stroke(20, &|k, n| {
+        let rewinds = || s.shared.lock().canvas.as_ref().expect("actual wet dual canvas").rewinds_made();
+        let (made_before, rewound_before, _) = rewinds();
+        let (made_at_lift, _, rewind_bytes) = stroke(20, &|k, n| {
             let t = k as f32 / (n - 1) as f32;
             pen(120.0 + k as f32 * 16.0, 640.0, (t * 1.02).clamp(0.0, 1.0), 0.0, 0.0, k)
         });
+        let (made, rewound, _) = rewinds();
+        if rewind_bytes != 0 {
+            assert!(made_at_lift > made_before, "the final wet stroke made no mark before its lift");
+            assert!(rewound > rewound_before, "the final wet stroke went back to no mark");
+        }
+        // No live mark storage is legitimate on the fragment fallback. It also may mean
+        // that no rewind was admitted for this stroke. Keep the exact image comparison on
+        // all paths; a zero-byte receipt alone cannot qualify the mark-specific premise.
+        println!(
+            "wet dual (joined {joined}): marks {made_before}/{made_at_lift}/{made}, rewinds {rewound_before}/{rewound}, live rewind bytes at lift {rewind_bytes}"
+        );
         let current = s.layers().iter().find(|l| l.current).map_or(0, |l| l.id);
         Some(layer_rgba(&s, current))
     };
@@ -32460,21 +32802,32 @@ fn autosave_while_painting(side: u32, layers: usize, seconds: u64, app_budget: b
     let ids: Vec<u64> = s.layers().iter().map(|l| l.id).collect();
     // (window pixels: the canvas is fitted to the 1600 px window)
     let f = 1600.0 / 4096.0;
-    let stroke = |s: &CanvasSession, k: usize, paced: bool| {
+    let dir = std::env::temp_dir().join(format!("procraft-save-hold-{side}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.to_string_lossy().into_owned();
+    // Use the revision actually written to this folder. The second round of strokes is still dirty.
+    // Start with the first paced stroke down so even the first snapshot must include live painting.
+    let mut start_saver = Some(|| {
+        let kept = s.edits_saved().expect("the initial whole save");
+        assert_ne!(s.edits(), kept, "the second round of strokes must still be unsaved");
+        assert!(!s.shared.lock().idle(), "start the saver during the first paced stroke");
+        Arc::clone(&s).keep_saved_since(path.clone(), Duration::from_millis(3000), Duration::from_millis(250), kept);
+    });
+    let mut stroke = |s: &CanvasSession, k: usize, paced: bool| {
         let y = (200.0 + (k as f32 * 157.0) % 3600.0) * f;
         s.stroke_begin(PointerKind::Stylus, vec![sample(100.0 * f, y, 0.0)]);
         for i in 1..40 {
             let at = sample((100.0 + i as f32 * 90.0) * f, y + (i as f32 * 0.4).sin() * 200.0 * f, i as f64 * 8.0);
             s.stroke_add(vec![PenSample { pressure: 0.6, ..at }]);
             if paced {
+                if let Some(start) = start_saver.take() {
+                    start();
+                }
                 std::thread::sleep(Duration::from_millis(8));
             }
         }
         s.stroke_end(vec![]);
     };
-    let dir = std::env::temp_dir().join(format!("procraft-save-hold-{side}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let path = dir.to_string_lossy().into_owned();
     let stop = Arc::new(AtomicBool::new(false));
     let frames = draw_frames(&s, &stop);
     // every layer painted and saved, then painted again: each changed since the save
@@ -32491,7 +32844,6 @@ fn autosave_while_painting(side: u32, layers: usize, seconds: u64, app_budget: b
     std::thread::sleep(Duration::from_millis(500));
     let probing = Arc::new(AtomicBool::new(false));
     let prober = probe_holders(&s, &probing);
-    Arc::clone(&s).keep_saved(path.clone(), Duration::from_millis(3000), Duration::from_millis(250));
     // strokes on one layer one after another, as the autosave goes on
     assert!(s.select_layer(ids[0]));
     let started = Instant::now();
@@ -32500,9 +32852,10 @@ fn autosave_while_painting(side: u32, layers: usize, seconds: u64, app_budget: b
         stroke(&s, k, true);
         k += 1;
         std::thread::sleep(Duration::from_millis(60));
-        if s.edits_saved() != last {
+        let saved = s.edits_saved();
+        if saved.is_some() && saved != last {
             saves += 1;
-            last = s.edits_saved();
+            last = saved;
         }
     }
     let strokes = k - 200;
@@ -32522,6 +32875,14 @@ fn autosave_while_painting(side: u32, layers: usize, seconds: u64, app_budget: b
     let waits = prober.join().unwrap();
     let frames = frames.join().unwrap();
     let looks = s.shared.counts.autosave_looks.load(Ordering::Relaxed);
+    if saves == 0 {
+        for (what, from, to) in s.shared.counts.saver_steps() {
+            if from < started {
+                continue;
+            }
+            println!("  autosave at {:?} for {:?} during or after painting: {what}", from - started, to - from);
+        }
+    }
     // what was saved opens whole: every layer
     let opened = CanvasSession::open(path.clone()).unwrap();
     assert_eq!(opened.layers().len(), layers);

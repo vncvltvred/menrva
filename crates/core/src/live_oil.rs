@@ -59,14 +59,14 @@ impl OilReliefPreset {
         Some(Parameters { layout, ..Parameters::default() })
     }
     pub(crate) fn contact_bank(self) -> Option<(u64, &'static MaskBank)> {
-        static BANKS: [std::sync::OnceLock<MaskBank>; 3] = [const { std::sync::OnceLock::new() }; 3];
+        static BANKS: [std::sync::OnceLock<Option<MaskBank>>; 3] = [const { std::sync::OnceLock::new() }; 3];
         let p = self.bristle_parameters()?;
         let index = match p.layout {
             Layout::Round => 0,
             Layout::Flat => 1,
             Layout::Fan => 2,
         };
-        let bank = BANKS[index].get_or_init(|| MaskBank::build(p).expect("authored bounded bristle parameters"));
+        let bank = BANKS.get(index)?.get_or_init(|| MaskBank::build(p).ok()).as_ref()?;
         Some((0x5043_4252_4953_4c00 + index as u64, bank))
     }
 }
@@ -214,6 +214,13 @@ impl CanvasSession {
             }
             if let Some(why) = st.live_oil_why() {
                 st.live_oil_refuse(why);
+                self.shared.frame(st);
+                return false;
+            }
+            // None at stroke start selects the fixed tip. Admit a bristle bank
+            // before settling the current tool so a failed build cannot substitute it.
+            if preset.bristle_parameters().is_some() && preset.contact_bank().is_none() {
+                st.live_oil_refuse(crate::tr("Live Oil contact masks could not be admitted."));
                 self.shared.frame(st);
                 return false;
             }

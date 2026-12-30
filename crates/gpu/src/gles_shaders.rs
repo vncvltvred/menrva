@@ -44,6 +44,7 @@ pub(crate) const SHADERS: &[(&str, &str)] = &[
     ("crop", include_str!("shaders/crop.wgsl")),
     ("filter", include_str!("shaders/filter.wgsl")),
     ("liquify", include_str!("shaders/liquify.wgsl")),
+    ("liquify additive half blend check", crate::float_reads::LIQUIFY_BLEND),
     (
         "smudge",
         concat!(
@@ -197,8 +198,12 @@ fn translate_module(label: &str, module: &naga::Module) -> Vec<Translated> {
 #[test]
 fn every_shader_translates_for_opengl_es_3_1_and_3_2() {
     let outside = crate::canvas::outside_transform_source();
-    let shaders: Vec<_> =
-        SHADERS.iter().copied().chain([("transform with off-canvas tiles", outside.as_str())]).collect();
+    let oil = crate::canvas::oil_store_source();
+    let shaders: Vec<_> = SHADERS
+        .iter()
+        .copied()
+        .chain([("transform with off-canvas tiles", outside.as_str()), ("oil relief store", oil.as_str())])
+        .collect();
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/shaders");
     let mut files = 0;
     for entry in std::fs::read_dir(&dir).unwrap() {
@@ -430,9 +435,12 @@ fn no_shader_takes_derivatives_but_the_model_s_and_the_pad_s_grid() {
         })
     };
     let outside = crate::canvas::outside_transform_source();
+    let oil = crate::canvas::oil_store_source();
     let mut taking = Vec::new();
     let mut checked = 0;
-    for (label, source) in SHADERS.iter().copied().chain([("transform outside", outside.as_str())]) {
+    for (label, source) in
+        SHADERS.iter().copied().chain([("transform outside", outside.as_str()), ("oil relief store", oil.as_str())])
+    {
         let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{label}: {e}"));
         let takes = module.functions.iter().any(|(_, f)| by_derivatives(f))
             || module.entry_points.iter().any(|e| by_derivatives(&e.function));

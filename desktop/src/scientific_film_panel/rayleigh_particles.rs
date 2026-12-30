@@ -19,7 +19,7 @@ struct Hits {
 }
 pub(super) struct RayleighParticlesPanel {
     draft: Input,
-    evaluated: Comparison,
+    evaluated: Option<Comparison>,
     inspect: usize,
     notice: Option<Error>,
     #[cfg(test)]
@@ -28,11 +28,12 @@ pub(super) struct RayleighParticlesPanel {
 impl Default for RayleighParticlesPanel {
     fn default() -> Self {
         let draft = Input::default();
+        let evaluated = lab::compare(draft);
         Self {
             draft,
-            evaluated: lab::compare(draft).expect("bounded Rayleigh sphere example"), // i18n: literal — invariant.
+            notice: evaluated.as_ref().err().copied(),
+            evaluated: evaluated.ok(),
             inspect: 34,
-            notice: None,
             #[cfg(test)]
             hits: Hits::default(),
         }
@@ -44,66 +45,62 @@ fn use_ratio(v: Option<lab::Ratio>) -> String {
 impl RayleighParticlesPanel {
     #[cfg(test)]
     pub(super) fn evidence(&self) -> Comparison {
-        self.evaluated
+        self.evaluated.expect("admitted test comparison") // i18n: literal — test diagnostic.
     }
     fn evaluate(&mut self) {
         match lab::compare(self.draft) {
             Ok(c) => {
-                self.evaluated = c;
+                self.evaluated = Some(c);
                 self.notice = None;
             }
             Err(e) => self.notice = Some(e),
         }
     }
-    fn receipt(&self) -> String {
-        let c = &self.evaluated;
+    fn receipt(&self) -> Option<String> {
+        let c = self.evaluated.as_ref()?;
         let i = c.input;
         let mut s = String::new();
-        writeln!(&mut s, "menrva_virtual_rayleigh_spheres_independent_spectral_scattering_v1").unwrap();
+        writeln!(&mut s, "menrva_virtual_rayleigh_spheres_independent_spectral_scattering_v1").ok()?;
         writeln!(
             &mut s,
             "scope\tlossless_nonmagnetic_nondispersive_isolated_spheres_rayleigh_leading_order_not_pigment_appearance"
         )
-        .unwrap();
-        writeln!(&mut s, "radius_a_b_nm_q1024\t{}\t{}", i.radii[0], i.radii[1]).unwrap();
-        writeln!(&mut s, "absolute_medium_particle_indices_q1024\t{}\t{}", i.medium, i.particle).unwrap();
-        writeln!(&mut s, "common_particle_volume_ppm\t{}", i.volume_ppm).unwrap();
-        writeln!(&mut s, "signed_polarizability_factor_ratio\t{}", c.contrast).unwrap();
-        writeln!(&mut s,"cross_section_b_over_a\t{}\nbulk_b_over_a\t{}\nnumber_density_b_over_a\t{}\nper_sphere_380_over_780_nm\t{}",use_ratio(c.cross_section_ratio),use_ratio(c.bulk_ratio),use_ratio(c.number_ratio),use_ratio(c.short_long_ratio)).unwrap();
-        writeln!(&mut s, "inspected_vacuum_wavelength_nm\t{}", lab::wavelength(self.inspect)).unwrap();
+        .ok()?;
+        writeln!(&mut s, "radius_a_b_nm_q1024\t{}\t{}", i.radii[0], i.radii[1]).ok()?;
+        writeln!(&mut s, "absolute_medium_particle_indices_q1024\t{}\t{}", i.medium, i.particle).ok()?;
+        writeln!(&mut s, "common_particle_volume_ppm\t{}", i.volume_ppm).ok()?;
+        writeln!(&mut s, "signed_polarizability_factor_ratio\t{}", c.contrast).ok()?;
+        writeln!(&mut s,"cross_section_b_over_a\t{}\nbulk_b_over_a\t{}\nnumber_density_b_over_a\t{}\nper_sphere_380_over_780_nm\t{}",use_ratio(c.cross_section_ratio),use_ratio(c.bulk_ratio),use_ratio(c.number_ratio),use_ratio(c.short_long_ratio)).ok()?;
+        writeln!(&mut s, "inspected_vacuum_wavelength_nm\t{}", lab::wavelength(self.inspect)).ok()?;
         writeln!(
             &mut s,
             "population\tshortest_external_x\tshortest_internal_x\tconservative_upper_size_ratio\tnumber_density_per_m3"
         )
-        .unwrap();
-        for (j, r) in c.rows.iter().enumerate() {
+        .ok()?;
+        for (name, r) in ["A", "B"].into_iter().zip(&c.rows) {
             writeln!(
                 &mut s,
                 "{}\t{}\t{}\t{}\t{}",
-                ["A", "B"][j],
-                r.shortest_size[0],
-                r.shortest_size[1],
-                r.size_upper_bound,
-                r.number_density_per_m3
+                name, r.shortest_size[0], r.shortest_size[1], r.size_upper_bound, r.number_density_per_m3
             )
-            .unwrap();
+            .ok()?;
         }
-        writeln!(&mut s,"population\tvacuum_wavelength_nm\tscattering_efficiency\tsingle_sphere_cross_section_nm2\tindependent_bulk_scattering_per_m").unwrap();
-        for (j, r) in c.rows.iter().enumerate() {
+        writeln!(&mut s,"population\tvacuum_wavelength_nm\tscattering_efficiency\tsingle_sphere_cross_section_nm2\tindependent_bulk_scattering_per_m").ok()?;
+        for (name, r) in ["A", "B"].into_iter().zip(&c.rows) {
             for (k, b) in r.bands.iter().enumerate() {
                 writeln!(
                     &mut s,
                     "{}\t{}\t{}\t{}\t{}",
-                    ["A", "B"][j],
+                    name,
                     lab::wavelength(k),
                     b.efficiency,
                     b.cross_section_nm2,
                     b.independent_bulk_per_m
                 )
-                .unwrap();
+                .ok()?;
             }
         }
-        s
+        Some(s)
     }
     pub(super) fn show(&mut self, ui: &mut Ui) {
         ui.strong(tr("Rayleigh limit · particle size and optical scattering"));
@@ -111,16 +108,16 @@ impl RayleighParticlesPanel {
         ui.separator();
         ui.strong(tr("Declared virtual conditions (draft)"));
         ui.horizontal_wrapped(|ui| {
-            for (j, label) in
-                [tr("Sphere radius A (nanometers, per 1024)"), tr("Sphere radius B (nanometers, per 1024)")]
+            for ((label, _j), radius) in
+                [(tr("Sphere radius A (nanometers, per 1024)"), 0), (tr("Sphere radius B (nanometers, per 1024)"), 1)]
                     .into_iter()
-                    .enumerate()
+                    .zip(&mut self.draft.radii)
             {
                 ui.label(label);
-                let _r = ui.add(egui::DragValue::new(&mut self.draft.radii[j]).range(0..=lab::MAX_RADIUS));
+                let _r = ui.add(egui::DragValue::new(radius).range(0..=lab::MAX_RADIUS));
                 #[cfg(test)]
                 {
-                    self.hits.fields[j] = Some(_r.id);
+                    self.hits.fields[_j] = Some(_r.id);
                 }
             }
         });
@@ -179,12 +176,12 @@ impl RayleighParticlesPanel {
                 format!("{}: {why}", tr("Evaluated Rayleigh comparison unchanged")),
             );
         }
-        if self.draft != self.evaluated.input {
+        let Some(c) = &self.evaluated else { return };
+        if self.draft != c.input {
             ui.small(tr("Draft changed; curves, numeric inspection and Copy retain the last admitted population parameters until Evaluate succeeds."));
         }
         ui.separator();
         ui.strong(tr("Evaluated source conditions (frozen)"));
-        let c = &self.evaluated;
         ui.monospace(format!(
             "{} {} / {} (Q10) · {} {} / {} (Q10) · {} {}",
             tr("Radii A / B (nm)"),
@@ -204,7 +201,7 @@ impl RayleighParticlesPanel {
         ui.small(tr("At nonzero contrast, per-sphere cross section scales with radius to the sixth power and inverse vacuum wavelength to the fourth power. With the same positive amount of particle volume, number density scales as inverse radius cubed, so the independent bulk coefficient scales as radius cubed. Ratios where both quantities are zero are undefined, not one."));
         ui.separator();
         ui.horizontal_wrapped(|ui| {
-            for (_j, (i, label)) in [(0, "380"), (34, "550"), (80, "780")].into_iter().enumerate() {
+            for (_j, i, label) in [(0, 0, "380"), (1, 34, "550"), (2, 80, "780")] {
                 let button = ui.button(label);
                 #[cfg(test)]
                 {
@@ -235,13 +232,12 @@ impl RayleighParticlesPanel {
         spectrum_plot(ui, c, self.inspect, tr("Independent bulk scattering coefficient (m⁻¹)"), |b| {
             b.independent_bulk_per_m
         });
-        for (j, name) in [tr("Population A"), tr("Population B")].into_iter().enumerate() {
-            let r = &c.rows[j];
-            let b = r.bands[self.inspect];
+        for ((name, r), color) in [tr("Population A"), tr("Population B")].into_iter().zip(&c.rows).zip(COLORS) {
+            let Some(&b) = r.bands.get(self.inspect) else { continue };
             ui.separator();
             ui.horizontal(|ui| {
                 let (rect, _) = ui.allocate_exact_size(vec2(17., 7.), Sense::hover());
-                ui.painter().rect_filled(rect, 1., COLORS[j]);
+                ui.painter().rect_filled(rect, 1., color);
                 ui.strong(name);
             });
             number(ui, tr("Shortest-wavelength external size parameter"), r.shortest_size[0]);
@@ -264,8 +260,10 @@ impl RayleighParticlesPanel {
         {
             self.hits.copy = Some(copy.rect);
         }
-        if copy.clicked() {
-            ui.ctx().copy_text(self.receipt());
+        if copy.clicked()
+            && let Some(receipt) = self.receipt()
+        {
+            ui.ctx().copy_text(receipt);
         }
         ui.small(tr("No actual pigment refractive index, particle size, material absorption, dispersive index, anisotropy, aggregation, particle correlations, multiple scattering, path depth, detector geometry, perceived hue, layer reflectance or colour recipe is inferred. At very small radii a bulk dielectric index may not be appropriate for actual materials. This detached leading-order model is not a Mie solver or a painting operation."));
         ui.hyperlink_to(
@@ -342,7 +340,8 @@ fn spectrum_plot_with_visibility(
         p.line_segment([r.left_bottom(), r.right_bottom()], reference);
         let x = point(inspect, 0.).x;
         p.line_segment([pos2(x, r.top()), pos2(x, r.bottom())], Stroke::new(1., ui.visuals().weak_text_color()));
-        for (j, row) in c.rows.iter().enumerate() {
+        for (row, color) in c.rows.iter().zip(COLORS) {
+            let Some(&selected) = row.bands.get(inspect) else { continue };
             let points = row.bands.iter().enumerate().map(|(k, b)| point(k, quantity(*b))).collect::<Vec<_>>();
             #[cfg(test)]
             RAYLEIGH_PLOT_WORK.with(|work| {
@@ -351,8 +350,8 @@ fn spectrum_plot_with_visibility(
                 counts[1] += points.len();
                 work.set(counts);
             });
-            p.add(Shape::line(points, Stroke::new(2., COLORS[j])));
-            p.circle_filled(point(inspect, quantity(row.bands[inspect])), 3., COLORS[j]);
+            p.add(Shape::line(points, Stroke::new(2., color)));
+            p.circle_filled(point(inspect, quantity(selected)), 3., color);
         }
     }
     ui.monospace(format!("{} 380 – 780 nm · {} 0 – {scale:.6e}", tr("Vacuum wavelength"), tr("Vertical scale")));
@@ -374,7 +373,7 @@ mod tests {
         ctx.enable_accesskit();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1100., 2600.));
         let mut p = RayleighParticlesPanel::default();
-        let initial = p.evaluated;
+        let initial = p.evidence();
         let mut time = 0.;
         let mut frame = |p: &mut RayleighParticlesPanel, events: Vec<Event>| {
             time += 1. / 60.;
@@ -413,7 +412,7 @@ mod tests {
         }
         let verify = |p: &RayleighParticlesPanel, out: &FullOutput, inspect: usize, previous: Option<usize>| {
             assert_eq!(p.inspect, inspect);
-            assert_eq!(p.evaluated, initial);
+            assert_eq!(p.evidence(), initial);
             let contains = |text: &str| out.shapes.iter().any(|s| has_text(&s.shape, text));
             let readout = format!("{} {} nm", tr("Inspect admitted vacuum wavelength"), lab::wavelength(inspect));
             assert!(contains(&readout));
@@ -461,7 +460,11 @@ mod tests {
                     assert!(contains(&format!("{label} · {value:.6e}")));
                 }
             }
-            assert!(p.receipt().contains(&format!("inspected_vacuum_wavelength_nm\t{}\n", lab::wavelength(inspect))));
+            assert!(
+                p.receipt()
+                    .unwrap()
+                    .contains(&format!("inspected_vacuum_wavelength_nm\t{}\n", lab::wavelength(inspect)))
+            );
         };
         let start = frame(&mut p, vec![]);
         verify(&p, &start, 34, None);
@@ -487,7 +490,10 @@ mod tests {
         let at = p.hits.copy.unwrap().center();
         let copy = click(&mut p, at, &mut frame);
         assert!(
-            copy.platform_output.commands.iter().any(|c| matches!(c, OutputCommand::CopyText(t) if t == &p.receipt()))
+            copy.platform_output
+                .commands
+                .iter()
+                .any(|c| matches!(c, OutputCommand::CopyText(t) if t == &p.receipt().unwrap()))
         );
     }
 
@@ -621,8 +627,8 @@ mod tests {
         // endpoint without changing exact evaluated populations.
         let mut totals = [0; 3];
         let mut old_passes = 0;
-        for i in 0..120 {
-            let c = if i % 2 == 0 { &normal } else { &matched };
+        for i in 0usize..120 {
+            let c = if i.is_multiple_of(2) { &normal } else { &matched };
             let old = draw(c, i % lab::BANDS, hidden, true);
             let new = draw(c, i % lab::BANDS, hidden, false);
             compare_visible(&old, &new, false);
@@ -638,11 +644,11 @@ mod tests {
         // Actual panel uses the same native visibility guard, including a
         // refused draft evaluation retaining receipt and source.
         let mut panel = RayleighParticlesPanel::default();
-        let receipt = panel.receipt();
+        let receipt = panel.receipt().unwrap();
         panel.draft.radii[1] = lab::MAX_RADIUS;
         panel.evaluate();
         assert_eq!(panel.notice, Some(Error::RayleighDomain));
-        assert_eq!(panel.evaluated, normal);
+        assert_eq!(panel.evidence(), normal);
         let ctx = make_context();
         RAYLEIGH_PLOT_WORK.with(|work| work.set([0; 3]));
         let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
@@ -651,7 +657,7 @@ mod tests {
         });
         out.textures_delta.clear();
         assert_eq!(RAYLEIGH_PLOT_WORK.with(std::cell::Cell::get), [0, 0, 0]);
-        assert_eq!(panel.receipt(), receipt);
+        assert_eq!(panel.receipt().unwrap(), receipt);
         assert!(panel.hits.copy.is_some());
     }
 
@@ -741,12 +747,12 @@ mod tests {
         let start = frame(&mut p, vec![]);
         let lines = paths(&start);
         assert_eq!(lines.len(), 4);
-        for pair in lines.chunks_exact(2) {
+        for pair in lines.as_chunks::<2>().0 {
             assert!(pair[1].points[0].y < pair[0].points[0].y);
             assert!(pair[1].points[0].x < pair[1].points[lab::BANDS - 1].x);
             assert!(pair[1].points[0].y < pair[1].points[lab::BANDS - 1].y);
         }
-        let initial = p.evaluated;
+        let initial = p.evidence();
         let receipt = copy(&mut p, &mut frame);
         assert!(
             receipt.contains("cross_section_b_over_a\t729/1\nbulk_b_over_a\t27/1\nnumber_density_b_over_a\t1/27\n")
@@ -759,7 +765,7 @@ mod tests {
         assert_eq!(copy(&mut p, &mut frame), receipt);
         evaluate(&mut p, &mut frame);
         assert_eq!(p.notice, Some(Error::RayleighDomain));
-        assert_eq!(p.evaluated, initial);
+        assert_eq!(p.evidence(), initial);
         assert_eq!(copy(&mut p, &mut frame), receipt);
         set(&mut p, 1, 4127, &mut frame);
         evaluate(&mut p, &mut frame);
@@ -770,8 +776,8 @@ mod tests {
         evaluate(&mut p, &mut frame);
         let empty = copy(&mut p, &mut frame);
         assert!(empty.contains("cross_section_b_over_a\t729/1\nbulk_b_over_a\tn/a\nnumber_density_b_over_a\tn/a\n"));
-        assert_eq!(p.evaluated.rows[1].bands[34].cross_section_nm2, initial.rows[1].bands[34].cross_section_nm2);
-        assert_eq!(p.evaluated.rows[1].bands[34].independent_bulk_per_m, 0.);
+        assert_eq!(p.evidence().rows[1].bands[34].cross_section_nm2, initial.rows[1].bands[34].cross_section_nm2);
+        assert_eq!(p.evidence().rows[1].bands[34].independent_bulk_per_m, 0.);
         let out = frame(&mut p, vec![]);
         let lines = paths(&out);
         assert_eq!(lines.len(), 4);
@@ -780,10 +786,10 @@ mod tests {
         set(&mut p, 3, 1280, &mut frame);
         evaluate(&mut p, &mut frame);
         assert!(copy(&mut p, &mut frame).contains("B\t550\t0\t0\t0\n"));
-        assert!(p.evaluated.rows[1].number_density_per_m3 > 0.);
+        assert!(p.evidence().rows[1].number_density_per_m3 > 0.);
         set(&mut p, 3, 1281, &mut frame);
         evaluate(&mut p, &mut frame);
-        let adjacent = p.evaluated.rows[1].bands[34];
+        let adjacent = p.evidence().rows[1].bands[34];
         assert!(adjacent.cross_section_nm2 > 0. && adjacent.independent_bulk_per_m > 0.);
     }
 }

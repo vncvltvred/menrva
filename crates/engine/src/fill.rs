@@ -66,8 +66,8 @@ impl Flood {
     /// `pixels` (premultiplied RGBA8, `width` x `height`) measured from the pixel at `seed`; None
     /// when the seed is off the picture.
     pub fn new(width: u32, height: u32, pixels: &[u8], seed: (u32, u32)) -> Option<Flood> {
-        let count = width as usize * height as usize;
-        if seed.0 >= width || seed.1 >= height || pixels.len() < count * 4 {
+        let count = (width as usize).checked_mul(height as usize)?;
+        if seed.0 >= width || seed.1 >= height || pixels.len() < count.checked_mul(4)? {
             return None;
         }
         let i = (seed.1 as usize * width as usize + seed.0 as usize) * 4;
@@ -707,6 +707,16 @@ mod tests {
             }
         }
         m
+    }
+
+    #[test]
+    fn fill_rejects_unrepresentable_or_incomplete_rgba_extents() {
+        assert!(Flood::new(u32::MAX, u32::MAX, &[0; 4], (0, 0)).is_none());
+        assert!(Flood::new(1 << 31, 1 << 31, &[0; 4], (0, 0)).is_none());
+        assert!(Flood::new(2, 2, &[0; 15], (1, 1)).is_none());
+        assert!(Flood::new(2, 2, &[0; 16], (2, 1)).is_none());
+        let flood = Flood::new(2, 2, &[0; 16], (1, 1)).unwrap();
+        assert_eq!(flood.mask(0.0).data, [255; 4]);
     }
 
     #[test]

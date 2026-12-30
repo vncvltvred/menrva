@@ -1,18 +1,39 @@
 name: CI
+run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.observation != 'full' && inputs.observation != '' && 'CI targeted diagnostic (not qualification)' || '' }}
 
-# Run for pull requests and by hand (Actions > CI > Run workflow), not on every push to main. A
-# private copy pays for each minute, so there even a pull request's run skips every job.
-# contributors' pull requests, and by hand (Actions > CI > Run workflow); not every push to main
+# Run the broad qualification on ready pull requests and by hand (Actions > CI > Run workflow),
+# not on every push to main. Draft PRs keep the inexpensive localization check. A private copy
+# still runs only that check for PRs and retains the existing manual qualification limits.
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   workflow_dispatch:
+    inputs:
+      observation:
+        description: Full qualification (default), or one explicit diagnostic on a reviewed PR9 branch head
+        type: choice
+        default: full
+        required: true
+        options:
+          - full
+          - animation
+          - slow-hold
+          - light-overlap
+          - pad-slider
+          - pad-first-ink
+      expected_sha:
+        description: Required for a diagnostic only; exact reviewed PR9 head commit (40 lowercase hex characters)
+        type: string
+        default: ""
+        required: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # Manual work must never cancel or replace a PR qualification or another manual run.
+  group: ${{ github.event_name == 'workflow_dispatch' && format('ci-manual-{0}-{1}', github.ref, github.run_id) || format('ci-{0}', github.ref) }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -20,30 +41,104 @@ env:
   NDK_VERSION: "29.0.14206865"
 
 jobs:
-  i18n:
-    name: Localizable app and plugin text
-    if: github.event_name == 'pull_request'
+  # This inexpensive job is manual-only. Validate exact strings before any
+  # checkout, native setup or expensive job, even for malformed API inputs.
+  manual_mode:
+    name: CI manual admission (not qualification)
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.admit.outputs.mode }}
+      observation: ${{ steps.admit.outputs.observation }}
+    steps:
+      - name: Admit full qualification or one exact diagnostic
+        id: admit
+        env:
+          OBSERVATION: ${{ inputs.observation }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          PRIVATE: ${{ toJSON(github.event.repository.private) }}
+        run: |
+          set -euo pipefail
+          case "${OBSERVATION:-}" in
+            ''|full)
+              if [[ -n "${EXPECTED_SHA:-}" ]]; then
+                echo "expected_sha is for targeted diagnostics only" >&2
+                exit 1
+              fi
+              printf 'mode=full\n' >> "$GITHUB_OUTPUT"
+              ;;
+            animation|slow-hold|light-overlap|pad-slider|pad-first-ink)
+              [[ "$PRIVATE" == false ]] || { echo "Diagnostic requires the public repository" >&2; exit 1; }
+              [[ "$GITHUB_REPOSITORY" == vncvltvred/menrva ]] || { echo "Wrong diagnostic repository" >&2; exit 1; }
+              [[ "$GITHUB_REF" == refs/heads/bodo/fix/consolidated-implementation-ci ]] ||
+                { echo "Diagnostic requires the reviewed PR9 branch" >&2; exit 1; }
+              [[ "${EXPECTED_SHA:-}" =~ ^[0-9a-f]{40}$ && "$EXPECTED_SHA" == "$GITHUB_SHA" ]] ||
+                { echo "Supply the exact reviewed head SHA; branch moved or input invalid" >&2; exit 1; }
+              printf 'mode=diagnostic\nobservation=%s\n' "$OBSERVATION" >> "$GITHUB_OUTPUT"
+              ;;
+            *) echo "Unknown manual observation; select one listed option" >&2; exit 1 ;;
+          esac
+
+  # Diagnostic only. These outputs are never consumed by qualification.
+  manual_observe:
+    name: Instrumented core case (diagnostic only)
+    needs: manual_mode
+    if: ${{ github.event_name == 'workflow_dispatch' && needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'diagnostic' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      WGPU_BACKEND: vulkan
+      PROCRAFT_REQUIRE_SOFTWARE_VULKAN: "1"
+      RUST_TEST_THREADS: "1"
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
-      - run: python3 tools/check_i18n.py --base "$BASE" --check-existing
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify exact reviewed revision
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-
-  rust:
-    name: Rust (format, clippy, tests)
-    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ && "$EXPECTED_SHA" == "$GITHUB_SHA" ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git show -s --format='Diagnostic revision %H tree %T' HEAD
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_VERSION }}
-          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all --check
+        with:
+          shared-key: rust-tests
+          cache-workspace-crates: false
+          save-if: "false"
+      - name: Install software Vulkan
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+      - name: Prepare isolated headless graphics runtime
+        run: |
+          set -euo pipefail
+          runtime="$(mktemp -d "${RUNNER_TEMP}/menrva-xdg.XXXXXX")"
+          chmod 0700 "$runtime"
+          printf 'XDG_RUNTIME_DIR=%s\n' "$runtime" >> "$GITHUB_ENV"
+      - name: Observe one case without producing a CI coverage receipt
+        env:
+          OBSERVATION: ${{ needs.manual_mode.outputs.observation }}
+          MENRVA_MIGRATION_WITNESS_DIR: ${{ runner.temp }}/menrva-migration-witness
+        run: python3 -B tools/ci_core_observe.py
+
+  # Require a real Boolean false from PR readiness rather than accepting a missing
+  # or malformed field via Actions' loose equality. Manual dispatch is explicit.
+  portable:
+    name: ${{ (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && 'Portable packaging and desktop integration' || 'CI diagnostic - deferred portable' }}
+    needs: manual_mode
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && (github.event_name == 'workflow_dispatch' || (!github.event.repository.private && github.event_name == 'pull_request' && github.event.action != 'converted_to_draft' && toJSON(github.event.pull_request.draft) == 'false')) }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify reviewed plugin source provenance
+        run: python3 -B tools/test_menrva_vendor_fork.py
       # the release workflow's tag check and a nightly's notes
       - run: bash packaging/release-test.sh
       - run: python3 -B packaging/linux/package-custody-test.py
@@ -75,15 +170,309 @@ jobs:
           python3 packaging/linux/desktop-integration-test.py
           python3 -B packaging/linux/appstream-test.py --native
           /usr/bin/python3 -B packaging/linux/snap/output-test.py
+
+  i18n:
+    name: ${{ (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && 'Localizable app and plugin text' || 'CI diagnostic - deferred i18n' }}
+    needs: manual_mode
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && (github.event_name == 'pull_request') }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - run: python3 tools/check_i18n.py --base "$BASE" --check-existing
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+
+  # Keep the former required check name as an aggregate. A missing, skipped or failed
+  # constituent is not a passing public/explicit-manual Rust gate. Skipped GitHub jobs can
+  # count as successful required checks, so a public draft explicitly defers/fails here
+  # instead of reporting qualification, while its expensive children do not run.
+  rust:
+    name: ${{ (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && 'Rust (format, clippy, tests)' || 'CI diagnostic - deferred rust' }}
+    needs: [manual_mode, portable, rust-lint, rust-tests, rust-serial]
+    if: ${{ (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && (always() && (!github.event.repository.private || github.event_name == 'workflow_dispatch')) }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Draft qualification deferred
+        if: ${{ github.event_name == 'pull_request' && (github.event.action == 'converted_to_draft' || toJSON(github.event.pull_request.draft) != 'false') }}
+        run: |
+          echo "::error title=Draft CI deferred::The broad qualification was deferred because this PR is a draft or its readiness is unconfirmed. Mark Ready for review to run the PR checks, or dispatch CI manually."
+          exit 1
+      - name: Require every constituent
+        env:
+          PORTABLE_RESULT: ${{ needs.portable.result }}
+          LINT_RESULT: ${{ needs.rust-lint.result }}
+          TEST_RESULT: ${{ needs.rust-tests.result }}
+          SERIAL_RESULT: ${{ needs.rust-serial.result }}
+          PRIVATE: ${{ github.event.repository.private }}
+          CORE_0_SHA: ${{ needs.rust-tests.outputs.core-0 }}
+          CORE_1_SHA: ${{ needs.rust-tests.outputs.core-1 }}
+          CORE_2_SHA: ${{ needs.rust-tests.outputs.core-2 }}
+          CORE_3_SHA: ${{ needs.rust-tests.outputs.core-3 }}
+          OTHER_SHA: ${{ needs.rust-tests.outputs.other }}
+          INTEGRATION_CORE_SHA: ${{ needs.rust-tests.outputs.integration-core }}
+          INTEGRATION_REST_SHA: ${{ needs.rust-tests.outputs.integration-rest }}
+        run: |
+          set -euo pipefail
+          test "$PORTABLE_RESULT" = success
+          if [ "$PRIVATE" = true ]; then
+            test "$SERIAL_RESULT" = success
+            test "$LINT_RESULT" = skipped
+            test "$TEST_RESULT" = skipped
+          else
+            test "$PRIVATE" = false
+            test "$LINT_RESULT" = success
+            test "$TEST_RESULT" = success
+            test "$SERIAL_RESULT" = skipped
+            test -n "$GITHUB_SHA"
+            test "$CORE_0_SHA" = "$GITHUB_SHA"
+            test "$CORE_1_SHA" = "$GITHUB_SHA"
+            test "$CORE_2_SHA" = "$GITHUB_SHA"
+            test "$CORE_3_SHA" = "$GITHUB_SHA"
+            test "$OTHER_SHA" = "$GITHUB_SHA"
+            test "$INTEGRATION_CORE_SHA" = "$GITHUB_SHA"
+            test "$INTEGRATION_REST_SHA" = "$GITHUB_SHA"
+          fi
+      - uses: actions/checkout@v4
+        if: ${{ !github.event.repository.private }}
+      - uses: actions/download-artifact@v4
+        if: ${{ !github.event.repository.private }}
+        with:
+          pattern: menrva-rust-receipt-*
+          path: ${{ runner.temp }}/menrva-core-receipts
+          merge-multiple: true
+      # Independently reconstruct the integration target set from this checkout. No compilation.
+      - uses: dtolnay/rust-toolchain@master
+        if: ${{ !github.event.repository.private }}
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - name: Require exact core coverage and all other test lanes
+        if: ${{ !github.event.repository.private }}
+        run: python3 -B tools/ci_rust_shards.py verify "$RUNNER_TEMP/menrva-core-receipts"
+
+  rust-lint:
+    name: ${{ (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && 'Rust (format and Clippy)' || 'CI diagnostic - deferred rust-lint' }}
+    needs: manual_mode
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && (!github.event.repository.private && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.action != 'converted_to_draft' && toJSON(github.event.pull_request.draft) == 'false'))) }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: python3 -B tools/test_ci_rust_shards.py
+      - run: cargo clippy --workspace --exclude menrva-web-view --all-targets -- -D warnings
+
+  rust-tests:
+    name: ${{ (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && format('Rust tests ({0})', matrix.shard) || 'CI diagnostic - deferred rust-tests' }}
+    needs: manual_mode
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && (!github.event.repository.private && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.action != 'converted_to_draft' && toJSON(github.event.pull_request.draft) == 'false'))) }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [core-0, core-1, core-2, core-3, other, integration-core, integration-rest]
+    # Only the matching matrix child emits each output, and only if both the
+    # actual work and receipt upload succeeded and the final job is successful.
+    # Empty outputs from nonmatching children do not overwrite these values.
+    outputs:
+      core-0: ${{ matrix.shard == 'core-0' && job.status == 'success' && steps.core_cases.outcome == 'success' && steps.core_receipt.outcome == 'success' && github.sha || '' }}
+      core-1: ${{ matrix.shard == 'core-1' && job.status == 'success' && steps.core_cases.outcome == 'success' && steps.core_receipt.outcome == 'success' && github.sha || '' }}
+      core-2: ${{ matrix.shard == 'core-2' && job.status == 'success' && steps.core_cases.outcome == 'success' && steps.core_receipt.outcome == 'success' && github.sha || '' }}
+      core-3: ${{ matrix.shard == 'core-3' && job.status == 'success' && steps.core_cases.outcome == 'success' && steps.core_receipt.outcome == 'success' && github.sha || '' }}
+      other: ${{ matrix.shard == 'other' && job.status == 'success' && steps.complete_noncore.outcome == 'success' && steps.noncore_receipt.outcome == 'success' && github.sha || '' }}
+      integration-core: ${{ matrix.shard == 'integration-core' && job.status == 'success' && steps.integration_tests.outcome == 'success' && steps.integration_receipt.outcome == 'success' && github.sha || '' }}
+      integration-rest: ${{ matrix.shard == 'integration-rest' && job.status == 'success' && steps.integration_tests.outcome == 'success' && steps.integration_receipt.outcome == 'success' && github.sha || '' }}
+    env:
+      WGPU_BACKEND: vulkan
+      PROCRAFT_REQUIRE_SOFTWARE_VULKAN: "1"
+      # Each shard occupies its own runner; keep its native GPU tests serial.
+      RUST_TEST_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # All core jobs build the same Cargo targets. Do not write competing
+          # equivalent caches from every shard.
+          shared-key: rust-tests
+          cache-workspace-crates: false
+          save-if: ${{ matrix.shard == 'other' }}
+      - name: Install software Vulkan
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+      - name: Prepare isolated headless graphics runtime
+        run: |
+          set -euo pipefail
+          runtime="$(mktemp -d "${RUNNER_TEMP}/menrva-xdg.XXXXXX")"
+          chmod 0700 "$runtime"
+          printf 'XDG_RUNTIME_DIR=%s\n' "$runtime" >> "$GITHUB_ENV"
+      # Each independent GPU runner must demonstrate its own real adapter. This
+      # explicitly ignored diagnostic is separate from ordinary test coverage.
+      - name: Report headless graphics adapter
+        run: cargo test -p menrva-gpu --test gpu_choice report_headless_adapter -- --ignored --exact --nocapture
+      - name: Verify default graphics backend order
+        if: matrix.shard == 'other'
+        run: env -u WGPU_BACKEND cargo test --locked -p menrva-gpu --lib tests::opengl_is_the_last_backend_tried -- --exact
+      # Keep PR9's existing repair witnesses. The ordinary suites are not
+      # contingent on this diagnostic passing.
+      - name: Check repaired core cases in the workspace build
+        id: focused_core
+        if: matrix.shard == 'other' && github.event_name == 'pull_request' && github.event.pull_request.number == 9
+        run: python3 -B tools/ci_core_repairs.py
+        env:
+          MENRVA_MIGRATION_WITNESS_DIR: ${{ runner.temp }}/menrva-migration-witness-focused
+      - name: Core library test shard
+        id: core_cases
+        if: startsWith(matrix.shard, 'core-')
+        env:
+          SHARD: ${{ matrix.shard }}
+          MENRVA_MIGRATION_WITNESS_DIR: ${{ runner.temp }}/menrva-migration-witness
+        run: python3 -B tools/ci_rust_shards.py core "${SHARD#core-}" "$RUNNER_TEMP/menrva-core-receipts/$SHARD.json"
+      - name: Publish core shard coverage
+        id: core_receipt
+        if: ${{ always() && startsWith(matrix.shard, 'core-') && steps.core_cases.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: menrva-rust-receipt-${{ matrix.shard }}
+          path: ${{ runner.temp }}/menrva-core-receipts/${{ matrix.shard }}.json
+          # On failed-job reruns replace only this same-run shard artifact. Successful
+          # shards from an earlier attempt may retain their same-commit receipts.
+          overwrite: true
+          if-no-files-found: ${{ steps.core_cases.outcome == 'success' && 'error' || 'warn' }}
+          retention-days: 3
+      - name: Other library and binary unit tests
+        id: other_units
+        if: ${{ matrix.shard == 'other' && (success() || (failure() && steps.focused_core.outcome == 'failure')) }}
+        run: python3 -B tools/ci_rust_shards.py other-units
+      - name: Workspace documentation tests
+        id: doc_tests
+        if: ${{ matrix.shard == 'other' && (success() || (failure() && (steps.focused_core.outcome == 'failure' || steps.other_units.outcome == 'failure'))) }}
+        run: cargo test --workspace --exclude menrva-web-view --locked --doc --no-fail-fast
+      # Ordinary cargo test builds examples without running their main functions.
+      - name: Compile workspace examples
+        id: workspace_examples
+        if: ${{ matrix.shard == 'other' && (success() || (failure() && (steps.focused_core.outcome == 'failure' || steps.other_units.outcome == 'failure' || steps.doc_tests.outcome == 'failure'))) }}
+        run: cargo build --workspace --exclude menrva-web-view --locked --profile test --examples
+      # Both runners build and list the entire locked integration graph. Each
+      # executes only its own whole targets, with serial libtest and no fail-fast.
+      - name: Workspace integration tests
+        id: integration_tests
+        if: startsWith(matrix.shard, 'integration-')
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: python3 -B tools/ci_rust_shards.py integration "$SHARD" "$RUNNER_TEMP/menrva-core-receipts/$SHARD.json"
+      - name: Publish integration coverage including failures
+        id: integration_receipt
+        if: ${{ always() && startsWith(matrix.shard, 'integration-') && steps.integration_tests.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: menrva-rust-receipt-${{ matrix.shard }}
+          path: ${{ runner.temp }}/menrva-core-receipts/${{ matrix.shard }}.json
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 3
+      - name: Record completed non-core lane
+        id: complete_noncore
+        if: ${{ (matrix.shard == 'other' && steps.other_units.outcome == 'success' && steps.doc_tests.outcome == 'success' && steps.workspace_examples.outcome == 'success') }}
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: python3 -B tools/ci_rust_shards.py complete-lane "$SHARD" "$RUNNER_TEMP/menrva-core-receipts/lane-$SHARD.json"
+      - name: Publish non-core lane receipt
+        id: noncore_receipt
+        if: matrix.shard == 'other'
+        uses: actions/upload-artifact@v4
+        with:
+          name: menrva-rust-receipt-${{ matrix.shard }}
+          path: ${{ runner.temp }}/menrva-core-receipts/lane-${{ matrix.shard }}.json
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 3
+      - name: Built-in plugin migration comparison witnesses
+        if: ${{ failure() && startsWith(matrix.shard, 'core-') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: menrva-built-in-migration-witness-${{ matrix.shard }}
+          overwrite: true
+          path: ${{ runner.temp }}/menrva-migration-witness
+          retention-days: 3
+          if-no-files-found: ignore
+      - name: Focused plugin migration comparison witnesses
+        if: ${{ failure() && steps.focused_core.outcome == 'failure' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: menrva-built-in-migration-witness-focused
+          overwrite: true
+          path: ${{ runner.temp }}/menrva-migration-witness-focused
+          retention-days: 3
+          if-no-files-found: ignore
+
+  # Private manual runs retain one heavy native runner, instead of multiplying
+  # paid compilation/setup across the public matrix. Portable gate stays mandatory.
+  rust-serial:
+    name: Rust tests (private manual, serial)
+    needs: manual_mode
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && (github.event.repository.private && github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-24.04
+    env:
+      WGPU_BACKEND: vulkan
+      PROCRAFT_REQUIRE_SOFTWARE_VULKAN: "1"
+      # Keep software GPU timing models process-local and avoid collisions
+      # between independently created native devices during the test run.
+      # Every test still runs; tests with their own concurrency remain intact.
+      RUST_TEST_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: python3 -B tools/test_ci_rust_shards.py
+      - name: Install software Vulkan
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+      # Mesa's CPU Vulkan driver is required by actual native canvas tests; keep
+      # the runtime directory private and never treat a missing device as success.
+      - name: Prepare isolated headless graphics runtime
+        run: |
+          set -euo pipefail
+          runtime="$(mktemp -d "${RUNNER_TEMP}/menrva-xdg.XXXXXX")"
+          chmod 0700 "$runtime"
+          printf 'XDG_RUNTIME_DIR=%s\n' "$runtime" >> "$GITHUB_ENV"
       # Keep WebKitGTK's graphics dependencies off the workspace test runner.
       - run: cargo clippy --workspace --exclude menrva-web-view --all-targets -- -D warnings
       - name: Report headless graphics adapter
         run: cargo test -p menrva-gpu --test gpu_choice report_headless_adapter -- --ignored --exact --nocapture
-      - run: cargo test --workspace --exclude menrva-web-view
+      # Exercise the default backend order without the explicit Vulkan override.
+      - name: Verify default graphics backend order
+        run: env -u WGPU_BACKEND cargo test --locked -p menrva-gpu --lib tests::opengl_is_the_last_backend_tried -- --exact
+      - run: cargo test --workspace --exclude menrva-web-view --locked --no-fail-fast
+        env:
+          MENRVA_MIGRATION_WITNESS_DIR: ${{ runner.temp }}/menrva-migration-witness
+      - name: Built-in plugin migration comparison witnesses
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: menrva-built-in-migration-witness
+          overwrite: true
+          path: ${{ runner.temp }}/menrva-migration-witness
+          retention-days: 3
+          if-no-files-found: ignore
 
   web-view:
-    name: Linux WebKit view
-    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    name: ${{ (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && 'Linux WebKit view' || 'CI diagnostic - deferred web-view' }}
+    needs: manual_mode
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && (github.event_name == 'workflow_dispatch' || (!github.event.repository.private && github.event_name == 'pull_request' && github.event.action != 'converted_to_draft' && toJSON(github.event.pull_request.draft) == 'false')) }}
     runs-on: ubuntu-24.04
     env:
       PROCRAFT_WEB_VIEW_REQUIRED: "1"
@@ -99,8 +488,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev xvfb xauth
       - run: cargo clippy -p menrva-web-view --all-targets -- -D warnings
-      - name: Report headless graphics adapter
-        run: cargo test -p menrva-gpu --test gpu_choice report_headless_adapter -- --ignored --exact --nocapture
       - run: cargo test -p menrva-web-view
       # the web view library on a virtual display: a page opened, served, loaded and posting back
       - name: Web view on a virtual display
@@ -109,11 +496,13 @@ jobs:
         run: xvfb-run -a cargo test -p menrva-web-view
 
   plugin-undo:
-    name: Linux plugin undo (software Vulkan)
-    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    name: ${{ (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && 'Linux plugin undo (software Vulkan)' || 'CI diagnostic - deferred plugin-undo' }}
+    needs: manual_mode
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && (github.event_name == 'workflow_dispatch' || (!github.event.repository.private && github.event_name == 'pull_request' && github.event.action != 'converted_to_draft' && toJSON(github.event.pull_request.draft) == 'false')) }}
     runs-on: ubuntu-24.04
     env:
       WGPU_BACKEND: vulkan
+      PROCRAFT_REQUIRE_SOFTWARE_VULKAN: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -140,8 +529,9 @@ jobs:
   # compiler, as the plugins' compiler builds a C part of its own for the Mac. Never in a private
   # copy, where a Mac's minutes cost ten times a Linux runner's.
   apple:
-    name: Clippy for macOS and iPadOS
-    if: ${{ !github.event.repository.private }}
+    name: ${{ (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && 'Clippy for macOS and iPadOS' || 'CI diagnostic - deferred apple' }}
+    needs: manual_mode
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && (!github.event.repository.private && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.action != 'converted_to_draft' && toJSON(github.event.pull_request.draft) == 'false'))) }}
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -154,53 +544,127 @@ jobs:
       - run: cargo clippy --target aarch64-apple-darwin -p menrva-desktop -- -D warnings
       - run: cargo clippy --target aarch64-apple-ios -p menrva-core --lib -- -D warnings
 
-  android:
-    name: Android (clippy, Full/Mini lint, app and Mini library unit tests)
-    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+  android_variants:
+    name: ${{ (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && format('Android checks ({0})', matrix.lane) || 'CI diagnostic - deferred android_variants' }}
+    needs: manual_mode
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && (github.event_name == 'workflow_dispatch' || (!github.event.repository.private && github.event_name == 'pull_request' && github.event.action != 'converted_to_draft' && toJSON(github.event.pull_request.draft) == 'false')) }}
     runs-on: ubuntu-24.04
+    strategy:
+      # Keep private dispatches serial to avoid duplicate billed work.
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        lane: ${{ fromJSON(github.event.repository.private && '["all"]' || '["full","mini"]') }}
+    outputs:
+      full: ${{ matrix.lane == 'full' && job.status == 'success' && steps.verified.outputs.sha || '' }}
+      mini: ${{ matrix.lane == 'mini' && job.status == 'success' && steps.verified.outputs.sha || '' }}
+      all: ${{ matrix.lane == 'all' && job.status == 'success' && steps.verified.outputs.sha || '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          # Robolectric's Android 16 (SDK 36) sandbox requires Java 21.
+          # Android source and bytecode targets remain Java 17.
+          java-version: "21"
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_VERSION }}
           targets: aarch64-linux-android, x86_64-linux-android
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Do not race cache saves of distinct native dependency inventories.
+          key: android-${{ matrix.lane }}
       - name: cargo-ndk
         run: cargo install cargo-ndk --version "^4" --locked
       - name: Prepare the pinned Android compiler for CI
         run: bash packaging/android-tools.sh prepare-ci
       # the code only Android builds (the surface and the render thread)
       - name: Clippy for Android
+        if: matrix.lane != 'mini'
         run: cargo ndk -t arm64-v8a --platform 26 clippy -p menrva-core --lib -- -D warnings
       - uses: gradle/actions/setup-gradle@v4
-      # Lint both release variants without assembling APKs. The app host
-      # tests and lint share one x86_64 native/binding producer. Also enable
-      # Mini's independent library projects to run their own local tests;
-      # those bindings come from the library's native producer. ARM64 clippy
-      # above still checks the other architecture. APK assembly, signing
-      # and per-ABI ELF/ZIP verification belong exclusively to Release.
+      # Each runner owns its native/binding and Gradle task graph. Mini's
+      # independent library producer remains checked in Mini (or all).
+      # APK assembly/signing and per-ABI ELF/ZIP verification remain Release.
       - name: Full and Mini lint and local unit tests
         working-directory: android
+        env:
+          ANDROID_CI_LANE: ${{ matrix.lane }}
         run: |
           set -euo pipefail
           bash ../packaging/android-tools.sh check-ci
+          # All four app variants compile the shared Kotlin sources. Budget
+          # their compiler daemon explicitly, rather than inheriting Gradle's
+          # heap. Public Linux runners have 16 GB; private dispatches have 8 GB.
+          lane="${ANDROID_CI_LANE:?Android CI lane required}"
+          case "$lane" in
+            full) tasks=(:app:lintFullRelease :app:testFullDebugUnitTest --rerun) ;;
+            mini) tasks=(:app:lintMiniRelease :app:testMiniDebugUnitTest --rerun :mini-ui:testDebugUnitTest --rerun) ;;
+            all) tasks=(:app:lintFullRelease :app:lintMiniRelease :app:testFullDebugUnitTest --rerun :app:testMiniDebugUnitTest --rerun :mini-ui:testDebugUnitTest --rerun) ;;
+            *) echo "Unknown Android CI lane: $lane" >&2; exit 1 ;;
+          esac
+          read -r total_kib available_kib < <(awk '/^MemTotal:/ {total=$2} /^MemAvailable:/ {available=$2} END {print total, available}' /proc/meminfo)
+          if (( total_kib >= 12 * 1024 * 1024 && available_kib >= 11 * 1024 * 1024 )); then
+            gradle_heap=3072
+            kotlin_heap=6144
+          else
+            gradle_heap=1536
+            kotlin_heap=4096
+          fi
+          printf 'Android CI: MemTotal=%s KiB MemAvailable=%s KiB Gradle heap=%s MiB Kotlin daemon heap=%s MiB\n' \
+            "$total_kib" "$available_kib" "$gradle_heap" "$kotlin_heap"
+          # Keep a single task graph (one shared native/binding producer), but
+          # serialize its workers. Configuration cache can parallelize tasks
+          # within a project regardless of --no-parallel; opt out only here.
           started="$(python3 -c 'import time; print(time.time_ns())')"
-          ./gradlew --no-daemon :app:lintFullRelease :app:lintMiniRelease \
-            :app:testFullDebugUnitTest --rerun :app:testMiniDebugUnitTest --rerun \
-            :mini-ui:testDebugUnitTest --rerun -Pprocraft.abis=x86_64 -Pprocraft.mini=true
-          python3 -B ../packaging/android-ci-unit-receipts.py --not-before-ns "$started"
+          # Continue independent variant tasks after a failure; Gradle still exits nonzero.
+          ./gradlew --no-daemon --continue --max-workers=1 --no-parallel --no-configuration-cache \
+            "-Dorg.gradle.jvmargs=-Xmx${gradle_heap}m -Dfile.encoding=UTF-8" \
+            "-Pkotlin.daemon.jvmargs=-Xmx${kotlin_heap}m" \
+            "${tasks[@]}" -Pprocraft.abis=x86_64 -Pprocraft.mini=true
+          python3 -B ../packaging/android-ci-unit-receipts.py --not-before-ns "$started" --lane "$lane"
+      - name: Record verified lane
+        id: verified
+        run: printf 'sha=%s\n' "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
       - name: Android local unit-test XML
         if: ${{ success() || failure() }}
         uses: actions/upload-artifact@v4
         with:
-          name: android-local-unit-tests
+          name: android-local-unit-tests-${{ matrix.lane }}-${{ github.run_attempt }}
           path: |
             android/app/build/test-results/testFullDebugUnitTest/TEST-*.xml
             android/app/build/test-results/testMiniDebugUnitTest/TEST-*.xml
             mini/android/ui/build/test-results/testDebugUnitTest/TEST-*.xml
           if-no-files-found: warn
+
+  android:
+    # Preserve the existing required-check name. A skipped/failed dependency
+    # cannot turn this gate green, and each expected lane must attest success.
+    # Like Rust, this cheap aggregate explicitly defers on a public draft.
+    name: ${{ (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && 'Android (clippy, Full/Mini lint, app and Mini library unit tests)' || 'CI diagnostic - deferred android' }}
+    if: ${{ (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && (always() && (!github.event.repository.private || github.event_name == 'workflow_dispatch')) }}
+    needs: [manual_mode, android_variants]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Draft qualification deferred
+        if: ${{ github.event_name == 'pull_request' && (github.event.action == 'converted_to_draft' || toJSON(github.event.pull_request.draft) != 'false') }}
+        run: |
+          echo "::error title=Draft CI deferred::The broad qualification was deferred because this PR is a draft or its readiness is unconfirmed. Mark Ready for review to run the PR checks, or dispatch CI manually."
+          exit 1
+      - name: Verify Android lane outcomes
+        env:
+          RESULT: ${{ needs.android_variants.result }}
+          PRIVATE: ${{ github.event.repository.private }}
+          FULL_SHA: ${{ needs.android_variants.outputs.full }}
+          MINI_SHA: ${{ needs.android_variants.outputs.mini }}
+          ALL_SHA: ${{ needs.android_variants.outputs.all }}
+        run: |
+          set -euo pipefail
+          [[ "$RESULT" == success ]]
+          case "$PRIVATE" in
+            true) [[ "$ALL_SHA" == "$GITHUB_SHA" && -z "$FULL_SHA" && -z "$MINI_SHA" ]] ;;
+            false) [[ "$FULL_SHA" == "$GITHUB_SHA" && "$MINI_SHA" == "$GITHUB_SHA" && -z "$ALL_SHA" ]] ;;
+            *) exit 1 ;;
+          esac

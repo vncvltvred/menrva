@@ -181,31 +181,43 @@ impl Painted {
             PenSample { x: p.x, y: p.y, pressure: 0.7, tilt: 0.0, orientation: 0.0, time_ms, roll: 0.0 }
         };
         let mut longest = Duration::ZERO;
-        let mut timed = |f: &mut dyn FnMut()| {
+        let trace = std::env::var_os("PROCRAFT_FLIGHT_TRACE").is_some();
+        let mut timed = |event: &'static str, f: &mut dyn FnMut()| {
+            if trace {
+                let _ = crate::held::take_longest_wait();
+            }
+            crate::held::disk_touch::begin(&s.shared.holder);
             let t = Instant::now();
             f();
-            longest = longest.max(t.elapsed());
+            let elapsed = t.elapsed();
+            longest = longest.max(elapsed);
+            crate::held::disk_touch::end(&s.shared.holder, event, began_ms, t, elapsed, STUDIO_MOST);
+            if trace && elapsed > STUDIO_MOST {
+                let wait = crate::held::take_longest_wait()
+                    .map(|(duration, at)| (duration, crate::held::place(at), crate::held::longest_wait_behind()));
+                eprintln!("slow {event} at stroke {began_ms} ms: {elapsed:?}, longest Shared::lock wait {wait:?}");
+            }
         };
         let began = Instant::now();
-        timed(&mut || drop(s.touch_down(1, PointerKind::Stylus, vec![sample(0)])));
+        timed("touch_down", &mut || drop(s.touch_down(1, PointerKind::Stylus, vec![sample(0)])));
         for k in 1..samples {
             let due = began + Duration::from_secs_f64(k as f64 / 240.0);
             if let Some(wait) = due.checked_duration_since(Instant::now()) {
                 std::thread::sleep(wait);
             }
-            timed(&mut || drop(s.touch_move(1, vec![sample(k)])));
+            timed("touch_move", &mut || drop(s.touch_move(1, vec![sample(k)])));
             if s.kept_input_due().is_some() {
-                timed(&mut || drop(s.touch_tick(sample(k).time_ms + 1.0)));
+                timed("touch_tick", &mut || drop(s.touch_tick(sample(k).time_ms + 1.0)));
             }
         }
-        timed(&mut || drop(s.touch_up(1, vec![sample(samples)])));
+        timed("touch_up", &mut || drop(s.touch_up(1, vec![sample(samples)])));
         let lifted = Instant::now();
         for k in 0..2000 {
             if s.kept_input_due().is_none() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(4));
-            timed(&mut || drop(s.touch_tick(sample(samples).time_ms + 4.0 * f64::from(k + 1))));
+            timed("touch_tick", &mut || drop(s.touch_tick(sample(samples).time_ms + 4.0 * f64::from(k + 1))));
         }
         (longest, lifted.elapsed())
     }
@@ -476,6 +488,7 @@ fn a_disk_that_stands_still_doesnt_push_the_next_save_off() {
     })
     .take(SAVES)
     .collect();
+    let disk_trace = crate::held::disk_touch::enable(&s.shared.holder);
     let disk = crate::storage::simulated::SlowDisk::at(&dir, Duration::from_secs(3), stalls.clone());
     let stop = Arc::new(AtomicBool::new(false));
     let holds = watch_holds(&s, &stop);
@@ -513,6 +526,9 @@ fn a_disk_that_stands_still_doesnt_push_the_next_save_off() {
         ms(call),
         ms(late)
     );
+    if let Some(trace) = disk_trace {
+        trace.report(call);
+    }
     assert!(kept.saves >= SAVES, "{} saves in {:.0} s of drawing", kept.saves, drew.as_secs_f64());
     let waited = &kept.waited_for;
     assert!(kept.let_pass <= LETS_PASS, "the autosave let {:.0} ms pass: {waited}", ms(kept.let_pass));
@@ -657,6 +673,18 @@ fn a_save_made_while_heavy_strokes_are_drawn_on_a_slow_gpu_is_one_whole_moment()
         assert!(counts.iter().any(|c| c[0] > 0 && c[0] < ROWS), "none made mid-way: {counts:?}");
     }
     assert_eq!(p.gpu.errors(), 0);
+    // This drawing only adds paint. A later save can repeat a prefix, never lose one of its strokes.
+    for pair in counts.windows(2) {
+        assert!(pair[0].iter().zip(&pair[1]).all(|(a, b)| a <= b), "a save lost a stroke: {pair:?}");
+    }
+    // A missing stroke in the final reference could otherwise go unnoticed if no save had it yet.
+    assert_eq!(last.len(), LAYERS);
+    for (layer, pixels) in last.iter().enumerate() {
+        for r in 0..ROWS {
+            let painted = of(pixels, r).as_chunks::<4>().0.iter().any(|px| px[3] > 0);
+            assert!(painted, "final layer {layer} is missing stroke {r}");
+        }
+    }
 }
 
 /// What shares laid one after another came to, as work (see `menrva_gpu::WorkHere::stamps`): how

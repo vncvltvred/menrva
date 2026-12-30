@@ -326,6 +326,213 @@ fn the_kept_picture_is_the_canvas_drawn_anew_to_the_byte() {
     assert!(wholes == 40 && parts >= 20, "{wholes} whole, {parts} drawn into again");
 }
 
+/// The window can retain a traced image only for the source actually drawn. Compare every
+/// frame against an independent canvas composited in full and drawn straight to its target.
+#[test]
+fn a_kept_trace_matches_a_full_redraw_across_edits_and_source_changes() {
+    let required = std::env::var_os("PROCRAFT_REQUIRE_SOFTWARE_VULKAN").is_some();
+    let Some(gpu) = gpu() else {
+        assert!(!required, "software Vulkan unavailable");
+        return;
+    };
+    if required {
+        let info = gpu.adapter.get_info();
+        assert_eq!(info.backend, wgpu::Backend::Vulkan);
+        assert_eq!(info.device_type, wgpu::DeviceType::Cpu);
+    }
+    let _check = NoErrors(&gpu);
+    let (w, h) = (384u32, 256u32);
+    let size = (200, 134);
+    let mut base = Document::new(w, h);
+    let under = base.current();
+    let over = base.add_layer();
+    let mask = base.add_mask(over).unwrap();
+    assert!(base.set_current(over));
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let mut pair = [true, false].map(|keep| {
+        let mut canvas = Canvas::new(&gpu, &base).unwrap();
+        if !keep {
+            canvas.keep_shown(false);
+            canvas.set_cache_composites(false);
+        }
+        canvas.put_layer(under, [220, 20, 40, 255].repeat((w * h) as usize));
+        canvas.put_layer(over, [0, 40, 128, 128].repeat((w * h) as usize));
+        canvas.put_layer(mask, [255u8; 4].repeat((w * h) as usize));
+        (canvas, base.clone(), screen(&gpu, size, format))
+    });
+    type Pair = [(Canvas, Document, wgpu::Texture); 2];
+    let check = |pair: &mut Pair, shown: Shown, own: bool| {
+        let [(kept, doc, target), (direct, other, reference)] = pair;
+        let before = direct.composites();
+        direct.invalidate();
+        for (canvas, document, image) in [(&mut *kept, doc, &*target), (&mut *direct, other, &*reference)] {
+            if own {
+                frame(&gpu, canvas, document, image, shown);
+            } else {
+                let view = image.create_view(&Default::default());
+                canvas.render(
+                    &gpu,
+                    document,
+                    Some(Target {
+                        view: &view,
+                        format: image.format(),
+                        size: (image.width(), image.height()),
+                        to_screen: shown.view.to_screen(),
+                        surround: shown.surround,
+                        grid: shown.grid,
+                        selection: None,
+                        backdrop: None,
+                        convert: None,
+                        lut: None,
+                        crisp_from: f32::INFINITY,
+                        look: shown.grey.then_some(GREY_LOOK),
+                        study: menrva_gpu::ViewStudy::Off,
+                        traced: false,
+                    }),
+                );
+            }
+        }
+        assert!(direct.composites() > before);
+        assert_eq!(direct.last_composited(), IRect::from_size(w, h));
+        assert_eq!(direct.last_shown_cost().kept, 0);
+        assert_eq!(kept.traced(), direct.traced());
+        let pixels = read(&gpu, target);
+        assert_eq!(apart(&pixels, &read(&gpu, reference)), (0, 0));
+        assert_eq!(apart(&kept.read_composite(&gpu).unwrap(), &direct.read_composite(&gpu).unwrap()), (0, 0));
+        pixels
+    };
+    let rest = |pair: &mut Pair, shown: Shown| {
+        let first = check(pair, shown, true);
+        assert_eq!(pair[0].0.last_shown_cost().kept, 0);
+        for _ in 0..2 {
+            assert_eq!(apart(&check(pair, shown, true), &first), (0, 0));
+        }
+        assert!(pair[0].0.last_shown_cost().kept > 0);
+        first
+    };
+    let mut shown = about((192.0, 128.0), 0.52, 0.0, size);
+    let plain = rest(&mut pair, shown);
+    for (canvas, _, _) in &mut pair {
+        canvas.set_dim_others(0.7);
+    }
+    let traced = rest(&mut pair, shown);
+    assert!(pair[0].0.traced() && traced != plain);
+    assert_eq!(apart(&check(&mut pair, shown, false), &plain), (0, 0));
+    assert_eq!(pair[0].0.last_shown_cost().kept, 0);
+    assert_eq!(apart(&check(&mut pair, shown, true), &traced), (0, 0));
+    assert!(pair[0].0.last_shown_cost().kept > 0);
+
+    // Two disjoint edits before the display sees either, followed by a moving live stroke.
+    let before = pair[0].0.composites();
+    for (canvas, doc, _) in &mut pair {
+        for x in [60, 300] {
+            canvas.put_layer_region(over, x, 100, 16, 16, [0, 220, 30, 255].repeat(16 * 16));
+            canvas.render(&gpu, doc, None);
+        }
+    }
+    let parts = pair[0].0.composited_since(before).unwrap();
+    assert_eq!(parts.len(), 2);
+    assert!(parts[0].intersect(parts[1]).is_empty());
+    let edited = check(&mut pair, shown, true);
+    let cost = pair[0].0.last_shown_cost();
+    assert!(cost.kept > 0 && cost.direct > 0 && edited != traced, "{cost:?}");
+    assert!(cost.reads() < pair[1].0.last_shown_cost().reads());
+    for (canvas, doc, _) in &mut pair {
+        begin(canvas, doc);
+    }
+    let mut last = edited;
+    for x in [120.0, 170.0, 220.0, 270.0] {
+        for (canvas, _, _) in &mut pair {
+            dot(canvas, Vec2::new(x, 150.0), 9.0);
+        }
+        let next = check(&mut pair, shown, true);
+        assert!(next != last && pair[0].0.last_shown_cost().kept > 0);
+        last = next;
+    }
+    for (canvas, _, _) in &mut pair {
+        canvas.end_stroke();
+    }
+    let ended = check(&mut pair, shown, true);
+    for (canvas, doc, _) in &mut pair {
+        assert!(doc.set_current(mask));
+        canvas.put_layer_region(mask, 60, 100, 16, 16, [0, 0, 0, 255].repeat(16 * 16));
+    }
+    let masked = check(&mut pair, shown, true);
+    assert!(masked != ended);
+    assert!(pair[0].0.last_shown_cost().kept > 0);
+    for (canvas, doc, _) in &mut pair {
+        canvas.set_dim_others(0.25);
+        canvas.render(&gpu, doc, None);
+    }
+    let dimmed = rest(&mut pair, shown);
+    assert!(dimmed != masked);
+    for (_, doc, _) in &mut pair {
+        assert!(doc.set_current(under));
+    }
+    let switched = rest(&mut pair, shown);
+    assert!(switched != dimmed);
+    for (_, doc, _) in &mut pair {
+        assert!(doc.set_current(over));
+    }
+    assert_eq!(apart(&rest(&mut pair, shown), &dimmed), (0, 0));
+    for (canvas, doc, _) in &mut pair {
+        let before = doc.clone();
+        assert!(doc.move_layer(over, 0));
+        canvas.record_document(before);
+    }
+    let reordered = check(&mut pair, shown, true);
+    assert!(reordered != dimmed);
+    assert_eq!(pair[0].0.last_composited(), IRect::from_size(w, h));
+    for (canvas, doc, _) in &mut pair {
+        assert!(doc.set_current(under));
+        assert!(doc.set_opacity(under, 0.5));
+        assert!(doc.set_clipped(under, true));
+        canvas.invalidate();
+    }
+    assert!(check(&mut pair, shown, true) != reordered);
+    for k in 1..=3 {
+        shown = about((192.0 + 6.0 * k as f32, 128.0), 0.4, 0.1 * k as f32, size);
+        check(&mut pair, shown, true);
+        assert_eq!(pair[0].0.last_shown_cost().kept, 0);
+    }
+    let mut stretched = shown.view.to_screen();
+    stretched.a *= 2.0;
+    for _ in 0..3 {
+        check(&mut pair, Shown { view: View::from_affine(stretched), ..shown }, true);
+        assert_eq!(pair[0].0.last_shown_cost().kept, 0);
+    }
+    shown.grey = true;
+    rest(&mut pair, shown);
+    for (_, _, target) in &mut pair {
+        *target = screen(&gpu, (191, 139), format);
+    }
+    let resized = rest(&mut pair, shown);
+    for (canvas, _, _) in &mut pair {
+        let bytes = canvas.texture_bytes();
+        let picture = if canvas.keeps_shown() { 191 * 139 * 4 } else { 0 };
+        canvas.let_go_of_spares();
+        assert!(bytes >= canvas.texture_bytes() + u64::from(w * h) * 4 + picture);
+    }
+    assert_eq!(apart(&rest(&mut pair, shown), &resized), (0, 0));
+    for (canvas, doc, _) in &mut pair {
+        doc.animation = Some(menrva_engine::animation::Animation { onion_frames: 1, ..Default::default() });
+        canvas.invalidate();
+    }
+    rest(&mut pair, shown);
+    assert!(!pair[0].0.traced());
+    for (canvas, doc, _) in &mut pair {
+        doc.animation = None;
+        canvas.invalidate();
+    }
+    assert_eq!(apart(&rest(&mut pair, shown), &resized), (0, 0));
+    for (canvas, _, _) in &mut pair {
+        canvas.set_dim_others(0.0);
+    }
+    rest(&mut pair, shown);
+    assert!(!pair[0].0.traced());
+    assert_eq!(gpu.errors(), 0);
+}
+
 /// A GPU on which the kept picture draws nothing (as a PowerVR drew nothing of the canvas's display)
 /// is found out before the canvas is first shown from it: the canvas is drawn anew each frame.
 #[test]
@@ -655,6 +862,77 @@ fn glass_read_from_copies_shows_as_read_from_the_canvas_itself() {
     assert!(most <= 4, "{most} levels");
 }
 
+/// Glass-only copies go with the main window's last glass; a regular zoom
+/// keeps its copies, even ones first made for glass. The retained glass scene
+/// can reopen unchanged; when it changes, drawing makes the needed copy again.
+#[test]
+fn closing_glass_retires_only_its_copies_and_reopens_the_same_picture() {
+    let require_software = std::env::var_os("PROCRAFT_REQUIRE_SOFTWARE_VULKAN").is_some();
+    let gpu = match Gpu::headless() {
+        Ok(gpu) => gpu,
+        Err(error) => {
+            assert!(!require_software, "CI software Vulkan device is unavailable: {error}");
+            eprintln!("skipped: glass ownership witness needs a headless GPU: {error}");
+            return;
+        }
+    };
+    if require_software {
+        let info = gpu.adapter.get_info();
+        assert_eq!(info.backend, wgpu::Backend::Vulkan, "CI requires a real Vulkan device");
+        assert_eq!(info.device_type, wgpu::DeviceType::Cpu, "CI requires the software GPU");
+        assert_eq!(gpu.errors(), 0, "fresh CI device must have no validation errors");
+    }
+    let _check = NoErrors(&gpu);
+    let (canvas_size, size) = ((512u32, 384u32), (170u32, 143u32));
+    let target = screen(&gpu, size, wgpu::TextureFormat::Rgba8Unorm);
+    let (mut canvas, mut doc) = canvas_shown(&gpu, canvas_size, &drawing(canvas_size), From::Copies);
+    let shown = about((256.0, 192.0), 1.0, 0.0, size);
+    let panels = [[40.0, 10.0, 160.0, 135.0, 6.0, 1.0]];
+    let glass = Backdrop { regions: &panels, windows: &[], sigma: 100.0, window_sigma: 1.0 };
+    // Sigma100 clamps the glass shrink to 16 on either GPU class, choosing
+    // a level-four copy (32x24) while the regular 100% view reads none.
+    let copies = |canvas: &Canvas| {
+        canvas.textures().iter().filter(|texture| (texture.width(), texture.height()) == (32, 24)).count()
+    };
+    frame(&gpu, &mut canvas, &mut doc, &target, shown);
+    let before = copies(&canvas);
+    let ordinary = read(&gpu, &target);
+    frame_behind(&gpu, &mut canvas, &mut doc, &target, shown, Some(glass));
+    assert_eq!(copies(&canvas), before + 1);
+    assert_eq!(canvas.last_copies_read(), None);
+    let frosted = read(&gpu, &target);
+
+    // An offscreen view without glass is not authority to retire this
+    // window's glass. The window explicitly retires it after its close draw.
+    frame(&gpu, &mut canvas, &mut doc, &target, shown);
+    assert_eq!(copies(&canvas), before + 1);
+    canvas.let_go_of_glass_copies();
+    assert_eq!(copies(&canvas), before);
+    assert_eq!(apart(&ordinary, &read(&gpu, &target)), (0, 0));
+    frame_behind(&gpu, &mut canvas, &mut doc, &target, shown, Some(glass));
+    assert_eq!(apart(&frosted, &read(&gpu, &target)), (0, 0));
+
+    // A new glass scene requires the real copy again, and may have to rebuild
+    // the retired bind with it. A regular zoom then takes over its ownership.
+    let moved = about((257.0, 192.0), 1.0, 0.0, size);
+    frame_behind(&gpu, &mut canvas, &mut doc, &target, moved, Some(glass));
+    assert_eq!(copies(&canvas), before + 1);
+    let zoomed = about((257.0, 192.0), 1.0 / 16.0, 0.0, size);
+    let made = canvas.copied_pixels();
+    frame(&gpu, &mut canvas, &mut doc, &target, zoomed);
+    assert_eq!(canvas.last_copies_read(), Some((4, false)));
+    assert_eq!(canvas.copied_pixels(), made);
+    let zoom_picture = read(&gpu, &target);
+    canvas.let_go_of_glass_copies();
+    assert_eq!(copies(&canvas), before + 1);
+    frame(&gpu, &mut canvas, &mut doc, &target, shown);
+    canvas.let_go_of_glass_copies();
+    assert_eq!(copies(&canvas), before + 1, "a normal zoom's copy remains cached");
+    frame(&gpu, &mut canvas, &mut doc, &target, zoomed);
+    assert_eq!(canvas.copied_pixels(), made);
+    assert_eq!(apart(&zoom_picture, &read(&gpu, &target)), (0, 0));
+}
+
 /// A canvas the GPU has no room to copy smaller is shown from its composite, the same as without
 /// copies, no error left; and one whose memory is trimmed lets its copies go and shows the same, made
 /// again.
@@ -687,6 +965,33 @@ fn copies_there_is_no_room_for_are_done_without_and_a_trim_lets_them_go() {
     frame(&gpu, &mut canvas, &mut doc, &target, shown);
     assert_eq!(canvas.last_copies_read(), Some((1, false)));
     assert_eq!(apart(&from_copies, &read(&gpu, &target)), (0, 0));
+}
+
+#[test]
+fn trimming_a_resting_view_releases_and_rebuilds_its_picture() {
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    let (size, screen_size) = ((512, 384), (197, 143));
+    let target = screen(&gpu, screen_size, wgpu::TextureFormat::Rgba8Unorm);
+    let shown = about((256.0, 192.0), 0.4, 0.1, screen_size);
+    let (mut canvas, mut doc) = canvas_shown(&gpu, size, &drawing(size), From::Composite);
+    canvas.keep_shown(true);
+    frame(&gpu, &mut canvas, &mut doc, &target, shown);
+    let exact = read(&gpu, &target);
+    for _ in 0..2 {
+        for _ in 0..3 {
+            frame(&gpu, &mut canvas, &mut doc, &target, shown);
+        }
+        assert!(canvas.last_shown_cost().kept > 0);
+        assert_eq!(apart(&exact, &read(&gpu, &target)), (0, 0));
+        let before = canvas.texture_bytes();
+        canvas.let_go_of_spares();
+        let bytes = u64::from(screen_size.0) * u64::from(screen_size.1) * 4;
+        assert!(before >= canvas.texture_bytes() + bytes);
+        frame(&gpu, &mut canvas, &mut doc, &target, shown);
+        assert_eq!(canvas.last_shown_cost().kept, 0);
+        assert_eq!(apart(&exact, &read(&gpu, &target)), (0, 0));
+    }
 }
 
 /// What a pinch's frame costs on a big tablet's screen (3200 by 2136) over a canvas of 4096 by 4096,

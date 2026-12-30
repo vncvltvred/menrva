@@ -57,14 +57,44 @@ pub struct EndedRun {
 /// the last runs sends this start to the other graphics backend (see the module's note).
 #[uniffi::export]
 pub fn gpu_last_runs(runs: Vec<EndedRun>, system: String) {
+    begin_run_history(&runs);
+    update_run_history(&runs, &system);
+}
+
+/// The same app-wide update detection, but only historical exits from the current
+/// graphics profile's known activation interval contribute to its own driver and
+/// memory records. An invalid or empty interval is deliberately not attributed.
+#[cfg(target_os = "android")]
+#[uniffi::export]
+pub fn gpu_last_runs_for_profile(mut runs: Vec<EndedRun>, system: String, after: i64, before: i64) {
+    begin_run_history(&runs);
+    retain_profile_runs(&mut runs, after, before);
+    update_run_history(&runs, &system);
+}
+
+fn begin_run_history(runs: &[EndedRun]) {
     super::start_log();
-    LAST_UPDATED.store(last_ended_updated(&runs), std::sync::atomic::Ordering::Relaxed);
+    LAST_UPDATED.store(last_ended_updated(runs), std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(any(target_os = "android", test))]
+fn retain_profile_runs(runs: &mut Vec<EndedRun>, after: i64, before: i64) {
+    if after <= 0 || before <= after {
+        runs.clear();
+    } else {
+        // At equal milliseconds we cannot know which side of the process start
+        // a historical exit belongs to. Exclude both boundaries and future exits.
+        runs.retain(|run| run.ended > after && run.ended < before);
+    }
+}
+
+fn update_run_history(runs: &[EndedRun], system: &str) {
     let Some((dir, build)) = record() else {
         return log::warn!("how the last runs ended came before the GPU record's folder: not looked at");
     };
-    update_in(&dir, &build, &crate::app_log::build_commit(), &ended(&runs), system.trim(), Gpu::backends);
+    update_in(&dir, &build, &crate::app_log::build_commit(), &ended(runs), system.trim(), Gpu::backends);
     // and what the layers' textures may take, by the runs that ended for their memory
-    crate::memory_ceiling::update_in(&dir, &runs);
+    crate::memory_ceiling::update_in(&dir, runs);
 }
 
 /// Whether the last run was ended to update the app (told by [`gpu_last_runs`]).
@@ -310,6 +340,53 @@ impl Crashes {
         crashes.left_vulkan = left.unwrap_or(crashes.vulkan > 0);
         Some(crashes)
     }
+}
+
+/// The recovery screen may inspect its own app-private *ordinary* profile record
+/// without opening a device, changing its settings, or consuming any crash trace.
+#[cfg(any(target_os = "android", test))]
+const MAX_COMPATIBILITY_RECORD: usize = 8192;
+
+#[cfg(target_os = "android")]
+#[uniffi::export]
+pub fn android_gpu_compatibility_recommended(record_dir: String, system: String, now: i64) -> bool {
+    compatibility_recommended_in(Path::new(&record_dir), &system, now)
+}
+
+#[cfg(any(target_os = "android", test))]
+fn compatibility_recommended_in(record_dir: &Path, system: &str, now: i64) -> bool {
+    use std::io::Read;
+    let Ok(file) = std::fs::File::open(record_dir.join(RECORD)) else { return false };
+    let mut saved = String::new();
+    if file.take(MAX_COMPATIBILITY_RECORD as u64 + 1).read_to_string(&mut saved).is_err() {
+        return false;
+    }
+    compatibility_recommended(&saved, system, now)
+}
+
+#[cfg(any(target_os = "android", test))]
+fn compatibility_recommended(saved: &str, system: &str, now: i64) -> bool {
+    let system = system.trim();
+    if saved.len() > MAX_COMPATIBILITY_RECORD
+        || system.is_empty()
+        || now <= 0
+        || read(saved).is_none()
+        || built_by(saved).is_empty()
+    {
+        return false;
+    }
+    let mut lines = after_build(saved).lines().filter(|line| line.trim().starts_with(Crashes::PREFIX));
+    let Some(line) = lines.next() else { return false };
+    let Some(crashes) = Crashes::parse(line) else { return false };
+    // Unlike the backend recovery's deliberately tolerant older-record reader,
+    // the optional suggestion needs a complete canonical, frame-classified record.
+    lines.next().is_none()
+        && crashes.line() == line.trim()
+        && crashes.system == system
+        && crashes.by_frames
+        && crashes.seen > 0
+        && crashes.seen <= now
+        && crashes.vulkan.saturating_add(crashes.gl) >= 2
 }
 
 /// What the record comes to after the last runs: its start (backend and stage), its crashes, and
@@ -684,6 +761,83 @@ mod tests {
             assert!(!last_ended_updated(&[run(300, reason, said)]), "{reason} {said}");
         }
         assert!(!last_ended_updated(&[]));
+    }
+
+    #[test]
+    fn changed_profiles_only_attribute_exits_inside_their_activation_interval() {
+        let run = |ended, reason| EndedRun { ended, reason, ..EndedRun::default() };
+        let all = vec![run(99, 5), run(100, 5), run(101, 5), run(149, 5), run(150, 16), run(151, 16)];
+        assert!(last_ended_updated(&all), "app-update detection is independent of the graphics profile"); // i18n: literal
+        let mut active = all.clone();
+        retain_profile_runs(&mut active, 100, 150);
+        assert_eq!(active.iter().map(|r| r.ended).collect::<Vec<_>>(), vec![101, 149]);
+        assert!(!last_ended_updated(&active));
+        // A restart on the same profile keeps its original activation boundary.
+        let mut same = all.clone();
+        retain_profile_runs(&mut same, 100, 152);
+        assert_eq!(same.iter().map(|r| r.ended).collect::<Vec<_>>(), vec![101, 149, 150, 151]);
+        // Switching back starts a new interval; the pre-existing record itself is not discarded.
+        let mut switched = all.clone();
+        retain_profile_runs(&mut switched, 150, 152);
+        assert_eq!(switched.iter().map(|r| r.ended).collect::<Vec<_>>(), vec![151]);
+        for (after, before) in [(0, 200), (-1, 200), (150, 150), (151, 150), (i64::MAX, i64::MIN)] {
+            let mut malformed = all.clone();
+            retain_profile_runs(&mut malformed, after, before);
+            assert!(malformed.is_empty());
+        }
+        assert_eq!(all.len(), 6);
+    }
+
+    #[test]
+    fn only_complete_repeated_frame_classified_crashes_under_the_same_system_suggest_compatibility() {
+        let tested = |vulkan, gl, seen, by_frames, system: &str| {
+            format!(
+                "0 trying\n{BUILD}\n{}",
+                Crashes { vulkan, gl, seen, by_frames, system: system.to_owned(), ..Crashes::default() }.line()
+            )
+        };
+        for (vulkan, gl) in [(2, 0), (1, 1), (0, 2), (3, 1), (u32::MAX, u32::MAX)] {
+            assert!(compatibility_recommended(&tested(vulkan, gl, 100, true, SYSTEM), SYSTEM, 100));
+        }
+        for (vulkan, gl) in [(0, 0), (1, 0), (0, 1)] {
+            assert!(!compatibility_recommended(&tested(vulkan, gl, 100, true, SYSTEM), SYSTEM, 100));
+        }
+        for invalid in [
+            tested(3, 1, 100, false, SYSTEM),
+            tested(3, 1, 0, true, SYSTEM),
+            tested(3, 1, -1, true, SYSTEM),
+            tested(3, 1, 101, true, SYSTEM),
+            tested(3, 1, 100, true, "old system"),
+            tested(3, 1, 100, true, SYSTEM).replace(", gl 1", ""),
+            tested(3, 1, 100, true, SYSTEM).replace("settled on none", "settled on unknown"),
+            tested(3, 1, 100, true, SYSTEM).replace("0 trying", "not a record"),
+            format!("{}\n{}", tested(3, 1, 100, true, SYSTEM), Crashes::default().line()),
+            String::new(),
+        ] {
+            assert!(!compatibility_recommended(&invalid, SYSTEM, 100));
+        }
+        assert!(!compatibility_recommended(&tested(3, 1, 100, true, SYSTEM), SYSTEM, 0));
+        assert!(!compatibility_recommended(&tested(3, 1, 100, true, SYSTEM), "", 100));
+    }
+
+    #[test]
+    fn compatibility_recommendation_is_read_only_and_bounded() {
+        let dir = folder("compatibility-suggestion");
+        let path = dir.join(RECORD);
+        assert!(!compatibility_recommended_in(&dir, SYSTEM, 100));
+        let saved = format!(
+            "0 trying\n{BUILD}\n{}",
+            Crashes { vulkan: 3, gl: 1, seen: 99, by_frames: true, system: SYSTEM.to_owned(), ..Crashes::default() }
+                .line()
+        );
+        std::fs::write(&path, &saved).unwrap();
+        assert!(compatibility_recommended_in(&dir, SYSTEM, 100));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+        std::fs::write(&path, format!("{saved}\n{}", "x".repeat(MAX_COMPATIBILITY_RECORD))).unwrap();
+        assert!(!compatibility_recommended_in(&dir, SYSTEM, 100));
+        std::fs::write(&path, [0xFF, 0xFE]).unwrap();
+        assert!(!compatibility_recommended_in(&dir, SYSTEM, 100));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

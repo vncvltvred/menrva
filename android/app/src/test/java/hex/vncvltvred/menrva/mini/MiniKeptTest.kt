@@ -130,10 +130,26 @@ class MiniKeptTest {
     fun whatChangesTheLibraryKeepsIt() {
         val dir = File("../../mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini")
         val changes = Regex("""session\.(newBrushLibrary|openBrushLibraryById|duplicateBrushById|deleteBrushById)\(""")
-        val lines = File(dir, "MiniBrushes.kt").readLines()
+        val source = File(dir, "MiniBrushes.kt").readText()
+        val lines = source.lines()
         val at = lines.indices.filter { changes.containsMatchIn(lines[it]) }
         assertEquals(4, at.size)
-        for (i in at) assertTrue(lines[i], "vm.libraryChanged()" in lines[i] + lines[i + 1])
+        assertEquals(
+            listOf("deleteBrushById", "duplicateBrushById", "newBrushLibrary", "openBrushLibraryById"),
+            changes.findAll(source).map { it.groupValues[1] }.sorted().toList(),
+        )
+        // Opening by id can refuse a stale row. Only the same session's accepted
+        // open (or that exact library still being current) keeps the library.
+        val opening = Regex(
+            """if \(vm\.session === session && lib\.id != 0uL\) \{\s*""" +
+                """val opened = session\.openBrushLibraryById\(lib\.id\) \|\|\s*""" +
+                """\(lib\.current && session\.brushLibraries\(\)\.any \{ it\.id == lib\.id && it\.current \}\)\s*""" +
+                """if \(opened\) \{\s*vm\.libraryChanged\(\)\s*detent = Detent\.Full\s*\}\s*\}""",
+        )
+        assertEquals("opening must keep only an accepted owner and library", 1, opening.findAll(source).count())
+        for (i in at.filterNot { "session.openBrushLibraryById(" in lines[it] }) {
+            assertTrue(lines[i], "vm.libraryChanged()" in lines[i] + lines[i + 1])
+        }
         // The library's name is different: its native index transaction is
         // already durable, and a refusal must not run a second keep.
         assertTrue(lines.any { "vm.renameLibrary(session, draft.id, draft.name, name)" in it })

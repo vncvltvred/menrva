@@ -289,31 +289,31 @@ impl MismatchPanel {
         }
         plot_contributions(ui, p, self.view, self.channel, self.band);
         ui.add(egui::Slider::new(&mut self.band, 0..=N - 1).text("5 nm band index (0 = 380 nm)"));
-        if let Some(b) = p.bands.get(self.band) {
-            if let (Some(r), Some(t), Some(cr), Some(ct), Some(cs)) = (
+        if let Some(b) = p.bands.get(self.band)
+            && let (Some(r), Some(t), Some(cr), Some(ct), Some(cs)) = (
                 b.reference_weight.get(self.channel),
                 b.alternate_weight.get(self.channel),
                 b.reference.get(self.channel),
                 b.alternate.get(self.channel),
                 b.reweight.get(self.channel),
-            ) {
-                ui.strong(format!("{} nm · {} {}", b.nm, tr("B−A reflectance"), signed_number(b.reflectance_delta, 8))); // i18n: literal — numeric nm and translated label.
-                ui.small(format!(
-                    "{} {} / {}",
-                    tr("Normalized reference/alternate weights"),
-                    sampled_metric_text(*r, 8),
-                    sampled_metric_text(*t, 8)
-                ));
-                ui.small(format!(
-                    "{} {} · {} {} · {} {}",
-                    tr("Reference contribution"),
-                    signed_number(*cr, 8),
-                    tr("alternate"),
-                    signed_number(*ct, 8),
-                    tr("reweighting"),
-                    signed_number(*cs, 8)
-                ));
-            }
+            )
+        {
+            ui.strong(format!("{} nm · {} {}", b.nm, tr("B−A reflectance"), signed_number(b.reflectance_delta, 8))); // i18n: literal — numeric nm and translated label.
+            ui.small(format!(
+                "{} {} / {}",
+                tr("Normalized reference/alternate weights"),
+                sampled_metric_text(*r, 8),
+                sampled_metric_text(*t, 8)
+            ));
+            ui.small(format!(
+                "{} {} · {} {} · {} {}",
+                tr("Reference contribution"),
+                signed_number(*cr, 8),
+                tr("alternate"),
+                signed_number(*ct, 8),
+                tr("reweighting"),
+                signed_number(*cs, 8)
+            ));
         }
         ui.small(format!("Maximum arithmetic closure residual {:.3e}. Signed reweighting sums to the change in the within-condition pair-response vectors; it is not a cross-white Lab distance.",p.max_closure_error));
         ui.small("Cancellation is algebraic positive/negative balance within one linear component, not a human observer metric or an official metamerism index. Neither source is adjusted to force a match.");

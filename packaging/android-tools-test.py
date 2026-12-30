@@ -53,8 +53,29 @@ class Fixture:
         self.properties.write_text(f"Pkg.Revision = {NDK}\r\n")
         self.older = self.toolset("35.0.0")
         self.latest = self.toolset("37.0.0")
+        self.platform("37.0")
+        self.platform("37.1")
+        self.platform_marker = base / "sdkplatform"
         self.manager = executable(self.sdk / "cmdline-tools/latest/bin/sdkmanager", """#!/usr/bin/env bash
 set -eu
+if [[ "${2:-}" == "platforms;android-"* ]]; then
+    printf '%s\n' "$@" >>"$SDKPLATFORM_MARKER"
+    [[ $# == 3 && "$1" == --install && "$3" == --channel=0 ]]
+    api="${2#platforms;android-}"
+    [[ "$api" == 37.0 || "$api" == 37.1 ]]
+    # No license input is allowed; the stub never performs real installation.
+    if read -r answer; then exit 93; fi
+    case "$REPAIR_PLATFORM" in
+        repair) directory="$ANDROID_HOME/platforms/android-$api"
+                mkdir -p "$directory"
+                printf 'stub jar' >"$directory/android.jar"
+                printf '<repository><localPackage path="platforms;android-%s"><type-details><api-level>%s</api-level><codename/></type-details></localPackage></repository>' "$api" "$api" >"$directory/package.xml" ;;
+        noop) ;;
+        fail) exit 19 ;;
+        *) exit 91 ;;
+    esac
+    exit 0
+fi
 printf '%s\n' "$@" >"$SDKMANAGER_MARKER"
 [[ $# == 2 && "$1" == --install && "$2" == "ndk;$NDK_VERSION" ]]
 case "$REPAIR_NDK" in
@@ -81,8 +102,20 @@ exit 99
 """)
         (self.workspace / "packaging").mkdir()
         shutil.copyfile(HELPER, self.workspace / "packaging/android-tools.sh")
+        # Keep the memory policy deterministic while exercising the real awk
+        # program in the CI run block; only redirect its /proc/meminfo input.
+        self.meminfo = base / "meminfo"
+        self.meminfo.write_text("MemTotal: 8388608 kB\nMemAvailable: 7340032 kB\n")
+        executable(base / "bin/awk", """#!/bin/sh
+if [ "$#" = 2 ] && [ "$2" = /proc/meminfo ]; then
+    exec /usr/bin/awk "$1" "$MOCK_MEMINFO"
+fi
+exec /usr/bin/awk "$@"
+""")
         self.env = {
-            "PATH": os.defpath,
+            "PATH": str(base / "bin") + os.pathsep + os.defpath,
+            "MOCK_MEMINFO": str(self.meminfo),
+            "ANDROID_CI_LANE": "all",
             "ANDROID_HOME": str(self.sdk) + "/",
             "NDK_VERSION": NDK,
             "GITHUB_ENV": str(self.receipt),
@@ -90,6 +123,8 @@ exit 99
             "GITHUB_STEP_SUMMARY": str(base / "summary"),
             "GITHUB_OUTPUT": str(base / "output"),
             "SDKMANAGER_MARKER": str(self.sdkmanager_marker),
+            "SDKPLATFORM_MARKER": str(self.platform_marker),
+            "REPAIR_PLATFORM": "noop",
             "MOCK_READELF": str(self.readelf),
             "MOCK_CLANG": str(self.clang),
             "REPAIR_NDK": "noop",
@@ -97,6 +132,16 @@ exit 99
             "VERSION": "1.2.3-beta.2", "BUILD": "1020301",
             "MINI_VERSION": "0.2.3", "MINI_BUILD": "20399",
         }
+
+    def platform(self, api):
+        directory = self.sdk / "platforms" / f"android-{api}"
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "android.jar").write_text("stub jar")
+        (directory / "package.xml").write_text(
+            f'<repository><localPackage path="platforms;android-{api}">'
+            f'<type-details><api-level>{api}</api-level><codename/></type-details>'
+            '</localPackage></repository>')
+        return directory
 
     def toolset(self, version):
         directory = self.sdk / "build-tools" / version
@@ -121,19 +166,29 @@ exit 99
             assert self.receipt.read_text() == "EXISTING=unchanged\n"
         return result
 
-    def check_assembly(self, want, *, ci=False):
+    def check_assembly(self, want, *, ci=False, heaps=(1536, 4096), lane="all"):
         block = CI_BUILD if ci else RELEASE_BUILD
         self.assembly_marker.unlink(missing_ok=True)
         result = subprocess.run(["bash", "-e", "-c", block], cwd=self.workdir,
-                                env=self.env, capture_output=True, text=True)
+                                env=dict(self.env, ANDROID_CI_LANE=lane), capture_output=True, text=True)
         if want:
             # Stop at the stub, before any real Gradle work.
             assert result.returncode == 99 and self.assembly_marker.is_file(), result.stderr
             args = self.assembly_marker.read_text().splitlines()
             if ci:
-                assert args == ["--no-daemon", ":app:lintFullRelease", ":app:lintMiniRelease",
-                                ":app:testFullDebugUnitTest", "--rerun", ":app:testMiniDebugUnitTest", "--rerun",
-                                ":mini-ui:testDebugUnitTest", "--rerun",
+                gradle_heap, kotlin_heap = heaps
+                expected_tasks = {
+                    "full": [":app:lintFullRelease", ":app:testFullDebugUnitTest", "--rerun"],
+                    "mini": [":app:lintMiniRelease", ":app:testMiniDebugUnitTest", "--rerun",
+                             ":mini-ui:testDebugUnitTest", "--rerun"],
+                    "all": [":app:lintFullRelease", ":app:lintMiniRelease",
+                            ":app:testFullDebugUnitTest", "--rerun", ":app:testMiniDebugUnitTest", "--rerun",
+                            ":mini-ui:testDebugUnitTest", "--rerun"],
+                }[lane]
+                assert args == ["--no-daemon", "--continue", "--max-workers=1", "--no-parallel", "--no-configuration-cache",
+                                f"-Dorg.gradle.jvmargs=-Xmx{gradle_heap}m -Dfile.encoding=UTF-8",
+                                f"-Pkotlin.daemon.jvmargs=-Xmx{kotlin_heap}m",
+                                *expected_tasks,
                                 "-Pprocraft.abis=x86_64", "-Pprocraft.mini=true"], args
                 assert not (self.workspace / "dist").exists(), "CI staged package output"
             else:
@@ -144,7 +199,7 @@ exit 99
             assert not (self.workspace / "dist").exists(), "staged output before the gate"
 
 
-    def check_ci_receipts(self, missing="none"):
+    def check_ci_receipts(self, missing="none", lane="all"):
         # Feed the actual CI shell and verifier synthetic JUnit XML after a successful stub
         # Gradle run. This proves the gate, not the native Android tests.
         shutil.copyfile(ROOT / "packaging/android-ci-unit-receipts.py",
@@ -158,7 +213,8 @@ from pathlib import Path
 import runpy
 import xml.etree.ElementTree as ET
 root = Path(os.environ["GITHUB_WORKSPACE"])
-tasks = runpy.run_path(str(root / "packaging/android-ci-unit-receipts.py"))["TASKS"]
+verifier = runpy.run_path(str(root / "packaging/android-ci-unit-receipts.py"))
+tasks = {task: verifier["TASKS"][task] for task in verifier["LANES"][os.environ["ANDROID_CI_LANE"]]}
 mode = os.environ["MOCK_RECEIPTS"]
 omit = {
     "new-full-method": (":app:testFullDebugUnitTest", "CanvasInfoTextDraftTest"),
@@ -182,7 +238,7 @@ for task, (directory, classes) in tasks.items():
         output = directory
         if (mode == "new-library-wrong-root" and task == ":mini-ui:testDebugUnitTest"
                 and name.endswith(".MiniCanvasInfoDiskTest")):
-            output = tasks[":app:testFullDebugUnitTest"][0]
+            output = verifier["TASKS"][":app:testFullDebugUnitTest"][0]
         path = root / output / f"TEST-{name}.xml"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(ET.tostring(suite))
@@ -191,11 +247,16 @@ for task, (directory, classes) in tasks.items():
 PY
 """)
         result = subprocess.run(["bash", "-e", "-c", CI_BUILD], cwd=self.workdir,
-                                env=dict(self.env, MOCK_RECEIPTS=missing), capture_output=True, text=True)
+                                env=dict(self.env, MOCK_RECEIPTS=missing, ANDROID_CI_LANE=lane), capture_output=True, text=True)
         assert self.assembly_marker.is_file(), result.stderr
         assert (result.returncode == 0) == (missing == "none"), (result.stdout, result.stderr)
         if missing == "none":
-            assert ":mini-ui:testDebugUnitTest" in result.stdout
+            for task in {
+                "full": (":app:testFullDebugUnitTest",),
+                "mini": (":app:testMiniDebugUnitTest", ":mini-ui:testDebugUnitTest"),
+                "all": (":app:testFullDebugUnitTest", ":app:testMiniDebugUnitTest", ":mini-ui:testDebugUnitTest"),
+            }[lane]:
+                assert task in result.stdout
             assert "required named local tests passed in fresh XML" in result.stdout
         else:
             task = {"new-full-method": ":app:testFullDebugUnitTest",
@@ -225,6 +286,57 @@ def main():
         # A later higher installation must not change the selected tools.
         (f.sdk / "build-tools/38.0.0").mkdir()
         f.check_assembly(want=True)
+
+        # Both release and CI must use the exact compile SDK minors, without
+        # upgrading runtime SDKs or accepting licenses in another subprocess.
+        for ci in (False, True):
+            prefix = "ci" if ci else "release"
+            f = fixture(prefix + "-platforms-complete")
+            f.prepare(ci=ci)
+            assert not f.platform_marker.exists()
+            f.check_assembly(want=True, ci=ci)
+
+            for api in ("37.0", "37.1"):
+                for mode in ("repair", "noop", "fail", "manager-missing"):
+                    f = fixture(prefix + "-platform-" + api + "-" + mode)
+                    shutil.rmtree(f.sdk / "platforms" / f"android-{api}")
+                    f.platform("37.2")
+                    f.env["REPAIR_PLATFORM"] = mode
+                    if mode == "manager-missing":
+                        f.manager.unlink()
+                    f.prepare(want=(mode == "repair"), ci=ci)
+                    if mode != "manager-missing":
+                        assert f.platform_marker.read_text().splitlines() == [
+                            "--install", f"platforms;android-{api}", "--channel=0"]
+                    else:
+                        assert not f.platform_marker.exists()
+                    assert not f.sdkmanager_marker.exists()
+                    f.check_assembly(want=(mode == "repair"), ci=ci)
+
+                for mode in ("vanished", "empty-jar", "wrong-id", "wrong-api",
+                             "preview", "malformed"):
+                    f = fixture(prefix + "-platform-check-" + api + "-" + mode)
+                    f.prepare(ci=ci)
+                    directory = f.sdk / "platforms" / f"android-{api}"
+                    metadata = directory / "package.xml"
+                    other = "37.1" if api == "37.0" else "37.0"
+                    if mode == "vanished":
+                        shutil.rmtree(directory)
+                    elif mode == "empty-jar":
+                        (directory / "android.jar").write_text("")
+                    elif mode == "wrong-id":
+                        metadata.write_text(metadata.read_text().replace(
+                            f"platforms;android-{api}", f"platforms;android-{other}"))
+                    elif mode == "wrong-api":
+                        metadata.write_text(metadata.read_text().replace(
+                            f"<api-level>{api}</api-level>", f"<api-level>{other}</api-level>"))
+                    elif mode == "preview":
+                        metadata.write_text(metadata.read_text().replace(
+                            "<codename/>", "<codename>Preview</codename>"))
+                    else:
+                        metadata.write_text("<malformed")
+                    f.check_assembly(want=False, ci=ci)
+                    assert not f.platform_marker.exists(), "check phase attempted installation"
 
         # Missing or non-executable tools in the selected SDK/NDK fail
         # preparation even if a lower SDK Build-Tools directory is complete.
@@ -302,12 +414,47 @@ def main():
         f.check_assembly(want=True, ci=True)
         f.check_assembly(want=False)  # cannot reuse a CI receipt for release
 
+        # Both exact memory cutoffs select the large heap; either one KiB
+        # short selects the conservative heap. Missing meminfo fields also
+        # take the conservative branch instead of assuming a large runner.
+        for label, total, available, heaps in (
+                ("public", 16 * 1024**2, 14 * 1024**2, (3072, 6144)),
+                ("cutoff", 12 * 1024**2, 11 * 1024**2, (3072, 6144)),
+                ("total-below", 12 * 1024**2 - 1, 11 * 1024**2, (1536, 4096)),
+                ("available-below", 16 * 1024**2, 11 * 1024**2 - 1, (1536, 4096)),
+                ("missing-fields", 16 * 1024**2, None, (1536, 4096))):
+            f = fixture("ci-memory-" + label)
+            f.meminfo.write_text(f"MemTotal: {total} kB\n" +
+                                 (f"MemAvailable: {available} kB\n" if available is not None else ""))
+            f.prepare(ci=True)
+            f.check_assembly(want=True, ci=True, heaps=heaps)
+        f = fixture("ci-memory-unreadable")
+        f.prepare(ci=True)
+        f.meminfo.unlink()
+        f.check_assembly(want=False, ci=True)
+
         for mode in ("none", "missing", "stale", "new-full-method", "new-mini-method",
                      "new-library-method", "new-library-wrong-root", "full-camera-method",
                      "mini-reach-method", "library-camera-method"):
             f = fixture("ci-xml-" + mode)
             f.prepare(ci=True)
             f.check_ci_receipts(missing=mode)
+
+        # Exercise actual lane-specific task commands and exact per-root receipts.
+        for lane, modes in (
+                ("full", ("none", "new-full-method", "full-camera-method")),
+                ("mini", ("none", "missing", "stale", "new-mini-method", "new-library-method",
+                          "new-library-wrong-root", "mini-reach-method", "library-camera-method"))):
+            f = fixture("ci-lane-" + lane)
+            f.prepare(ci=True)
+            f.check_assembly(want=True, ci=True, lane=lane)
+            for mode in modes:
+                f = fixture("ci-lane-" + lane + "-" + mode)
+                f.prepare(ci=True)
+                f.check_ci_receipts(missing=mode, lane=lane)
+        f = fixture("ci-unknown-lane")
+        f.prepare(ci=True)
+        f.check_assembly(want=False, ci=True, lane="unexpected")
 
         for mode in ("missing", "nonexec", "directory"):
             f = fixture("ci-compiler-" + mode)
@@ -340,7 +487,7 @@ def main():
         f.check_assembly(want=False, ci=True)
 
     # Release still requires all exact native/package verifiers; CI now uses
-    # only the compiler receipt and keeps standalone verifier self-tests.
+    # only the compiler receipt (and exact compile SDKs), keeping standalone verifier self-tests.
     release = (ROOT / ".github/workflows/release.yml").read_text()
     ci = (ROOT / ".github/workflows/ci.yml").read_text()
     assert "run: bash packaging/android-tools.sh prepare\n" in release
@@ -355,6 +502,29 @@ def main():
     assert "--readelf " not in ci and "app-full-release.apk" not in ci
     for verifier in ("android-release-verify", "android-native-symbols", "android-elf-alignment"):
         assert f"python3 packaging/{verifier}.py --self-test" in ci
+    for lane in ("full", "mini", "all"):
+        output = ("      " + lane + ": " + "$" + "{{ matrix.lane == '" + lane +
+                  "' && job.status == 'success' && steps.verified.outputs.sha || '' }}")
+        assert output in ci, "a failed/cancelled lane must not attest even if its receipt step ran"
+
+    gate = ci.split("      - name: Verify Android lane outcomes\n", 1)[1]
+    gate = gate.split("        run: |\n", 1)[1]
+    gate_shell = "\n".join(line[10:] for line in gate.splitlines() if line.startswith("          "))
+    sha = "a" * 40
+    for private in ("true", "false", "unexpected"):
+        for result in ("success", "failure", "cancelled", "skipped", ""):
+            for full in ("", sha, "wrong"):
+                for mini in ("", sha, "wrong"):
+                    for serial in ("", sha, "wrong"):
+                        want = result == "success" and (
+                            (private == "true" and (full, mini, serial) == ("", "", sha)) or
+                            (private == "false" and (full, mini, serial) == (sha, sha, "")))
+                        passed = subprocess.run(
+                            ["bash", "-c", gate_shell],
+                            env=dict(os.environ, PRIVATE=private, RESULT=result, GITHUB_SHA=sha,
+                                     FULL_SHA=full, MINI_SHA=mini, ALL_SHA=serial),
+                            capture_output=True, text=True).returncode == 0
+                        assert passed == want, (private, result, full, mini, serial)
     print(f"Android tool preflight: {cases} offline SDK/NDK cases and both real Gradle entry blocks passed (stub Gradle only).")
 
 

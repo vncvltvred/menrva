@@ -83,12 +83,29 @@ class PaletteRenameTest {
         val panel = File("src/main/java/hex/vncvltvred/menrva/ui/ColorPanel.kt").readText()
         assertEquals(1, Regex("""PaletteHeader\(p\.name, i == vm\.defaultPalette, floating = true,""").findAll(panel).count())
         assertEquals(1, Regex("""PaletteHeader\(p\.name, i == vm\.defaultPalette, floating = false,""").findAll(panel).count())
-        assertTrue(panel.contains("""listOf(tr("Compact"), tr("Cards"))"""))
-        assertTrue(panel.contains("val label = tr(key)"))
-        assertEquals(2, Regex("""PaletteMenu\(vm, i\) \{ renaming = i \}""").findAll(panel).count())
+        val floating = panel.substringAfter("private fun FloatingPalettes(").substringBefore("\n}\n")
+        val docked = panel.substringAfter("private fun Palettes(").substringBefore("\n}\n")
+        assertTrue(floating.contains("""listOf(tr("Compact"), tr("Cards"))"""))
+        assertTrue(docked.contains("""Triple(!cards, PcIcons.CardCompact, "Compact"), Triple(cards, PcIcons.CardStack, "Cards")"""))
+        assertTrue(docked.contains("val label = tr(key)"))
+        assertTrue(floating.contains("Text(label,"))
+        assertTrue(docked.contains("Text(label,"))
+        assertEquals(2, Regex("""PaletteMenu\(vm, i, p\) \{ renaming = i \}""").findAll(panel).count())
+        // The captured palette, not merely the index it once occupied, owns
+        // both the rename callback and the menu in each presentation.
+        for ((isFloating, view) in listOf(true to floating, false to docked)) {
+            assertTrue(view.contains("var renaming by remember(vm.paletteSnapshot)"))
+            assertTrue(view.contains("itemsIndexed(vm.palettes) { i, p ->"))
+            val header = view.lineSequence().single { "PaletteHeader(p.name, i == vm.defaultPalette, floating = $isFloating," in it }
+            assertTrue(header.contains("renaming == i, { renaming = i }, { vm.renamePalette(i, p, it); renaming = null }"))
+            assertTrue(header.contains("PaletteMenu(vm, i, p) { renaming = i }"))
+        }
         val menu = panel.substringAfter("private fun PaletteMenu(").substringBefore("\n}\n")
-        assertTrue(menu.contains("""MenuItem(PcIcons.MenuRename, tr("Rename"))"""))
-        assertTrue(menu.contains("onRename()"))
+        assertTrue(Regex("""MenuItem\(PcIcons.MenuRename, tr\("Rename"\)\) \{\s*open = false\s*onRename\(\)\s*\}""").containsMatchIn(menu))
+        val model = File("src/main/java/hex/vncvltvred/menrva/canvas/CanvasViewModel.kt").readText()
+        val owner = model.substringAfter("private fun onPalette(").substringBefore("\n    }")
+        assertTrue(owner.contains("publishedPaletteIndex(palettes, i, was)?.let(change)"))
+        assertTrue(model.contains("fun renamePalette(i: Int, was: Palette, name: String) = onPalette(i, was) { paletteStore.rename(it, name) }"))
         assertFalse("no Cards left untranslated", panel.contains(""""Compact"), "Cards")"""))
     }
 }

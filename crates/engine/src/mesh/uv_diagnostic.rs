@@ -61,7 +61,11 @@ fn surface_area([a, b, c]: [[f64; 3]; 3]) -> f64 {
     let cross = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
     0.5 * cross[0].hypot(cross[1]).hypot(cross[2])
 }
-fn coords(mesh: &Mesh, [a, b, c]: [u32; 3]) -> Result<([[f64; 2]; 3], [[f64; 3]; 3]), Error> {
+
+/// UVs and source positions in the same triangle corner order.
+type TriangleCoords = ([[f64; 2]; 3], [[f64; 3]; 3]);
+
+fn coords(mesh: &Mesh, [a, b, c]: [u32; 3]) -> Result<TriangleCoords, Error> {
     let [a, b, c] = [a, b, c].map(|i| mesh.vertices.get(i as usize));
     let [Some(a), Some(b), Some(c)] = [a, b, c] else { return Err(Error::Invalid) };
     let p = [a.position, b.position, c.position].map(|v| v.map(f64::from));

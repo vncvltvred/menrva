@@ -105,6 +105,10 @@ class MiniMeasured27bTest {
         assertEquals(64f, k.FeatherRow.value, 0f)
         assertEquals(390f - 328f - 35f, k.AddEnd.value, 0.5f)
         assertEquals(36f, k.Add.value, 1f)
-        assertEquals(listOf(SelectionPage.Tools, SelectionPage.Feather, SelectionPage.Saved), SelectionPage.entries.toList())
+        // Automatic's Options opens its own Wand page, alongside Feather and Save & Load.
+        assertEquals(
+            listOf(SelectionPage.Tools, SelectionPage.Feather, SelectionPage.Saved, SelectionPage.Wand),
+            SelectionPage.entries.toList(),
+        )
     }
 }

@@ -16,7 +16,7 @@ struct Hits {
 }
 pub(super) struct CounterflowPanel {
     draft: Input,
-    evaluated: Comparison,
+    evaluated: Option<Comparison>,
     notice: Option<Error>,
     #[cfg(test)]
     hits: Hits,
@@ -24,10 +24,11 @@ pub(super) struct CounterflowPanel {
 impl Default for CounterflowPanel {
     fn default() -> Self {
         let draft = Input::default();
+        let evaluated = lab::compare(draft);
         Self {
             draft,
-            evaluated: lab::compare(draft).expect("bounded counterflow example"), // i18n: literal — invariant.
-            notice: None,
+            notice: evaluated.as_ref().err().copied(),
+            evaluated: evaluated.ok(),
             #[cfg(test)]
             hits: Hits::default(),
         }
@@ -36,53 +37,55 @@ impl Default for CounterflowPanel {
 impl CounterflowPanel {
     #[cfg(test)]
     pub(super) fn evidence(&self) -> Comparison {
-        self.evaluated
+        self.evaluated.expect("admitted test comparison") // i18n: literal — test diagnostic.
     }
     fn evaluate(&mut self) {
         match lab::compare(self.draft) {
             Ok(c) => {
-                self.evaluated = c;
+                self.evaluated = Some(c);
                 self.notice = None;
             }
             Err(e) => self.notice = Some(e),
         }
     }
-    fn receipt(&self) -> String {
-        let c = self.evaluated;
+    fn receipt(&self) -> Option<String> {
+        let c = self.evaluated?;
         let i = c.input;
         let mut s = String::new();
-        writeln!(&mut s, "menrva_virtual_evaporation_counterflow_v1").unwrap();
-        writeln!(&mut s, "scope\tone_prescribed_closed_compartment_pulse_no_deposition").unwrap();
-        writeln!(&mut s, "initial_height_per_compartment\t{}", i.height).unwrap();
-        writeln!(&mut s, "upper_base_evap_per_area\t{}", i.evaporation_base).unwrap();
-        writeln!(&mut s, "upper_rim_extra_evap_per_area\t{}", i.evaporation_rim_extra).unwrap();
-        writeln!(&mut s, "replenishment_upper_share_q1024\t{}", i.upper_share).unwrap();
-        writeln!(&mut s, "signed_closed_circulation\t{}", i.circulation).unwrap();
-        writeln!(&mut s, "tracer_upper_lower_ratio_q1024\t{}\t{}", i.tracer_ratio[0], i.tracer_ratio[1]).unwrap();
-        writeln!(&mut s, "reference_replenishment\t{}", c.replenishment).unwrap();
-        writeln!(&mut s, "cell\tarea\tinitial_solvent\tinitial_tracer\tevaporation\treference_solvent\treference_tracer\tcirculation_solvent\tcirculation_tracer").unwrap();
-        for (n, name) in ["inner_upper", "rim_upper", "inner_lower", "rim_lower"].into_iter().enumerate() {
-            let init = c.initial[n];
-            let a = c.reference.after[n];
-            let b = c.circulation.after[n];
+        writeln!(&mut s, "menrva_virtual_evaporation_counterflow_v1").ok()?;
+        writeln!(&mut s, "scope\tone_prescribed_closed_compartment_pulse_no_deposition").ok()?;
+        writeln!(&mut s, "initial_height_per_compartment\t{}", i.height).ok()?;
+        writeln!(&mut s, "upper_base_evap_per_area\t{}", i.evaporation_base).ok()?;
+        writeln!(&mut s, "upper_rim_extra_evap_per_area\t{}", i.evaporation_rim_extra).ok()?;
+        writeln!(&mut s, "replenishment_upper_share_q1024\t{}", i.upper_share).ok()?;
+        writeln!(&mut s, "signed_closed_circulation\t{}", i.circulation).ok()?;
+        writeln!(&mut s, "tracer_upper_lower_ratio_q1024\t{}\t{}", i.tracer_ratio[0], i.tracer_ratio[1]).ok()?;
+        writeln!(&mut s, "reference_replenishment\t{}", c.replenishment).ok()?;
+        writeln!(&mut s, "cell\tarea\tinitial_solvent\tinitial_tracer\tevaporation\treference_solvent\treference_tracer\tcirculation_solvent\tcirculation_tracer").ok()?;
+        for (((((name, area), init), evaporation), a), b) in ["inner_upper", "rim_upper", "inner_lower", "rim_lower"]
+            .into_iter()
+            .zip(AREAS)
+            .zip(c.initial)
+            .zip(c.evaporation)
+            .zip(c.reference.after)
+            .zip(c.circulation.after)
+        {
             writeln!(
                 &mut s,
                 "{name}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                AREAS[n], init.solvent, init.tracer, c.evaporation[n], a.solvent, a.tracer, b.solvent, b.tracer
+                area, init.solvent, init.tracer, evaporation, a.solvent, a.tracer, b.solvent, b.tracer
             )
-            .unwrap();
+            .ok()?;
         }
-        writeln!(&mut s, "face\treference_solvent\treference_tracer\tcirculation_solvent\tcirculation_tracer").unwrap();
-        for (n, name) in ["upper_radial", "lower_radial", "inner_downward", "rim_downward"].into_iter().enumerate() {
-            writeln!(
-                &mut s,
-                "{name}\t{}\t{}\t{}\t{}",
-                c.reference.faces[n],
-                c.reference.tracer_faces[n],
-                c.circulation.faces[n],
-                c.circulation.tracer_faces[n]
-            )
-            .unwrap();
+        writeln!(&mut s, "face\treference_solvent\treference_tracer\tcirculation_solvent\tcirculation_tracer").ok()?;
+        for ((((name, rf), rt), cf), ct) in ["upper_radial", "lower_radial", "inner_downward", "rim_downward"]
+            .into_iter()
+            .zip(c.reference.faces)
+            .zip(c.reference.tracer_faces)
+            .zip(c.circulation.faces)
+            .zip(c.circulation.tracer_faces)
+        {
+            writeln!(&mut s, "{name}\t{}\t{}\t{}\t{}", rf, rt, cf, ct).ok()?;
         }
         writeln!(
             &mut s,
@@ -90,14 +93,14 @@ impl CounterflowPanel {
             c.reference.net_radial_solvent(),
             c.circulation.net_radial_solvent()
         )
-        .unwrap();
+        .ok()?;
         writeln!(
             &mut s,
             "net_radial_tracer\t{}\t{}",
             c.reference.net_radial_tracer(),
             c.circulation.net_radial_tracer()
         )
-        .unwrap();
+        .ok()?;
         let seed = c.initial_inventory();
         let a = c.reference.inventory();
         let b = c.circulation.inventory();
@@ -106,11 +109,11 @@ impl CounterflowPanel {
             "inventory_initial_reference_circulation_solvent\t{}\t{}\t{}",
             seed.solvent, a.solvent, b.solvent
         )
-        .unwrap();
+        .ok()?;
         writeln!(&mut s, "inventory_initial_reference_circulation_tracer\t{}\t{}\t{}", seed.tracer, a.tracer, b.tracer)
-            .unwrap();
-        writeln!(&mut s, "evaporated_solvent\t{}", c.evaporation.into_iter().sum::<u32>()).unwrap();
-        s
+            .ok()?;
+        writeln!(&mut s, "evaporated_solvent\t{}", c.evaporation.into_iter().sum::<u32>()).ok()?;
+        Some(s)
     }
     pub(super) fn show(&mut self, ui: &mut Ui) {
         ui.strong(tr("Evaporation and counterflow · one-pulse ledger"));
@@ -147,15 +150,19 @@ impl CounterflowPanel {
         });
         ui.small(tr("Positive loop circulation adds inward upper flow, outward lower flow, downward inner transfer and upward rim transfer. Negative reverses all four components. The actual signed flow of each face is the sum of its prescribed components."));
         ui.horizontal_wrapped(|ui| {
-            for (d, label) in [tr("Upper tracer ratio (per 1024 solvent)"), tr("Lower tracer ratio (per 1024 solvent)")]
-                .into_iter()
-                .enumerate()
+            for ((label, tracer), _hit) in
+                [tr("Upper tracer ratio (per 1024 solvent)"), tr("Lower tracer ratio (per 1024 solvent)")]
+                    .into_iter()
+                    .zip(&mut self.draft.tracer_ratio)
+                    .zip([5, 6])
             {
                 ui.label(label);
-                let _c = ui.add(egui::DragValue::new(&mut self.draft.tracer_ratio[d]).range(0..=lab::ONE));
+                let _c = ui.add(egui::DragValue::new(tracer).range(0..=lab::ONE));
                 #[cfg(test)]
                 {
-                    self.hits.fields[5 + d] = Some(_c.id);
+                    if let Some(hit) = self.hits.fields.get_mut(_hit) {
+                        *hit = Some(_c.id);
+                    }
                 }
             }
         });
@@ -208,13 +215,15 @@ impl CounterflowPanel {
                 format!("{}: {why}", tr("Evaluated reference and circulation ledgers unchanged")),
             );
         }
-        if self.draft != self.evaluated.input {
+        let Some(c) = self.evaluated else {
+            return;
+        };
+        if self.draft != c.input {
             ui.small(tr("Draft changed; the loaded source, ledgers and Copy retain the last admitted comparison until Evaluate succeeds."));
         }
         ui.small(tr("Both branches must fit original donor stock after reserving evaporation and original recipient capacity. No incoming stock is re-donated, no outgoing space is borrowed, no face is separately clipped. Every compartment remains wet."));
         ui.separator();
         ui.strong(tr("Evaluated source conditions (frozen)"));
-        let c = self.evaluated;
         let i = c.input;
         ui.monospace(format!(
             "{} {} · {} {} · {} {}",
@@ -254,29 +263,33 @@ impl CounterflowPanel {
             c.reference.net_radial_tracer(),
             c.circulation.net_radial_tracer()
         ));
-        for (j, label) in
-            [tr("Upper radial"), tr("Lower radial"), tr("Inner downward"), tr("Rim downward")].into_iter().enumerate()
+        for ((((label, rf), cf), rt), ct) in
+            [tr("Upper radial"), tr("Lower radial"), tr("Inner downward"), tr("Rim downward")]
+                .into_iter()
+                .zip(c.reference.faces)
+                .zip(c.circulation.faces)
+                .zip(c.reference.tracer_faces)
+                .zip(c.circulation.tracer_faces)
         {
             ui.label(label);
-            ui.monospace(format!(
-                "{} {} / {} · {} {} / {}",
-                tr("Solvent"),
-                c.reference.faces[j],
-                c.circulation.faces[j],
-                tr("Tracer"),
-                c.reference.tracer_faces[j],
-                c.circulation.tracer_faces[j]
-            ));
+            ui.monospace(format!("{} {} / {} · {} {} / {}", tr("Solvent"), rf, cf, tr("Tracer"), rt, ct));
         }
         ui.separator();
         ui.small(tr("Initial → Reference-only / With circulation. Tracer values are exact stock per enclosed compartment; all four final solvent stocks agree by construction. Bars of tracer use the same total initial tracer stock as denominator."));
         let tracer_total = c.initial_inventory().tracer;
-        for (j, area) in AREAS.into_iter().enumerate() {
+        for (j, ((((area, evaporation), initial), reference), circulation)) in AREAS
+            .into_iter()
+            .zip(c.evaporation)
+            .zip(c.initial)
+            .zip(c.reference.after)
+            .zip(c.circulation.after)
+            .enumerate()
+        {
             ui.strong(cell_name(j));
-            ui.monospace(format!("{} {area} · {} {}", tr("Projected area"), tr("Emitted solvent"), c.evaporation[j]));
-            cell(ui, tr("Initial"), c.initial[j], tracer_total);
-            cell(ui, tr("Reference-only"), c.reference.after[j], tracer_total);
-            cell(ui, tr("With circulation"), c.circulation.after[j], tracer_total);
+            ui.monospace(format!("{} {area} · {} {}", tr("Projected area"), tr("Emitted solvent"), evaporation));
+            cell(ui, tr("Initial"), initial, tracer_total);
+            cell(ui, tr("Reference-only"), reference, tracer_total);
+            cell(ui, tr("With circulation"), circulation, tracer_total);
         }
         let seed = c.initial_inventory();
         let a = c.reference.inventory();
@@ -290,8 +303,10 @@ impl CounterflowPanel {
         {
             self.hits.copy = Some(copy.rect);
         }
-        if copy.clicked() {
-            ui.ctx().copy_text(self.receipt());
+        if copy.clicked()
+            && let Some(receipt) = self.receipt()
+        {
+            ui.ctx().copy_text(receipt);
         }
         ui.small(tr("Net transport within this one wet snapshot is not a prediction of the final deposit. Real contact-line motion, thermal and solutal gradients, three-dimensional flow, particles, diffusion, adsorption, sedimentation, drying and physical paint properties are not inferred. No canvas or other science study changes."));
         ui.hyperlink_to(
@@ -301,7 +316,10 @@ impl CounterflowPanel {
     }
 }
 fn cell_name(n: usize) -> &'static str {
-    [tr("Inner upper"), tr("Rim upper"), tr("Inner lower"), tr("Rim lower")][n]
+    [tr("Inner upper"), tr("Rim upper"), tr("Inner lower"), tr("Rim lower")]
+        .get(n)
+        .copied()
+        .unwrap_or_else(|| tr("Virtual flow ledger custody mismatch"))
 }
 fn cell(ui: &mut Ui, label: &str, c: Cell, total: u32) {
     ui.horizontal_wrapped(|ui| {
@@ -389,7 +407,7 @@ mod tests {
                 .expect("actual evaluated counterflow clipboard")
         };
         let _ = frame(&mut p, vec![]);
-        let original = p.evaluated;
+        let original = p.evidence();
         let exact = copy(&mut p, &mut frame);
         assert!(exact.contains("net_radial_solvent\t96\t96\nnet_radial_tracer\t30\t-6\n"));
         assert!(exact.contains("inner_upper\t1\t512\t256\t0\t464\t232\t464\t232\n"));
@@ -400,24 +418,24 @@ mod tests {
         assert_eq!(copy(&mut p, &mut frame), exact);
         evaluate(&mut p, &mut frame);
         assert_eq!(p.notice, Some(Error::Donor { branch: Branch::Circulation, cell: 2 }));
-        assert_eq!(p.evaluated, original);
+        assert_eq!(p.evidence(), original);
         assert_eq!(copy(&mut p, &mut frame), exact);
         set(&mut p, 4, 96, &mut frame);
         set(&mut p, 5, 128, &mut frame);
         set(&mut p, 6, 512, &mut frame);
         evaluate(&mut p, &mut frame);
         assert!(p.notice.is_none());
-        assert_eq!(p.evaluated.circulation.after.map(|c| c.solvent), original.circulation.after.map(|c| c.solvent));
+        assert_eq!(p.evidence().circulation.after.map(|c| c.solvent), original.circulation.after.map(|c| c.solvent));
         assert!(copy(&mut p, &mut frame).contains("net_radial_tracer\t30\t66\n"));
         set(&mut p, 5, 512, &mut frame);
         set(&mut p, 6, 128, &mut frame);
         set(&mut p, 4, 0, &mut frame);
         evaluate(&mut p, &mut frame);
-        assert_eq!(p.evaluated.reference, p.evaluated.circulation);
+        assert_eq!(p.evidence().reference, p.evidence().circulation);
         assert!(copy(&mut p, &mut frame).contains("net_radial_tracer\t30\t30\n"));
         set(&mut p, 4, -96, &mut frame);
         evaluate(&mut p, &mut frame);
-        assert_eq!(p.evaluated.circulation.faces, [144, -48, -96, 96]);
+        assert_eq!(p.evidence().circulation.faces, [144, -48, -96, 96]);
         assert!(copy(&mut p, &mut frame).contains("net_radial_tracer\t30\t66\n"));
     }
 }

@@ -17,6 +17,10 @@ BUNDLED=Path("crates/core/bundled-plugins")
 MANIFESTS=("craft-extension.json","manifest.json")
 SDK=Path("sdk/procraft-plugin")
 HOST=Path("crates/craft-plugin-host")
+HOST_PROVENANCE=Path("tools/provenance/craft-plugin-host")
+HOST_FORK_RECEIPT="cbda9e494815b3f4b68c109c7d3b591813aa5d49b74b75fd46c02e88b999de9b"
+BUNDLE_PROVENANCE=Path("tools/provenance/bundled-plugin-updates.json")
+BUNDLED_UPDATES_SHA256="f5f0ada0cd77aac4d4a6c90efc6fc5d27200cc6505776d638a998f1a2d94b6e2"
 CAP=900<<10
 EXPECTED_RECEIPT="fe0576bddbc2f1015f9b438e3d92ebf1809d3fd11de1d1b73b839726ac885815"
 VT={0x7f:"I32",0x7e:"I64",0x7d:"F32",0x7c:"F64"}
@@ -35,6 +39,73 @@ def digest(folder,vendor=False):
         h.update(f"{p}\n{len(b)}\n".encode())
         h.update(b)
     return h.hexdigest()
+
+def vendor_inventory(folder, originals=False):
+    """Use the shared-crate digest's historical exclusions for vendor files.
+    The detached originals inventory has no catch-all exclusions.
+    """
+    result={}
+    for here,dirs,names in os.walk(folder):
+        if not originals:
+            dirs[:]=[d for d in dirs if d!="target" and not d.startswith(".")]
+            names=[n for n in names if n!="VENDORED" and not n.startswith(".")]
+        for d in dirs:
+            assert not (Path(here)/d).is_symlink(),("linked vendor directory",d)
+        for n in names:
+            p=Path(here)/n
+            assert p.is_file() and not p.is_symlink(),("nonregular vendor file",p)
+            path=p.relative_to(folder).as_posix()
+            result[path]=p.read_bytes()
+    return result
+
+def vendor_inventory_digest(inventory):
+    # The original VENDORED digest has always normalized CRLF to LF.
+    h=hashlib.sha256()
+    for path,data in sorted(inventory.items()):
+        data=data.replace(b"\r\n",b"\n")
+        h.update(f"{path}\n{len(data)}\n".encode())
+        h.update(data)
+    return h.hexdigest()
+
+def verify_host_fork(current, originals, note, receipt):
+    """Verify the reviewed local bytes AND reconstruct the original vendor digest.
+    No current bytes are silently ignored or normalized beyond the original digest
+    contract. Exact approved changes include a checked upstream blob or an addition.
+    """
+    assert HEX(receipt)==HOST_FORK_RECEIPT,"unreviewed Menrva host receipt"
+    header,*rows=receipt.decode("utf-8").splitlines()
+    tag,app_ref,shared_ref,upstream_digest,fork_digest=header.split("\t")
+    assert tag=="menrva-host-fork-v1"
+    assert re.fullmatch(r"[0-9a-f]{40}",app_ref)
+    assert note==["craft-plugins","craft-plugin-host",shared_ref,upstream_digest]
+    reconstructed=dict(current)
+    original=dict(originals)
+    previous=""
+    for row in rows:
+        path,blob,upstream_sha,fork_sha,reason=row.split("\t")
+        assert path>previous and reason
+        assert "\\" not in path and ":" not in path and all(
+            part not in ("","target","VENDORED") and not part.startswith(".")
+            for part in path.split("/")
+        ),("invalid vendor path",path)
+        previous=path
+        assert re.fullmatch(r"[0-9a-f]{64}",fork_sha) and path in current
+        assert HEX(current[path])==fork_sha,("unreviewed local vendor bytes",path)
+        if upstream_sha=="-":
+            assert blob=="-" and path not in original,("invalid added vendor file",path)
+            del reconstructed[path]
+        else:
+            assert re.fullmatch(r"[0-9a-f]{40}",blob) and re.fullmatch(r"[0-9a-f]{64}",upstream_sha)
+            assert path in original,("missing original vendor bytes",path)
+            data=original.pop(path)
+            assert HEX(data)==upstream_sha and data!=current[path],("wrong original vendor bytes",path)
+            git_blob=hashlib.sha1(f"blob {len(data)}\0".encode()+data).hexdigest()
+            assert git_blob==blob,("wrong upstream Git blob",path)
+            reconstructed[path]=data
+    assert rows and not original,("unlisted vendor original",sorted(original))
+    assert vendor_inventory_digest(reconstructed)==upstream_digest,"upstream vendor digest changed"
+    assert vendor_inventory_digest(current)==fork_digest,"derived vendor digest changed"
+    return upstream_digest,fork_digest
 
 class Cursor:
     def __init__(self,b):self.b=b;self.i=0
@@ -174,27 +245,70 @@ def check_abi(j,kind,imp,exp,mem,rules):
     assert j["api"]==1
     return f+"@1"
 
+def bundle_receipt_digest(rows):
+    return HEX(json.dumps(rows,separators=(",",":")).encode())
+
+def verify_bundled_fork(rows, archive_blobs, receipt):
+    """Verify the exact local update rows and reverse only those reviewed rows
+    against the retained frozen baseline. No weakening of live source/ABI checks.
+    """
+    assert HEX(receipt)==BUNDLED_UPDATES_SHA256,"unreviewed bundled plugin updates"
+    doc=json.loads(receipt)
+    assert doc["schema"]=="menrva-bundled-receipt-v1"
+    assert doc["frozen_receipt"]==EXPECTED_RECEIPT
+    assert re.fullmatch(r"[0-9a-f]{40}",doc["public_upstream_commit"])
+    reconstructed=[list(row) for row in rows]
+    positions={row[0]:i for i,row in enumerate(rows)}
+    assert len(positions)==len(rows)==15
+    assert set(archive_blobs)==set(positions)
+    seen=set()
+    for update in doc["updates"]:
+        name=update["name"]
+        assert name not in seen and name in positions and update["reason"]
+        seen.add(name)
+        index=positions[name]
+        old,new=update["prior"],update["derived"]
+        assert len(old)==len(new)==9 and old[0]==new[0]==name
+        assert old[:3]==new[:3] and old[4]==new[4] and old[8]==new[8],("ABI changed",name)
+        assert tuple(map(int,old[3].split("."))) < tuple(map(int,new[3].split("."))),("version not newer",name)
+        assert re.fullmatch(r"[0-9a-f]{40}",update["upstream_git_blob"])
+        assert re.fullmatch(r"[0-9a-f]{40}",update["menrva_commit"])
+        assert archive_blobs[name]==update["menrva_git_blob"],("unreviewed bundle blob",name)
+        assert rows[index]==new,("unreviewed derived bundle receipt",name)
+        reconstructed[index]=old
+    assert seen=={"storage-folder","vector-layers"}
+    assert bundle_receipt_digest(reconstructed)==EXPECTED_RECEIPT,"historical bundle receipt changed"
+    current=bundle_receipt_digest(rows)
+    assert current==doc["derived_receipt"],"derived bundle receipt changed"
+    return current
+
 def main():
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--repo",type=Path,default=Path.cwd())
-    ap.add_argument("--expect-receipt",default=EXPECTED_RECEIPT,help="expected unchanged baseline; use a reviewed new digest only after an intentional bundle update")
+    ap.add_argument("--expect-receipt",default=EXPECTED_RECEIPT,help="historical frozen receipt by default; optionally assert the exact reviewed derived receipt too")
     args=ap.parse_args();r=args.repo.resolve()
     assert re.search(r'App::new\(\s*"procraft"\s*,', (r/"crates/core/src/plugin_v2.rs").read_text()),"old app id lost"
     assert 'raw.compat.procraft' in (r/"crates/core/src/plugin_file.rs").read_text(),"old v1 compat key lost"
     assert 'const FROM: &str = "procraft";' in (r/"crates/core/src/plugin_commands.rs").read_text(),"old v1 import family lost"
-    for rel in (SDK,HOST):
-        p=r/rel;expected=(p/"VENDORED").read_text().split()[3];actual=digest(p,True)
-        assert actual==expected,(rel,"vendor mismatch",actual,expected)
-        print("VENDOR",rel,actual)
+    p=r/SDK;expected=(p/"VENDORED").read_text().split()[3];actual=digest(p,True)
+    assert actual==expected,(SDK,"vendor mismatch",actual,expected)
+    print("VENDOR",SDK,actual)
+    p=r/HOST;provenance=r/HOST_PROVENANCE
+    upstream,fork=verify_host_fork(
+        vendor_inventory(p),vendor_inventory(provenance/"upstream",originals=True),
+        (p/"VENDORED").read_text().split(),(provenance/"fork.tsv").read_bytes(),
+    )
+    print("VENDOR",HOST,"upstream",upstream,"reviewed Menrva fork",fork)
     rules=abi_rules(r)
     bundle=r/BUNDLED
     sources=dict(line.split() for line in (bundle/"sources.txt").read_text().splitlines())
     paths=sorted(p for p in bundle.iterdir() if p.suffix in {".craft-plugin",".procraft-plugin"})
     assert len(paths)==len(sources)==15
-    ids=set();counts={"v1":0,"v2":0};receipt=[]
+    ids=set();counts={"v1":0,"v2":0};receipt=[];archive_blobs={}
     for p in paths:
         folder=r/"plugins"/p.name.rsplit(".",1)[0]
         data=p.read_bytes()
+        archive_blobs[folder.name]=hashlib.sha1(f"blob {len(data)}\0".encode()+data).hexdigest()
         with zipfile.ZipFile(p) as z:
             names=z.namelist();assert len(set(names))==len(names) and z.testzip() is None
             assert all(not n.startswith("/") and ".." not in n.split("/") and "\\" not in n for n in names)
@@ -235,7 +349,7 @@ def main():
         receipt.append([folder.name,kind,j["id"],j["version"],family,source,packed_digest,wasm_digest,abi])
         print(f"{folder.name}: {kind} {family} {j['id']} v{j['version']} | src {source} | zip {packed_digest} | wasm {wasm_digest} | ABI {abi}")
     assert counts=={"v1":6,"v2":9}
-    canonical=HEX(json.dumps(receipt,separators=(",",":")).encode())
+    canonical=verify_bundled_fork(receipt,archive_blobs,(r/BUNDLE_PROVENANCE).read_bytes())
     for path in ("sdk/template","sdk/examples/hello-panel"):
         cargo=tomllib.loads((r/path/"Cargo.toml").read_text())
         lock=tomllib.loads((r/path/"Cargo.lock").read_text())
@@ -243,7 +357,9 @@ def main():
         assert dep and dep.get("package","procraft-plugin")=="procraft-plugin"
         assert any(j["name"]=="procraft-plugin" and j["version"]=="0.1.0" for j in lock["package"])
         print("SDK package identity",path,"source alias",next(iter(cargo["dependencies"])),"locked procraft-plugin 0.1.0")
-    assert canonical==args.expect_receipt,("bundle receipt changed",canonical,args.expect_receipt)
-    print("STATIC PLUGIN COMPAT RECEIPT",len(receipt),"bundles",counts,canonical)
+    if args.expect_receipt!=EXPECTED_RECEIPT:
+        assert canonical==args.expect_receipt,("bundle receipt changed",canonical,args.expect_receipt)
+    print("STATIC PLUGIN COMPAT RECEIPT",len(receipt),"bundles",counts,"frozen",EXPECTED_RECEIPT,"reviewed Menrva",canonical)
     print("No WASM was executed; native host and frozen compatibility tests are still required.")
+    return receipt,archive_blobs
 if __name__=="__main__":main()

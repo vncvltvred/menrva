@@ -597,6 +597,58 @@ pub(crate) struct LayersAhead {
     layers: std::collections::HashMap<LayerId, ReadLayer>,
     /// And what is new of the undo history, read so too.
     history: HistoryAhead,
+    window: ReadWindow,
+}
+
+/// Only a speculative autosave has a deadline. A busy canvas then needs
+/// the worker's next look, which can ask for a Moment before reading.
+#[derive(Default, Clone, Copy)]
+enum ReadWindow {
+    #[default]
+    Unbounded,
+    Before(std::time::Instant),
+    Yielded,
+}
+
+impl ReadWindow {
+    fn expired(self, now: std::time::Instant) -> bool {
+        match self {
+            Self::Unbounded => false,
+            Self::Before(due) => now >= due,
+            Self::Yielded => true,
+        }
+    }
+
+    /// Between lots only. Finish a quiet look even past its deadline so a
+    /// large, unchanged canvas needn't be read twice. Once a busy look
+    /// yields, neither the history nor the snapshot may start more copies.
+    fn admit(
+        &mut self,
+        now: impl Fn() -> std::time::Instant,
+        quiet: impl Fn() -> bool,
+        wait: impl FnOnce(std::time::Duration),
+    ) -> bool {
+        let mut most = crate::FRAMES_LAY_MOST;
+        match *self {
+            Self::Unbounded => {}
+            Self::Yielded => return false,
+            Self::Before(due) => {
+                let left = due.saturating_duration_since(now());
+                if !left.is_zero() {
+                    most = most.min(left);
+                } else if !quiet() {
+                    *self = Self::Yielded;
+                    return false;
+                }
+            }
+        }
+        wait(most);
+        if self.expired(now()) && !quiet() {
+            *self = Self::Yielded;
+            return false;
+        }
+        true
+    }
 }
 
 /// A layer read ahead (see [`LayersAhead`]).
@@ -616,7 +668,11 @@ impl LayersAhead {
         saved.history_read();
         let none = HistoryFiles::default();
         let history = HistoryAhead::new(dir, if saved.dir == dir { &saved.history } else { &none });
-        LayersAhead { layers: std::collections::HashMap::new(), history }
+        LayersAhead { layers: std::collections::HashMap::new(), history, window: ReadWindow::Unbounded }
+    }
+
+    fn await_lot(&mut self, shared: &crate::Shared) -> bool {
+        self.window.admit(std::time::Instant::now, || shared.quiet(), |most| shared.await_gpu(most))
     }
 
     /// Whether layer `id` was read on `canvas` at `version`.
@@ -695,6 +751,12 @@ struct ApartFromTool {
 }
 
 impl Saved {
+    // A failed attempt may have retargeted the layer cache (self.dir).
+    // Only a successful publication changes the owner of the pre-tool snapshot.
+    fn published_at(&self, dir: &Path) -> bool {
+        self.changed.as_ref().is_some_and(|(at, _, _)| at == dir)
+    }
+
     fn kept_at(&self, dir: &Path) -> Option<u64> {
         match &self.autosave_baseline {
             Some(AutosaveBaseline::Kept(at, edits)) if at == dir => Some(*edits),
@@ -804,10 +866,12 @@ impl PixelsHashStream {
     }
     fn add(&mut self, mut bytes: &[u8]) {
         if self.used != 0 {
-            let take = (8 - self.used).min(bytes.len());
-            self.tail[self.used..self.used + take].copy_from_slice(&bytes[..take]);
-            self.used += take;
-            bytes = &bytes[take..];
+            let mut input = bytes.iter();
+            for (slot, &byte) in self.tail.iter_mut().skip(self.used).zip(input.by_ref()) {
+                *slot = byte;
+                self.used += 1;
+            }
+            bytes = input.as_slice();
             if self.used < 8 {
                 return;
             }
@@ -819,13 +883,17 @@ impl PixelsHashStream {
         for w in words {
             self.word(u64::from_le_bytes(*w));
         }
-        self.tail[..rest.len()].copy_from_slice(rest);
+        for (slot, &byte) in self.tail.iter_mut().zip(rest) {
+            *slot = byte;
+        }
         self.used = rest.len();
     }
     fn zeros(&mut self, mut bytes: usize) {
         if self.used != 0 {
             let take = (8 - self.used).min(bytes);
-            self.tail[self.used..self.used + take].fill(0);
+            for slot in self.tail.iter_mut().skip(self.used).take(take) {
+                *slot = 0;
+            }
             self.used += take;
             bytes -= take;
             if self.used < 8 {
@@ -840,10 +908,10 @@ impl PixelsHashStream {
             self.word(0);
         }
         self.used = bytes % 8;
-        self.tail[..self.used].fill(0);
+        self.tail = [0; 8];
     }
     fn finish(self) -> u64 {
-        self.tail[..self.used].iter().fold(self.h, |h, &b| (h ^ u64::from(b)).wrapping_mul(PIXELS_HASH_PRIME))
+        self.tail.iter().take(self.used).fold(self.h, |h, &b| (h ^ u64::from(b)).wrapping_mul(PIXELS_HASH_PRIME))
     }
 }
 
@@ -1498,8 +1566,7 @@ impl CanvasSession {
             self.shared.nudge.saver_generation(saved.autosave);
             // Never seed a pre-tool durable receipt from an artwork that has no publication.
             // The pre-tool copy, if made while the first complete save waits, remains separate.
-            let same_dir = saved.changed.as_ref().is_some_and(|(at, _, _)| at == Path::new(&dir));
-            if !same_dir {
+            if !saved.published_at(Path::new(&dir)) {
                 saved.apart = None;
             } else if saved.apart.is_none() && self.edits() == kept {
                 saved.apart = self.shared.lock().apart_from_tool();
@@ -1620,9 +1687,18 @@ impl CanvasSession {
                 let result = session.save_if_idle_with(&mut saved, &dir, Some(since + AUTOSAVE_OVERDUE));
                 #[cfg(test)]
                 session.shared.counts.saver_at("the time to pass that it leaves after a look");
+                // Only a whole save in this folder can acknowledge edits. A missing
+                // receipt follows the same notice and retry path as a failed write.
+                let result = result.and_then(|timing| {
+                    let Some(took) = timing else { return Ok(None) };
+                    let edits = saved
+                        .kept_at(Path::new(&dir))
+                        .ok_or_else(|| file_error(crate::message!("saving"), std::io::ErrorKind::InvalidData))?;
+                    Ok(Some((took, edits)))
+                });
                 match &result {
                     // (what was painted since its snapshot is unsaved from then)
-                    Ok(Some(took)) => {
+                    Ok(Some((took, _))) => {
                         pressed = overdue;
                         let snapshot = std::time::Instant::now().checked_sub(took.writing).unwrap_or(started);
                         due = (session.edits_saved() != Some(session.edits())).then_some(snapshot);
@@ -1639,10 +1715,10 @@ impl CanvasSession {
                     continue;
                 }
                 match result {
-                    Ok(Some(took)) => {
+                    Ok(Some((took, edits))) => {
                         // Use the revision captured by the successful snapshot, never the
                         // pre-read look. An edit during writing stays scheduled without a frame.
-                        kept = saved.kept_at(Path::new(&dir)).expect("a complete save receipt");
+                        kept = edits;
                         session.autosave_worked();
                         unsaved = (session.edits() != kept).then_some(again);
                         // one that slowed the painting, a longer wait before the next
@@ -1703,7 +1779,10 @@ impl CanvasSession {
     fn save_before_tool(&self, saved: &mut Saved, dir: &str) -> Result<bool, MobileError> {
         let dir = Path::new(dir);
         let now = self.shared.lock().apart_from_tool();
-        let Some(now) = now.filter(|now| saved.apart.as_ref() != Some(now)) else { return Ok(false) };
+        let Some(now) = now else { return Ok(false) };
+        if saved.published_at(dir) && saved.apart.as_ref() == Some(&now) {
+            return Ok(false);
+        }
         let known = saved.known(dir);
         let mut ahead = LayersAhead::new(dir, saved);
         self.read_layers_ahead(&mut ahead, dir, &known)?;
@@ -1743,6 +1822,9 @@ impl CanvasSession {
         let dir = Path::new(dir);
         let known = saved.known(dir);
         let mut ahead = LayersAhead::new(dir, saved);
+        if let Some(due) = due.filter(|_| !overdue) {
+            ahead.window = ReadWindow::Before(due);
+        }
         // with no frame drawn to lay what strokes have left (the studio or the gallery over the
         // canvas), that is laid first, a share at a time: read before it, the layers would be read
         // again after
@@ -1777,21 +1859,25 @@ impl CanvasSession {
             // a model's layers are its colour's only while the snapshot is taken: read in its hold
             let flat = self.shared.lock().scene.is_none();
             if read {
+                // The pause between attempts may itself have crossed the deadline.
+                if ahead.window.expired(std::time::Instant::now()) {
+                    break;
+                }
                 if flat {
                     #[cfg(test)]
                     self.shared.counts.saver_at("the layers that changed to be read");
                     let t = std::time::Instant::now();
                     self.read_layers_ahead(&mut ahead, dir, &known)?;
                     self.read_history_ahead(&mut ahead);
+                    if matches!(ahead.window, ReadWindow::Yielded) {
+                        break;
+                    }
                     reading += t.elapsed();
                 }
                 read = false;
                 #[cfg(test)]
                 self.shared.counts.saver_at("the canvas, to see what is under way");
                 until = std::time::Instant::now() + SNAPSHOT_WAIT;
-                if let Some(due) = due.filter(|_| !overdue) {
-                    until = until.min(due);
-                }
             }
             // a moment with nothing under way, and nothing the frames lay a share at a time (which
             // the snapshot's render would lay at once, the frames and touches waiting on it)
@@ -1833,15 +1919,19 @@ impl CanvasSession {
             }
             #[cfg(test)]
             self.shared.counts.saver_at("a moment between two strokes");
-            if !read && std::time::Instant::now() >= until {
-                #[cfg(test)]
-                self.shared.counts.saver_at(GAVE_UP);
-                return Ok(None);
+            // A bounded snapshot that needs another pass must also give
+            // the worker its overdue turn. Only the idle wait starts afresh.
+            let now = std::time::Instant::now();
+            if ahead.window.expired(now) || (!read && now >= until) {
+                break;
             }
             std::thread::sleep(SNAPSHOT_LOOK);
             #[cfg(test)]
             self.shared.counts.saver_at("the canvas, to see what is under way");
         }
+        #[cfg(test)]
+        self.shared.counts.saver_at(GAVE_UP);
+        Ok(None)
     }
 
     /// Reads ahead, outside the snapshot's hold (see [`LayersAhead`]), what a save into `dir` would
@@ -1888,10 +1978,20 @@ impl CanvasSession {
             // the buffers the lot is copied into made before its hold, and the GPU's work for the
             // frames got through first, the canvas let go (the lot's copies would wait behind it)
             gpu.keep_readbacks(bytes as u64, lot.len());
-            self.shared.await_gpu(crate::FRAMES_LAY_MOST);
+            if !ahead.await_lot(&self.shared) {
+                return Ok(());
+            }
+            #[cfg(test)]
+            let trace;
             let reads = {
                 let st = self.shared.lock();
                 let Some(canvas) = st.canvas.as_ref() else { return Ok(()) };
+                // The lock records its holder before draining queued input. Include that
+                // time separately, then restrict the flight counters to this lot.
+                #[cfg(test)]
+                let probe = menrva_gpu::Queue::read_lot_probe().and_then(|report| {
+                    self.shared.holder.taken_ago().map(|prior| (report, prior, std::time::Instant::now()))
+                });
                 let mut reads = Vec::new();
                 for &id in lot {
                     // The material edit may have begun since the first look.
@@ -1908,8 +2008,16 @@ impl CanvasSession {
                     let Ok(read) = canvas.start_reading_layer(&gpu, id) else { continue };
                     reads.push((id, on, version, read));
                 }
+                #[cfg(test)]
+                {
+                    trace = probe.map(|(report, prior, began)| (report, prior, began.elapsed()));
+                }
                 reads
             };
+            #[cfg(test)]
+            if let Some((report, prior, body)) = trace {
+                report(prior, body, lot.len(), reads.len());
+            }
             for (id, canvas, version, read) in reads {
                 let rgba = read.pixels().map_err(|e| file_error(crate::message!("reading a layer"), e))?;
                 let hash = pixels_hash(&rgba);
@@ -1930,7 +2038,9 @@ impl CanvasSession {
         // (more than a history's steps and layers come to, should each lot find something new)
         const LOTS_MOST: usize = 256;
         for _ in 0..LOTS_MOST {
-            self.shared.await_gpu(crate::FRAMES_LAY_MOST);
+            if !ahead.await_lot(&self.shared) {
+                return;
+            }
             let started =
                 self.shared.lock().start_history_ahead(&ahead.history, HISTORY_LOT.min(read_after_lock() as u64));
             let read = started.and_then(|lot| {
@@ -2635,7 +2745,7 @@ fn write_artwork(
         // A stale hash would let a retry skip a layer undone to its old bytes even
         // though its disk file now holds the failed snapshot's new bytes. Forget
         // only owners whose exact destination the OS reported successfully renamed.
-        invalidate_published_hashes(saved, staged[..published].iter().map(|file| file.owner));
+        invalidate_published_hashes(saved, staged.iter().take(published).map(|file| file.owner));
         for file in staged.into_iter().skip(published) {
             file.tmp.release();
         }
@@ -2859,12 +2969,12 @@ fn read_saved_reference_picture(path: PathBuf) -> (Option<Arc<Vec<u8>>>, Option<
             return (None, Some(path));
         }
     };
-    let read = (|| -> std::io::Result<Vec<u8>> {
+    fn read(path: &Path, length: u64) -> std::io::Result<Vec<u8>> {
         #[cfg(test)]
-        recovery_read_hook::reading(&path)?;
-        native_backup::read_exact_file(&path, before.len()).map_err(std::io::Error::other)
-    })();
-    match read {
+        recovery_read_hook::reading(path)?;
+        native_backup::read_exact_file(path, length).map_err(std::io::Error::other)
+    }
+    match read(&path, before.len()) {
         Ok(bytes) => (Some(Arc::new(bytes)), None),
         Err(e) => {
             log::warn!("keeping unavailable reference picture {}: {e}", path.display());
@@ -4849,7 +4959,7 @@ pub(crate) fn write_atomically(
 fn next_write() -> Option<u64> {
     use std::sync::atomic::Ordering::Relaxed;
     static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    WRITES.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1)).ok()
+    WRITES.try_update(Relaxed, Relaxed, |n| n.checked_add(1)).ok()
 }
 
 /// First-save recovery selects numeric ordinals, not wall-clock times. A new
@@ -4934,7 +5044,7 @@ fn first_save_reference_inventory(
             native_backup::verify_first_save_reference(&to, member.size, member.sha256)
                 .map_err(std::io::Error::other)?;
         }
-        references[slot] = Some(member);
+        *references.get_mut(slot).ok_or_else(invalid)? = Some(member);
     }
     for (slot, member) in references.iter().enumerate() {
         if member.is_none() {
@@ -5213,7 +5323,7 @@ mod artwork_stage_tests {
             .map(|entry| entry.unwrap().path())
             .filter(|p| p.file_name().and_then(|n| n.to_str()).and_then(staged_for).is_some())
             .collect();
-        assert_eq!(left, [substitute.clone()]);
+        assert_eq!(left, std::slice::from_ref(&substitute));
         changed.save(path.clone()).unwrap();
         assert_eq!(changed.edits_saved(), Some(changed.edits()));
         assert_eq!(layer_png(&fs::read(&layer).unwrap(), 8, 8).unwrap(), new);
@@ -5900,6 +6010,7 @@ fn layer_file_bytes(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, Mob
 /// `hash`, their [`pixels_hash`] as they were to be written: one that doesn't hold them exactly
 /// (written wrong by the storage, or by the packing) fails, and so does the save, which then puts
 /// none of its files in place: the layer's file from the last save stays as it was (#485).
+#[cfg(test)]
 pub(crate) fn write_layer_checked(
     path: &Path,
     width: u32,
@@ -7055,7 +7166,7 @@ mod material_projection_save_tests {
             // result. Physical stock and opaque/visible bytes are actual GPU
             // transactions. Kind4 uses the canonical local-standard palette.
             let mut raw = vec![[0, 0, 0, 255].repeat(16); 7];
-            for q in raw[0].chunks_exact_mut(4) {
+            for q in raw[0].as_chunks_mut::<4>().0 {
                 q[0] = n;
             }
             let shown = [n * 10, 20, 10, 255].repeat(16);
@@ -7204,6 +7315,63 @@ mod material_projection_save_tests {
         .unwrap();
         let blob = BlobRef::from_body(BlobKind::Palette, palette.wire_arc()).unwrap();
         native_projection_guard(Some(blob));
+    }
+}
+
+#[cfg(test)]
+mod read_window_tests {
+    use super::ReadWindow;
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_busy_look_yields_after_one_shared_budget_even_if_history_would_keep_changing() {
+        let start = Instant::now();
+        let slice = Duration::from_millis(9);
+        let due = start + slice;
+        let clock = Cell::new(start);
+        let mut window = ReadWindow::Before(due);
+        let waits = Cell::new(0);
+        let mut admitted = 0;
+        for _ in 0..256 {
+            if window.admit(
+                || clock.get(),
+                || false,
+                |most| {
+                    waits.set(waits.get() + 1);
+                    assert_eq!(most, due - clock.get());
+                    clock.set(clock.get() + slice / 2);
+                },
+            ) {
+                admitted += 1;
+            }
+        }
+        assert_eq!((waits.get(), admitted), (2, 1));
+        assert!(matches!(window, ReadWindow::Yielded));
+        assert!(!window.admit(|| due, || true, |_| waits.set(waits.get() + 1)));
+        assert_eq!(waits.get(), 2);
+    }
+
+    #[test]
+    fn expired_busy_looks_do_not_wait_again_or_restart_a_refused_snapshot() {
+        let due = Instant::now();
+        let mut window = ReadWindow::Before(due);
+        assert!(window.expired(due));
+        let mut waited = false;
+        assert!(!window.admit(|| due, || false, |_| waited = true));
+        assert!(!waited);
+    }
+
+    #[test]
+    fn quiet_reads_finish_and_manual_and_overdue_reads_keep_their_wait() {
+        let due = Instant::now();
+        let mut window = ReadWindow::Before(due);
+        let full = |most| assert_eq!(most, crate::FRAMES_LAY_MOST);
+        assert!(window.admit(|| due, || true, full));
+        assert!(window.expired(due));
+        let mut manual = ReadWindow::default();
+        assert!(manual.admit(|| due, || false, full));
+        assert!(!manual.expired(due));
     }
 }
 
@@ -7926,9 +8094,16 @@ mod first_save_retry_tests {
         for _ in 0..3 {
             frame();
         }
+        let other = store.new_folder(None);
         {
             let mut saved = s.shared.saving.lock().unwrap_or_else(PoisonError::into_inner);
             assert!(s.save_before_tool(&mut saved, &path).expect("first partial save"));
+            assert!(!s.save_before_tool(&mut saved, &path).unwrap(), "same target is already current");
+            assert!(s.save_before_tool(&mut saved, &other).unwrap(), "a different target still needs the snapshot");
+            assert!(Path::new(&other).join("artwork.json").is_file());
+            assert!(saved.kept_at(Path::new(&other)).is_none());
+            assert!(!s.save_before_tool(&mut saved, &other).unwrap());
+            assert!(s.save_before_tool(&mut saved, &path).unwrap(), "the last receipt now belongs to the other path");
             assert!(saved.kept_at(&dir).is_none());
         }
         assert!(dir.join("artwork.json").is_file());

@@ -63,12 +63,12 @@ fn cumulative_sample_is_monotonic_exact_for_every_quantum_and_partition() {
     let mut got = vec![0; weights.len()];
     let mut next = vec![0; weights.len()];
     for i in 0..total {
-        cumulative_quota_delta(&prefix, i, i + 1, &mut next);
+        cumulative_quota_delta(&prefix, i, i + 1, &mut next).unwrap();
         assert_eq!(next.iter().sum::<u32>(), 1);
         for (a, &b) in got.iter_mut().zip(&next) {
             *a += b;
         }
-        cumulative_quota_delta(&prefix, 0, i + 1, &mut next);
+        cumulative_quota_delta(&prefix, 0, i + 1, &mut next).unwrap();
         assert_eq!(got, next);
     }
     assert_eq!(got, weights);
@@ -252,7 +252,7 @@ fn actual_pen(palette: Option<Arc<crate::spectral_palette::Palette>>, cure: Opti
     assert_eq!(receipt.continuous_dabs, 1);
     assert_eq!(receipt.source, HALF);
     let d = u32::try_from(receipt.deposited).unwrap();
-    assert!(d >= 32 && d <= 1024, "finite actual tap budget {d}");
+    assert!((32..=1024).contains(&d), "finite actual tap budget {d}");
     let expected = [d / 2, 0, 0, 0, d - d / 2];
     let left = [1024 - expected[0], 0, 0, 0, 1024 - expected[4]];
     assert_eq!(receipt.returned_stock, left);

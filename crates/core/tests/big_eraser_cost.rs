@@ -40,6 +40,87 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1e3
 }
 
+// Separate opt-in attribution: no logging or per-stage clocks in the ordinary measured frames.
+const TRACE_LIMIT: usize = 256;
+
+struct FrameTiming {
+    start: Duration,
+    draw: Duration,
+    poll: Duration,
+    all: Duration,
+}
+
+struct ReferenceTiming {
+    start: Duration,
+    wrapped_wait: Duration,
+    submissions: u64,
+    passes: u64,
+}
+
+struct PhaseRow {
+    phase: u8, // 0: erasing; 1: concurrent Reference read
+    slot: usize,
+    lookup_start: Duration,
+    lookup: Duration, // cursor radius/outline or the interface's info call, respectively
+    frame: FrameTiming,
+}
+
+struct PhaseTrace {
+    rows: Vec<PhaseRow>,
+    dropped: usize,
+}
+
+impl PhaseTrace {
+    fn new() -> Self {
+        Self { rows: Vec::with_capacity(TRACE_LIMIT), dropped: 0 }
+    }
+
+    fn record(&mut self, row: PhaseRow) {
+        if self.rows.len() < TRACE_LIMIT {
+            self.rows.push(row);
+        } else {
+            self.dropped += 1;
+        }
+    }
+
+    fn report(
+        &self,
+        size: usize,
+        frames: usize,
+        reads: usize,
+        launch: Duration,
+        reference: ReferenceTiming,
+        read: Duration,
+        joined: Duration,
+    ) {
+        println!(
+            "BIG ERASER TRACE size={size} frames={frames} reference_frames={reads} rows={} dropped={} launch_ns={} read_start_ns={} read_end_ns={} join_ns={} read_wrapped_wait_ns={} read_submissions={} read_passes={}",
+            self.rows.len(),
+            self.dropped,
+            launch.as_nanos(),
+            reference.start.as_nanos(),
+            (reference.start + read).as_nanos(),
+            joined.as_nanos(),
+            reference.wrapped_wait.as_nanos(),
+            reference.submissions,
+            reference.passes
+        );
+        for row in &self.rows {
+            println!(
+                "BIG ERASER ROW phase={} slot={} lookup_start_ns={} lookup_ns={} frame_start_ns={} draw_ns={} poll_ns={} frame_ns={}",
+                row.phase,
+                row.slot,
+                row.lookup_start.as_nanos(),
+                row.lookup.as_nanos(),
+                row.frame.start.as_nanos(),
+                row.frame.draw.as_nanos(),
+                row.frame.poll.as_nanos(),
+                row.frame.all.as_nanos()
+            );
+        }
+    }
+}
+
 #[test]
 fn a_big_eraser_costs_the_frames_little_more_than_a_small_one() {
     // a phone's GPU: downlevel, but taking a screen-sized canvas
@@ -64,12 +145,23 @@ fn a_big_eraser_costs_the_frames_little_more_than_a_small_one() {
     });
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
     let began = Instant::now();
+    let tracing = std::env::var("MENRVA_BIG_ERASER_PHASE_DIAGNOSTICS").as_deref() == Ok("1");
     // a frame, and the GPU's work for it
     let frame = |s: &CanvasSession| {
         let t = Instant::now();
         let _ = s.draw(&view, format, SIDE, Profile::Srgb, began);
         let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
         t.elapsed()
+    };
+    // The same draw and raw device wait as `frame`, with one extra clock between them.
+    // Do not change the wait to a different submission or claim a presentation time.
+    let traced_frame = |s: &CanvasSession| {
+        let t = Instant::now();
+        let _ = s.draw(&view, format, SIDE, Profile::Srgb, began);
+        let drew = Instant::now();
+        let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        let ended = Instant::now();
+        FrameTiming { start: t.duration_since(began), draw: drew - t, poll: ended - drew, all: ended - t }
     };
     frame(&s);
     // something to erase, on a layer between 30 others painted
@@ -103,7 +195,8 @@ fn a_big_eraser_costs_the_frames_little_more_than_a_small_one() {
     assert!(s.info().can_undo && s.info().error.is_none(), "{:?}", s.info().error);
     s.set_tool(ToolKind::Erase);
     let mut erasing = Vec::new();
-    for size in [0.1f32, 1.0] {
+    for (size_index, size) in [0.1f32, 1.0].into_iter().enumerate() {
+        let mut trace = tracing.then(PhaseTrace::new);
         s.set_brush_size(size);
         frame(&s);
         let diameter = s.info().brush_diameter;
@@ -112,33 +205,77 @@ fn a_big_eraser_costs_the_frames_little_more_than_a_small_one() {
         for e in 1..=60 {
             s.stroke_add(vec![point(2 * e - 1), point(2 * e)]);
             // the cursor's size and outline, as the app reads them for each move
-            let t = Instant::now();
-            let _ = (s.cursor_radius(), s.brush_outline());
-            times.push(t.elapsed() + frame(&s));
+            if let Some(trace) = &mut trace {
+                let t = Instant::now();
+                let _ = (s.cursor_radius(), s.brush_outline());
+                let lookup = t.elapsed();
+                let drawn = traced_frame(&s);
+                times.push(lookup + drawn.all);
+                trace.record(PhaseRow {
+                    phase: 0,
+                    slot: e,
+                    lookup_start: t.duration_since(began),
+                    lookup,
+                    frame: drawn,
+                });
+            } else {
+                let t = Instant::now();
+                let _ = (s.cursor_radius(), s.brush_outline());
+                times.push(t.elapsed() + frame(&s));
+            }
         }
         s.stroke_end(vec![point(121)]);
         // the Reference window showing the canvas reads it after the stroke, on a thread of its own
         // as the app does, at the side a phone's window zoomed in asks (the frames and the touches
         // waited behind that read in 0.0.7, for most of a second after a heavy stroke)
+        let launch = tracing.then(|| began.elapsed());
         let reader = {
             let s = std::sync::Arc::clone(&s);
             std::thread::spawn(move || {
+                let counters = tracing.then(|| (menrva_gpu::work_here(), menrva_gpu::gpu_waited_here()));
                 let t = Instant::now();
                 let read = s.reference_canvas(1920);
-                (t.elapsed(), read.map(|r| (r.width, r.height)))
+                let took = t.elapsed();
+                let timing = counters.map(|(work, waited)| {
+                    let work = menrva_gpu::work_here().since(work);
+                    ReferenceTiming {
+                        start: t.duration_since(began),
+                        wrapped_wait: menrva_gpu::gpu_waited_here().saturating_sub(waited),
+                        submissions: work.submissions,
+                        passes: work.passes,
+                    }
+                });
+                (took, read.map(|r| (r.width, r.height)), timing)
             })
         };
         let mut waits = Vec::new();
         loop {
-            let t = Instant::now();
-            let _ = s.info();
-            waits.push(t.elapsed());
-            times.push(frame(&s));
+            if let Some(trace) = &mut trace {
+                let t = Instant::now();
+                let _ = s.info();
+                let lookup = t.elapsed();
+                waits.push(lookup);
+                let drawn = traced_frame(&s);
+                times.push(drawn.all);
+                trace.record(PhaseRow {
+                    phase: 1,
+                    slot: waits.len(),
+                    lookup_start: t.duration_since(began),
+                    lookup,
+                    frame: drawn,
+                });
+            } else {
+                let t = Instant::now();
+                let _ = s.info();
+                waits.push(t.elapsed());
+                times.push(frame(&s));
+            }
             if reader.is_finished() {
                 break;
             }
         }
-        let (read_took, read) = reader.join().unwrap();
+        let (read_took, read, read_start) = reader.join().unwrap();
+        let joined = tracing.then(|| began.elapsed());
         let (all, slowest) = sum(&times);
         let waited = sum(&waits).1;
         println!(
@@ -150,6 +287,9 @@ fn a_big_eraser_costs_the_frames_little_more_than_a_small_one() {
             ms(read_took),
             ms(waited)
         );
+        if let (Some(trace), Some(launch), Some(start), Some(joined)) = (trace, launch, read_start, joined) {
+            trace.report(size_index, times.len(), waits.len(), launch, start, read_took, joined);
+        }
         assert!(slowest <= FRAME_MOST && waited <= FRAME_MOST, "{slowest:?} {waited:?}");
         assert_eq!(read, Some((864, 1920)));
         erasing.push(all);
