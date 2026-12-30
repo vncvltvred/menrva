@@ -32040,6 +32040,10 @@ fn a_wet_dual_brushs_stroke_gone_back_to_a_mark_ends_as_with_its_second_put_toge
             canvas.set_relay_at_once(std::time::Duration::ZERO);
             canvas.set_in_place_paced(false);
             canvas.set_dry_paced(false, None);
+            // The per-frame switches above still leave pieces_within cutting both parts
+            // by measured rates. Use the fixed work_at_once cuts on both runs. This
+            // pacing control leaves the actual GPU and the one-piece relay unchanged.
+            canvas.pace_as_on_gl(true);
             canvas.set_record_most(std::time::Duration::MAX);
             canvas.join_synthesis(joined);
         }
