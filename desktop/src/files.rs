@@ -987,9 +987,61 @@ fn palette_dimensions_allowed((w, h): (u32, u32)) -> bool {
     w > 0 && h > 0 && u64::from(w) * u64::from(h) <= PALETTE_PIXELS_MAX
 }
 
+/// Borrow the first classic TIFF IFD's ICC bytes from the immutable input.
+/// `None` means malformed metadata; `Some(None)` means genuinely untagged.
+/// image 0.25.10's TIFF profile accessor hides errors caused by its pixel
+/// buffer budget (even a valid profile on a 1×1 image becomes untagged).
+fn tiff_palette_icc(bytes: &[u8]) -> Option<Option<&[u8]>> {
+    let little = match bytes.get(..4)? {
+        b"II*\0" => true,
+        b"MM\0*" => false,
+        _ => return None,
+    };
+    let short = |v: &[u8]| {
+        let v: [u8; 2] = v.try_into().ok()?;
+        Some(if little { u16::from_le_bytes(v) } else { u16::from_be_bytes(v) })
+    };
+    let long = |v: &[u8]| {
+        let v: [u8; 4] = v.try_into().ok()?;
+        usize::try_from(if little { u32::from_le_bytes(v) } else { u32::from_be_bytes(v) }).ok()
+    };
+    let ifd = long(bytes.get(4..8)?)?;
+    if ifd < 8 {
+        return None;
+    }
+    let start = ifd.checked_add(2)?;
+    let count = usize::from(short(bytes.get(ifd..start)?)?);
+    let end = start.checked_add(count.checked_mul(12)?)?;
+    let directory_end = end.checked_add(4)?;
+    bytes.get(ifd..directory_end)?;
+    let mut profile = None;
+    for entry in bytes.get(start..end)?.chunks_exact(12) {
+        if short(entry.get(..2)?)? != 34675 {
+            continue;
+        }
+        // ICC bytes may be UNDEFINED (as our exporter writes) or BYTE
+        // (as image's TIFF encoder writes). Reject duplicate/ambiguous tags.
+        if profile.is_some() || !matches!(short(entry.get(2..4)?)?, 1 | 7) {
+            return None;
+        }
+        let size = long(entry.get(4..8)?)?;
+        // Same admitted profile byte bounds as the strict core RGB parser.
+        if !(132..=1024 * 1024).contains(&size) {
+            return None;
+        }
+        let offset = long(entry.get(8..12)?)?;
+        let limit = offset.checked_add(size)?;
+        if offset < 8 || (offset < directory_end && ifd < limit) {
+            return None;
+        }
+        profile = Some(bytes.get(offset..limit)?);
+    }
+    Some(profile)
+}
+
 /// Opt-in perceptual-palette source: original dimensions, interpreted
-/// straight sRGB code/alpha. The actual decoder owns both source samples
-/// and its embedded ICC; no implicit resize or subsampling. Ordinary
+/// straight sRGB code/alpha. Samples and ICC come from the same immutable
+/// image and first image directory; no implicit resize or subsampling. Ordinary
 /// untagged RGB interpretations and the legacy alpha cutoff stay intact.
 pub fn picture_pixels_bounded(bytes: &[u8]) -> Result<Vec<u32>, String> {
     use image::ImageDecoder as _;
@@ -1019,7 +1071,11 @@ pub fn picture_pixels_bounded(bytes: &[u8]) -> Result<Vec<u32>, String> {
     // before passing this same decoder to DynamicImage::from_decoder.
     limits.reserve(decoder.total_bytes()).map_err(|_| too_large())?;
     decoder.set_limits(limits).map_err(|_| unreadable())?;
-    let icc = decoder.icc_profile().map_err(|_| unsupported())?;
+    let icc = if format == Some(image::ImageFormat::Tiff) {
+        tiff_palette_icc(bytes).ok_or_else(unsupported)?.map(std::borrow::Cow::Borrowed)
+    } else {
+        decoder.icc_profile().map_err(|_| unsupported())?.map(std::borrow::Cow::Owned)
+    };
     let picture = image::DynamicImage::from_decoder(decoder).map_err(|_| unreadable())?;
     if (picture.width(), picture.height()) != dims {
         return Err(unreadable());
@@ -1140,6 +1196,7 @@ mod perceptual_palette_decode_tests {
         let srgb = icc(Profile::Srgb);
         for profile in [None, Some(srgb.as_slice())] {
             let file = tiff(&[128, 160, 80, 129], image::ExtendedColorType::Rgba8, profile);
+            assert_eq!(tiff_palette_icc(&file), Some(profile));
             assert_eq!(picture_pixels_bounded(&file).unwrap(), picture_pixels(&file).unwrap());
         }
         let tagged = tiff(&[128, 160, 80, 129], image::ExtendedColorType::Rgba8, Some(&p3));
@@ -1153,7 +1210,40 @@ mod perceptual_palette_decode_tests {
             )
         );
         let opaque = tiff(&[128, 160, 80], image::ExtendedColorType::Rgb8, Some(&p3));
+        assert_eq!(tiff_palette_icc(&opaque), Some(Some(p3.as_slice())));
         assert_eq!(picture_pixels_bounded(&opaque).unwrap(), [0xFF77A143]);
+        let own = menrva_engine::formats::tiff(1, 1, 300., &srgb, &[128, 160, 80, 129]);
+        assert_eq!(tiff_palette_icc(&own), Some(Some(srgb.as_slice())));
+        assert_eq!(picture_pixels_bounded(&own).unwrap(), picture_pixels(&own).unwrap());
+        // Real TIFF data with a different field type, count, offset or duplicate tag
+        // must not quietly become an untagged input. The encoder uses native byte order.
+        let ifd = u32::from_ne_bytes(tagged[4..8].try_into().unwrap()) as usize;
+        let count = usize::from(u16::from_ne_bytes(tagged[ifd..ifd + 2].try_into().unwrap()));
+        let entries = tagged[ifd + 2..ifd + 2 + 12 * count].chunks_exact(12);
+        let slot =
+            entries.clone().position(|entry| u16::from_ne_bytes(entry[..2].try_into().unwrap()) == 34675).unwrap();
+        assert_ne!(slot, 0);
+        let at = ifd + 2 + slot * 12;
+        for (offset, invalid) in [
+            (at + 2, 3u16.to_ne_bytes().to_vec()),
+            (at + 2, u16::MAX.to_ne_bytes().to_vec()),
+            (at + 4, 0u32.to_ne_bytes().to_vec()),
+            (at + 4, (1024u32 * 1024 + 1).to_ne_bytes().to_vec()),
+            (at + 8, u32::MAX.to_ne_bytes().to_vec()),
+            (at + 8, (ifd as u32).to_ne_bytes().to_vec()),
+            (ifd + 2, 34675u16.to_ne_bytes().to_vec()),
+        ] {
+            let mut malformed = tagged.clone();
+            malformed[offset..offset + invalid.len()].copy_from_slice(&invalid);
+            assert!(tiff_palette_icc(&malformed).is_none());
+            assert!(picture_pixels_bounded(&malformed).is_err());
+        }
+        // A present, bounded ICC still needs the original strict core profile admission.
+        let mut invalid_icc = p3.clone();
+        invalid_icc[16..20].copy_from_slice(b"CMYK");
+        let malformed = tiff(&[128, 160, 80], image::ExtendedColorType::Rgb8, Some(&invalid_icc));
+        assert_eq!(tiff_palette_icc(&malformed), Some(Some(invalid_icc.as_slice())));
+        assert!(picture_pixels_bounded(&malformed).is_err());
     }
 
     #[test]
