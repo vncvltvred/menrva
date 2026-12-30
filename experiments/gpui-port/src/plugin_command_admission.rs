@@ -37,8 +37,15 @@ pub enum Refusal {
 
 /// This type cannot be constructed from a label, command name, user-provided
 /// script or manifest action. The inspector already consumed its UI ticket.
+///
+/// The manager and both callback hosts reach the artwork through a weak
+/// session. Check that edge here so each `Send` proof can reuse it without
+/// expanding the session's GPU graph deep inside the receipt.
 #[must_use]
-pub struct Invocation {
+pub struct Invocation
+where
+    Weak<CanvasSession>: Send,
+{
     reviewed: Stamp,
     receipt: BoundReceipt<SessionToken>,
 }
