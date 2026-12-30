@@ -3580,9 +3580,11 @@ mod tests {
             palette: u32,
             panel: Rect,
             tick: &mut usize,
+            settled: &std::cell::Cell<bool>,
             events: Vec<Event>,
         ) -> (egui::FullOutput, Vec<(Id, Rect)>) {
             let mut ids = Vec::new();
+            settled.set(false);
             let mut output = ctx.clone().run_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 830.))),
@@ -3592,6 +3594,7 @@ mod tests {
                 },
                 |ui| {
                     egui::Area::new(Id::unique("R85 actual palette focus")).fixed_pos(panel.min).show(ui.ctx(), |ui| {
+                        settled.set(!ui.is_sizing_pass() && ui.is_visible() && ui.painter().opacity() == 1.0);
                         let p = c.palettes.list()[palette as usize].clone();
                         let filled: Vec<_> = p
                             .colors
@@ -3661,10 +3664,20 @@ mod tests {
             let mut drop = ColourDrop::default();
             let panel = Rect::from_min_size(pos2(100., 100.), vec2(PANEL_WIDTH, 220.));
             let mut tick = 0;
+            let settled = std::cell::Cell::new(false);
             let mut run = |c: &mut Colours, events| {
-                frame(&ctx, c, &session, &mut drop, &mut look, mode, index, panel, &mut tick, events)
+                frame(&ctx, c, &session, &mut drop, &mut look, mode, index, panel, &mut tick, &settled, events)
             };
-            let (_, ids) = run(&mut c, vec![]);
+            // Area's first sizing frame is invisible, and its normal fade-in
+            // premultiplies the focus strokes. Observe the actual fully
+            // visible palette before checking its exact steady-state inks.
+            let warm_frames = (ctx.global_style().animation_time * 60.0).ceil() as usize + 4;
+            let (_, ids) = (0..warm_frames)
+                .find_map(|_| {
+                    let output = run(&mut c, vec![]);
+                    settled.get().then_some(output)
+                })
+                .expect("actual palette area reached full opacity before requesting focus");
             ctx.memory_mut(|m| m.request_focus(ids[0].0));
             for (slot, rgb) in values.into_iter().enumerate() {
                 if slot > 0 {
