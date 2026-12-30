@@ -149,6 +149,40 @@ class ReportTests(TestCase):
                             with self.assertRaisesRegex(ValueError, name):
                                 self.check(plan, suite(target, *changed))
 
+    def test_gallery_search_and_layout_receipts_match_source_targets(self):
+        lib = "src/lib.rs"
+        workspace = "tests/workspace_integration_contract.rs"
+        search = ("native_focus::focus_editor_integration::"
+                  "search_key_down_repeats_tab_escape_and_modal_restore_never_retarget_an_editor_press")
+        reset = "reset_collapsed_studio_sizes_preserves_other_presets_and_reconciles_focus"
+        recent = "gallery_view::tests::recent_sort_keeps_saved_ties_selection_and_preview_identity"
+        paging = "gallery_view::tests::paging_releases_ready_rows_and_reads_each_thumbnail_again"
+        for mode, core in [
+            ("default", False), ("gpui-input,wayland-tablet,x11-tablet", False),
+            ("core-adapter", True), ("native-viewport", True),
+            ("native-viewport,gpui-input,wayland-tablet,x11-tablet", True),
+        ]:
+            for unix, linux in [(False, False), (True, False), (True, True)]:
+                plan = qualify.suite_plan(mode, unix, linux)
+                for target, name, enabled in [
+                    (lib, search, True), (workspace, reset, True),
+                    (lib, recent, core and unix), (lib, paging, core and unix),
+                ]:
+                    rule = plan[target]
+                    rows = [n + " ... ok" for n in rule.required_passes if n != name]
+                    rows.extend(n + " ... ignored" for n in rule.required_ignored)
+                    # Swap a name without changing the pass or ignore count.
+                    for status in (None, "ok", "ignored"):
+                        passed = name if status == "ok" else "other"
+                        ignored = name if status == "ignored" else "device"
+                        log = suite(target, *rows, passed + " ... ok", ignored + " ... ignored")
+                        with self.subTest(mode=mode, unix=unix, linux=linux, name=name, status=status):
+                            if status == ("ok" if enabled else None):
+                                self.check({target: rule}, log)
+                            else:
+                                with self.assertRaisesRegex(ValueError, name):
+                                    self.check({target: rule}, log)
+
     def test_sibling_history_requires_an_ordinary_native_viewport_pass(self):
         name = "layers_panel::actual_sibling_move_has_one_native_history_step"
         target = "src/lib.rs"
@@ -221,6 +255,42 @@ class ReportTests(TestCase):
                             else:
                                 with self.assertRaisesRegex(ValueError, name):
                                     self.check(plan, log)
+
+    def test_expected_panic_cannot_replace_a_named_ordinary_pass(self):
+        mode = "native-viewport,gpui-input,wayland-tablet,x11-tablet"
+        for path, rule in qualify.suite_plan(mode, unix=True, linux=True).items():
+            names = rule.required_passes + ((rule.named_pass,) if rule.named_pass else ())
+            if not names:
+                continue
+            rows = [n + " ... ok" for n in names]
+            rows.extend(n + " ... ignored" for n in rule.required_ignored)
+            if rule.deferred:
+                rows.append(rule.deferred + " ... ignored")
+            rows.append("unrelated - should panic ... ok")
+            self.check({path: rule}, suite(path, *rows))
+            for i, name in enumerate(names):
+                changed = rows[:]
+                changed[i] = name + " - should panic ... ok"
+                with self.subTest(path=path, name=name), self.assertRaisesRegex(ValueError, name):
+                    self.check({path: rule}, suite(path, *changed))
+
+    def test_editable_pen_history_is_pending_only_with_native_viewport(self):
+        target = "tests/pen_history_contract.rs"
+        pen = "editable_gpu::editable_pen_pressure_tilt_eraser_and_one_undo_per_press"
+        ordinary = "source_shaped_reports_preserve_axes_and_do_not_reuse_a_press_ticket ... ok"
+        for mode, native in [
+            ("default", False), ("core-adapter", False), ("gpui-input,x11-tablet", False),
+            ("native-viewport", True), ("native-viewport,gpui-input,wayland-tablet,x11-tablet", True),
+        ]:
+            for unix, linux in [(False, False), (True, False), (True, True)]:
+                plan = {target: qualify.suite_plan(mode, unix, linux)[target]}
+                pending = suite(target, ordinary, pen + " ... ignored, requires GPU")
+                replacement = suite(target, ordinary, "unrelated ... ignored")
+                self.check(plan, pending if native else replacement)
+                invalid = [replacement, suite(target, ordinary)] if native else [pending]
+                for bad in [*invalid, suite(target, ordinary, pen + " ... ok")]:
+                    with self.subTest(mode=mode, unix=unix, linux=linux), self.assertRaisesRegex(ValueError, pen):
+                        self.check(plan, bad)
 
     def test_binary_native_worker_gate_matches_linux(self):
         for linux in (False, True):

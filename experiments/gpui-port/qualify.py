@@ -209,6 +209,7 @@ FOCUS_MODEL_CASES = (
     "native_focus::focus_editor_integration::alternative_shortcut_gate_native_click_claim_is_once_and_revoked_across_owners",
     "native_focus::focus_editor_integration::real_native_input_and_dispatcher_drain_old_pen_hold_before_editor_and_decision",
     "native_focus::focus_editor_integration::reviewed_discard_receipt_cannot_be_remapped_to_a_new_document_or_menu_command",
+    "native_focus::focus_editor_integration::search_key_down_repeats_tab_escape_and_modal_restore_never_retarget_an_editor_press",
     "native_focus::connected_focus_contract::connected_owner_reset_retires_old_chooser_keyboard_and_preserves_workspace",
     "native_focus::connected_focus_contract::workspace_switch_revokes_pen_and_requires_fresh_worker_and_scene_witnesses",
     "native_focus::connected_focus_contract::fixture_features_refuse_unmounted_owners_and_settings_traps_only_real_focus",
@@ -365,6 +366,8 @@ VIEWPORT_RUNTIME_CASES = (
 )
 VIEWPORT_DEVICE = "viewport_runtime::worker_tests::owner_to_native_viewport"
 GALLERY_PREVIEW = "gallery_view::tests::completed_preview_cannot_follow_a_reordered_or_restored_browse_row"
+GALLERY_RECENT = "gallery_view::tests::recent_sort_keeps_saved_ties_selection_and_preview_identity"
+GALLERY_PAGING = "gallery_view::tests::paging_releases_ready_rows_and_reads_each_thumbnail_again"
 # The chooser exercises the shared header even without a connected Gallery.
 GALLERY_FOCUS = (
     "native_focus::connected_focus_contract::gallery_header_chooser_cancel_and_back_restore_before_a_fresh_editor_owner"
@@ -407,7 +410,7 @@ def suite_plan(mode, unix, linux=False):
         (native and unix, lib_ignored, (DOCUMENT_GALLERY_DEVICE,)),
         (native, lib_passes, VIEWPORT_RUNTIME_CASES),
         (native, lib_ignored, (VIEWPORT_DEVICE,)),
-        (core and unix, lib_passes, (GALLERY_PREVIEW,)),
+        (core and unix, lib_passes, (GALLERY_PREVIEW, GALLERY_RECENT, GALLERY_PAGING)),
         (unix, lib_passes, (GALLERY_FOCUS,)),
         (True, lib_passes, XI2_MODEL_CASES),
         (xi2_host, lib_passes, XI2_HOST_CASES),
@@ -427,6 +430,15 @@ def suite_plan(mode, unix, linux=False):
         "launch_options_tests::dedicated_settings_and_new_fixture_keep_distinct_launch_ownership",
     ) + (("native::session::gallery_handoff::opened_worker_transfers_with_or_without_an_unread_retirement",)
          if native and unix and linux else ()))
+    workspace = "tests/workspace_integration_contract.rs"
+    require(workspace in targets, f"missing workspace target {workspace}")
+    plan[workspace] = Suite(True, required_passes=(
+        "reset_collapsed_studio_sizes_preserves_other_presets_and_reconciles_focus",
+    ))
+    pen = "tests/pen_history_contract.rs"
+    require(pen in targets, f"missing pen target {pen}")
+    editable = ("editable_gpu::editable_pen_pressure_tilt_eraser_and_one_undo_per_press",)
+    plan[pen] = Suite(True, required_ignored=editable if native else (), closed_cases=() if native else editable)
     for name in CORE_ONLY:
         path = f"tests/{name}.rs"
         require(path in targets, f"missing adapter target {path}")
@@ -460,11 +472,16 @@ def verify_report(text, plan):
             require(current is not None and total is None, "unexpected test count")
             total = int(start[1])
             continue
-        case = re.fullmatch(r"test (\S+)(?: - should panic)? \.\.\. (ok|ignored)(?:, .*)?", line)
+        case = re.fullmatch(r"test (\S+)( - should panic)? \.\.\. (ok|ignored)(?:, .*)?", line)
         if case:
             require(current is not None, "test outside a target")
-            require(case[1] not in passed and case[1] not in ignored, f"duplicate test in {current}: {case[1]}")
-            (passed if case[2] == "ok" else ignored).add(case[1])
+            name, panic, result = case.groups()
+            require(name not in passed and name not in ignored, f"duplicate test in {current}: {name}")
+            if panic and result == "ok":
+                rule = pending[current]
+                require(name != rule.named_pass and name not in rule.required_passes,
+                        f"{current}: expected panic cannot satisfy ordinary pass {name}")
+            (passed if result == "ok" else ignored).add(name)
         elif line.startswith("test result:"):
             require(current is not None, "unexpected test summary")
             counts = re.fullmatch(
