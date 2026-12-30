@@ -1192,7 +1192,24 @@ mod tests {
         out
     }
 
-    fn uploaded<'a>(delta: &'a egui::TexturesDelta, texture: &TextureHandle) -> &'a egui::ColorImage {
+    // These headless checks are the consumer. Move both queues before any assertion
+    // so an upload mismatch cannot trigger a second panic in TexturesDelta::drop.
+    struct PictureFrame {
+        set: std::collections::HashMap<egui::TextureId, Vec<egui::epaint::ImageDelta>>,
+        free: std::collections::HashSet<egui::TextureId>,
+    }
+
+    fn picture_frame(mut delta: egui::TexturesDelta) -> PictureFrame {
+        let set = std::mem::take(&mut delta.set);
+        let free = std::mem::take(&mut delta.free);
+        assert!(delta.is_empty());
+        PictureFrame {
+            set: set.into_iter().map(|(id, changes)| (id, changes.into_vec())).collect(),
+            free: free.into_iter().collect(),
+        }
+    }
+
+    fn uploaded<'a>(delta: &'a PictureFrame, texture: &TextureHandle) -> &'a egui::ColorImage {
         let changes = delta.set.get(&texture.id()).expect("actual texture upload");
         assert_eq!(changes.len(), 1);
         let entry = &changes[0];
@@ -1203,7 +1220,9 @@ mod tests {
 
     /// Check the actual texture-manager upload against the previous
     /// flattening algorithm, and actual picking against straight pixels.
-    fn picture_receipts(reference: &Reference, delta: &egui::TexturesDelta, expected: &image::RgbaImage) {
+    fn picture_receipts(reference: &Reference, delta: &PictureFrame, expected: &image::RgbaImage) {
+        assert!(delta.free.is_empty());
+        assert!(delta.set.values().all(|changes| !changes.is_empty()));
         let size = [expected.width() as usize, expected.height() as usize];
         let pixels = reference.image_pixels.as_ref().unwrap();
         assert_eq!((pixels.width, pixels.height), (size[0], size[1]));
@@ -1240,6 +1259,37 @@ mod tests {
             assert_eq!(rgb, (p[3] != 0).then_some((u32::from(p[0]) << 16) | (u32::from(p[1]) << 8) | u32::from(p[2])));
         }
         assert!(reference.pick(1, Pos2::ZERO, vec2(-1., 2.), sizes).is_none());
+    }
+
+    // Each fixture starts with a fresh manager. The font atlas stays with egui,
+    // the picture and glass belong to Reference, and only the shown window draws a close icon.
+    fn retire_picture(ctx: &egui::Context, frame: &PictureFrame, reference: Reference, look: Option<Look>) {
+        let image = reference.image.as_ref().unwrap().id();
+        let glass = reference.image_glass.as_ref().unwrap().id();
+        let font = egui::TextureId::default();
+        let mut expected = std::collections::HashSet::from([font, image, glass]);
+        assert_eq!(expected.len(), 3);
+        let manager = ctx.tex_manager();
+        let check_frees = |ids: &[egui::TextureId]| {
+            let retired = picture_frame(manager.write().take_delta());
+            assert!(retired.set.is_empty());
+            assert_eq!(retired.free, ids.iter().copied().collect::<std::collections::HashSet<_>>());
+        };
+        if let Some(look) = look {
+            let cross = manager
+                .read()
+                .allocated()
+                .find_map(|(id, meta)| (meta.name == icons::CROSS.name).then_some(*id))
+                .unwrap();
+            assert!(expected.insert(cross));
+            drop(look);
+            check_frees(&[cross]);
+        }
+        assert_eq!(frame.set.keys().copied().collect::<std::collections::HashSet<_>>(), expected);
+        drop(reference);
+        check_frees(&[image, glass]);
+        assert_eq!(manager.read().num_allocated(), 1);
+        assert!(manager.read().meta(font).is_some());
     }
 
     #[test]
@@ -1443,8 +1493,9 @@ mod tests {
         let mut reference = Reference { mode: Mode::Image, ..Reference::default() };
         reference.take_picture(&ctx, proxy);
         assert_eq!(reference.image_pixels.as_ref().unwrap().rgba.as_ptr(), ptr);
-        let delta = ctx.tex_manager().write().take_delta();
+        let delta = picture_frame(ctx.tex_manager().write().take_delta());
         picture_receipts(&reference, &delta, &expected);
+        retire_picture(&ctx, &delta, reference, None);
         eprintln!("NATIVE REFERENCE OWNED STRAIGHT RGBA AND BORROWED PREMULT GLASS EXECUTED");
     }
 
@@ -1470,7 +1521,7 @@ mod tests {
         assert_eq!(d.color_type(), image::ColorType::Rgba8);
         let expected = menrva_core::reference_display_input(&kept).unwrap().into_rgba8();
         assert!(expected.as_raw().as_chunks::<4>().0.iter().all(|p| *p == [205, 0, 0, 255]));
-        let delta = ctx.tex_manager().write().take_delta();
+        let delta = picture_frame(ctx.tex_manager().write().take_delta());
         picture_receipts(&reference, &delta, &expected);
         // Restore consumes the same actual managed proxy, with no new
         // persistence operation or profile-blind reinterpretation.
@@ -1490,9 +1541,12 @@ mod tests {
         let output = next.clone().run_ui(raw, |ui| {
             restored.show(ui.ctx(), &mut look, &session, Duration::ZERO);
         });
+        let restored_delta = picture_frame(output.textures_delta);
         assert!(restored.picture_due.is_none());
         assert_eq!(session.reference_picture(), Some(kept));
-        picture_receipts(&restored, &output.textures_delta, &expected);
+        picture_receipts(&restored, &restored_delta, &expected);
+        retire_picture(&next, &restored_delta, restored, Some(look));
+        retire_picture(&ctx, &delta, reference, None);
         eprintln!("NATIVE REFERENCE ORDINARY VALID RESIZE PROFILE AND RESTORE EXECUTED");
     }
 
