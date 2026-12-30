@@ -1032,9 +1032,12 @@ mod tests {
         let target = lookup_notation("5R 5/2").unwrap();
         let rect = Rect::from_min_size(pos2(20., 20.), vec2(340., 820.));
         let mut turn = 0;
+        // No painter runs here. Keep each frame's actual uploads and frees
+        // alongside the shape and clipboard checks.
+        let mut texture_observations = Vec::new();
         let mut frame = |c: &mut Colours, events| {
             turn += 1;
-            ctx.run_ui(
+            let mut out = ctx.run_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(750., 1000.))),
                     time: Some(turn as f64 / 60.),
@@ -1048,7 +1051,11 @@ mod tests {
                         c.set_rgb(&session, rgb);
                     }
                 },
-            )
+            );
+            texture_observations
+                .push((std::mem::take(&mut out.textures_delta.set), std::mem::take(&mut out.textures_delta.free)));
+            assert!(out.textures_delta.is_empty());
+            out
         };
         let _ = frame(&mut c, vec![]);
         let _ = frame(&mut c, vec![]);
@@ -1160,6 +1167,8 @@ mod tests {
         let _ = frame(&mut c, vec![]);
         assert_eq!(c.munsell.study.current_reference.buttons, [None; 2]);
         assert!(!c.munsell.study.current_reference.managed);
+        assert_eq!(texture_observations.len(), turn as usize, "every frame's texture commands observed");
+        assert!(texture_observations.iter().any(|(set, _)| !set.is_empty()), "actual texture updates observed");
         eprintln!("NATIVE MUNSELL MANAGED CURRENT REFERENCE ACTUAL STUDY, COPY, TARGET AND MASK CUSTODY EXECUTED");
     }
 

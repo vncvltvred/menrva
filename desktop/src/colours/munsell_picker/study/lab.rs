@@ -959,9 +959,12 @@ mod tests {
         crate::look::install_fonts(&ctx);
         let mut picker = MunsellPicker::default();
         let mut turn = 0;
+        // No painter runs here. Keep each frame's actual uploads and frees
+        // alongside the shape and clipboard checks.
+        let mut texture_observations = Vec::new();
         let mut frame = |picker: &mut MunsellPicker, id, events| {
             turn += 1;
-            ctx.run_ui(
+            let mut out = ctx.run_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 1200.))),
                     time: Some(f64::from(turn) / 60.0),
@@ -969,7 +972,11 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| picker.appearance_lab(ui, 700., Id::unique("native source coordinates"), id, 0x35547B, None),
-            )
+            );
+            texture_observations
+                .push((std::mem::take(&mut out.textures_delta.set), std::mem::take(&mut out.textures_delta.free)));
+            assert!(out.textures_delta.is_empty());
+            out
         };
         for (notation, source_xy, sample_xy, basis) in [
             ("N 0/", [0.31006, 0.31616], None, "ideal neutral reference white"),
@@ -1032,6 +1039,8 @@ mod tests {
             let cache = picker.study.appearance.cache.unwrap();
             assert_eq!((cache.0, cache.1), (0x35547B, chips()[id].rgb));
         }
+        assert_eq!(texture_observations.len(), turn as usize, "every frame's texture commands observed");
+        assert!(texture_observations.iter().any(|(set, _)| !set.is_empty()), "actual texture updates observed");
         eprintln!("NATIVE APPEARANCE SOURCE XY AND BLACK COPY EXECUTED");
     }
 
