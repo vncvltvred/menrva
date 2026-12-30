@@ -6,6 +6,7 @@ import hashlib
 from pathlib import Path
 import stat
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -220,10 +221,18 @@ class Report:
     regular: bool = True
 
 
-def read_report(path):
+def read_report(path, *, peers=()):
     before = path.lstat()
     if not stat.S_ISREG(before.st_mode):
         return Report(b"", before.st_mtime_ns, regular=False)
+    # Full and Mini share class names. The same physical XML cannot attest both.
+    for peer in peers:
+        try:
+            other = peer.lstat()
+        except FileNotFoundError:
+            continue
+        if (before.st_dev, before.st_ino) == (other.st_dev, other.st_ino):
+            raise ReceiptError(f"XML receipt shared with another task: {peer}")
     if before.st_size > MAX_XML:
         raise ReceiptError(f"XML receipt too large: {path}")
     with path.open("rb") as file:
@@ -275,14 +284,20 @@ def check_suite(report, class_name, required, not_before_ns):
     return passed
 
 
-def verify(root, not_before_ns, loader=read_report, *, lane="all"):
+def verify(root, not_before_ns, loader=None, *, lane="all"):
     results = []
     for task in LANES[lane]:
         directory, classes = TASKS[task]
         for class_name, required in classes.items():
             path = root / directory / f"TEST-{class_name}.xml"
             try:
-                report = loader(path)
+                if loader is None:
+                    peers = (root / other_dir / path.name
+                             for other, (other_dir, suites) in TASKS.items()
+                             if other != task and class_name in suites)
+                    report = read_report(path, peers=peers)
+                else:
+                    report = loader(path)
                 passed = check_suite(report, class_name, required, not_before_ns)
             except (ReceiptError, OSError) as error:
                 raise ReceiptError(f"{task}: {path}: {error}") from error
@@ -317,6 +332,28 @@ def self_test():
     full = verify(root, started, reports.__getitem__, lane="full")
     mini = verify(root, started, reports.__getitem__, lane="mini")
     assert full + mini == verify(root, started, reports.__getitem__)
+    # Independent files with identical XML are valid. A hard link is one receipt.
+    with tempfile.TemporaryDirectory() as temp:
+        base = Path(temp)
+        for path, report in reports.items():
+            output = base / path.relative_to(root)
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_bytes(report.data)
+        assert verify(base, started) == full + mini
+        name = f"TEST-{next(iter(APP))}.xml"
+        original = base / TASKS[":app:testFullDebugUnitTest"][0] / name
+        copy = base / TASKS[":app:testMiniDebugUnitTest"][0] / name
+        copy.unlink()
+        copy.hardlink_to(original)
+        for lane in ("full", "mini", "all"):
+            try:
+                verify(base, started, lane=lane)
+            except ReceiptError as error:
+                if "shared with another task" not in str(error):
+                    raise
+            else:
+                raise AssertionError(f"{lane} accepted a shared XML receipt")
+
     for lane, expected in (("full", full), ("mini", mini)):
         directories = {root / TASKS[task][0] for task in LANES[lane]}
         own = {path: report for path, report in reports.items() if path.parent in directories}
