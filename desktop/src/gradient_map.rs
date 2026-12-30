@@ -582,8 +582,17 @@ mod interpolation_tests {
                 for mode in [0, 1, 2, 3, 99] {
                     g.interpolation = mode;
                     time += 1. / 60.;
-                    let a = draw(&former, true, time, &g);
-                    let b = draw(&current, false, time, &g);
+                    let mut a = draw(&former, true, time, &g);
+                    let uploads_a = std::mem::take(&mut a.textures_delta.set);
+                    let frees_a = std::mem::take(&mut a.textures_delta.free);
+                    assert!(a.textures_delta.is_empty());
+                    let mut b = draw(&current, false, time, &g);
+                    let uploads_b = std::mem::take(&mut b.textures_delta.set);
+                    let frees_b = std::mem::take(&mut b.textures_delta.free);
+                    assert!(b.textures_delta.is_empty());
+                    // This is the real frame's texture protocol, without a screen painter.
+                    assert!(uploads_a == uploads_b, "actual gradient strip texture uploads");
+                    assert_eq!(frees_a, frees_b, "actual gradient strip texture retirements");
                     assert_eq!(a.pixels_per_point, scale);
                     assert_eq!(a.pixels_per_point, b.pixels_per_point);
                     assert_eq!(a.shapes, b.shapes, "actual native strip geometry, clipping and colours");
