@@ -1586,6 +1586,7 @@ mod tests {
         assert!(session.set_animation_assist(true));
         let first = session.animation_frames()[0];
         assert_ne!(session.add_frame(), 0);
+        let second = session.animation_frames().into_iter().find(|&id| id != first).unwrap();
         assert!(session.change_frame_hold(first, 2, false));
         assert!(session.change_frame_hold(first, 3, true));
         assert!(session.select_layer(first));
@@ -1610,6 +1611,20 @@ mod tests {
         assert_eq!(after_pixels.topology, snapshot.topology);
         bar.play_on(&ctx, &session, &after_pixels);
         assert!(bar.playing.is_some());
+
+        // Choosing the first layer after changing its hold is itself a real undo step.
+        // Check that undoing only this choice changes the current frame, not playback.
+        let current_id =
+            |s: &DesktopAnimationSnapshot| s.current.and_then(|index| s.topology.frames().get(index).copied());
+        assert_eq!(current_id(&after_pixels), Some(first));
+        session.undo();
+        let after_choice = session.desktop_animation_snapshot().unwrap();
+        assert_eq!(current_id(&after_choice), Some(second));
+        assert_eq!(after_choice.topology, snapshot.topology);
+        assert_eq!(after_choice.slots, snapshot.slots);
+        bar.play_on(&ctx, &session, &after_choice);
+        assert!(bar.playing.is_some());
+
         // Actual hold undo changes the sequence but the frame IDs survive.
         session.undo();
         let after_hold = session.desktop_animation_snapshot().unwrap();
