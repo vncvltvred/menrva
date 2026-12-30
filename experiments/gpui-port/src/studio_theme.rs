@@ -454,6 +454,7 @@ mod tests {
 
     #[test]
     fn actual_panel_consumer_receives_opaque_qualified_roles() {
+        assert_eq!(PanelTokens::DARK, Theme::NeutralDark.tokens().panel_tokens());
         for theme in Theme::ALL {
             let tokens = theme.tokens();
             let panel = tokens.panel_tokens();

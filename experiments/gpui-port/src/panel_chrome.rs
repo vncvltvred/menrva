@@ -25,7 +25,7 @@ impl PanelTokens {
     pub const DARK: Self = Self {
         surface: 0x222124,
         recessed: 0x19181a,
-        divider: 0x343136,
+        divider: 0x848184,
         text: 0xece7e2,
         secondary: 0xbbb2b5,
         focus: 0x50b8aa,
