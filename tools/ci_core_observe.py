@@ -242,7 +242,7 @@ def check_pad_trace(choice, output, traced):
     records = rows[:-len(comparisons)]
     if not traced:
         require(not records, "unexpected tracing in the uninstrumented arm")
-        return
+        return rows
     if choice == "pad-slider":
         headers = [rf"PAD REPLAY a_frame={mode} step={PAD_N} drag_base={PAD_N} dropped=0"
                    for mode in ("true", "false")]
@@ -261,15 +261,21 @@ def check_pad_trace(choice, output, traced):
             index += 1
         require(1 <= index - first <= capacity, f"invalid {choice} row count in section {section}")
     require(index == len(records), f"extra or malformed {choice} records")
+    return rows
 
 
-def pad_output(stream, choice, traced):
+def pad_limit(choice, traced):
     # Allow 64 KiB for libtest, comparisons and incidental logging. Add room
     # for every producer header and row, even with full-width counts and times.
     remaining = 64 * 1024
     if traced:
         remaining += (2 * (1 + PAD_REPLAY_CAP) * 1024 if choice == "pad-slider"
                       else 3 * (1 + PAD_INK_CAP) * 512)
+    return remaining
+
+
+def pad_output(stream, choice, traced):
+    remaining = pad_limit(choice, traced)
     chunks = []
     for chunk in iter(lambda: stream.readline(4096), ""):
         remaining -= len(chunk.encode("utf-8"))
@@ -298,6 +304,8 @@ def check_pad_success(name, output, filtered):
 
 
 def run_pad_pair(choice, name, flag, artifact, listing, env):
+    if choice == "pad-slider":
+        return run_private_pair(choice, name, flag, artifact, listing, env)
     # Two fresh processes in a fixed order on the same workspace-built executable.
     failures = []
     for traced in (False, True):
@@ -403,19 +411,19 @@ SHARE_HELD = re.compile(
 )
 
 
-def share_named_capture(output, filtered, code):
+def share_named_capture(output, filtered, code, name=SHARE_NAME):
     """Bind both successful and failed Rust 1.99 --show-output captures exactly."""
     lines = output.split("\n")
-    marker = f"---- {SHARE_NAME} stdout ----"
+    marker = f"---- {name} stdout ----"
     require(lines.count(marker) == 1, "named capture absent or repeated")
     require(code in (0, 101), "not an ordinary completed libtest process")
     passed = code == 0
     status = "ok" if passed else "FAILED"
-    begin = ["", "running 1 test", f"test {SHARE_NAME} ... {status}", "", "successes:", ""]
+    begin = ["", "running 1 test", f"test {name} ... {status}", "", "successes:", ""]
     if not passed:
         begin += ["successes:", "", "failures:", ""]
     begin.append(marker)
-    end = ["", "", "successes:" if passed else "failures:", f"    {SHARE_NAME}", ""]
+    end = ["", "", "successes:" if passed else "failures:", f"    {name}", ""]
     counts = "1 passed; 0 failed" if passed else "0 passed; 1 failed"
     result = (rf"test result: {status}\. {counts}; 0 ignored; 0 measured; {filtered} filtered out; "
               r"finished in [0-9]+\.[0-9]{2}s")
@@ -575,7 +583,7 @@ def check_share_capture(body, stderr, traced, passed):
     return receipt
 
 
-def read_share_stream(stream):
+def read_share_stream(stream, limit=SHARE_LIMIT):
     # Read bytes, not text, concurrently to EOF even after an overflow. No
     # malformed text can stop a reader and block the other pipe. Discard the
     # entire accumulated prefix if the cap is exceeded.
@@ -584,7 +592,7 @@ def read_share_stream(stream):
     try:
         for chunk in iter(lambda: stream.read(65536), b""):
             if not overflow:
-                if len(retained) + len(chunk) <= SHARE_LIMIT:
+                if len(retained) + len(chunk) <= limit:
                     retained.extend(chunk)
                 else:
                     retained.clear()
@@ -619,15 +627,19 @@ def share_binary_identity(binary):
 
 
 def run_share_pair(artifact, listing, env):
+    return run_private_pair(SHARE_CASE, SHARE_NAME, FLIGHT, artifact, listing, env)
+
+
+def run_private_pair(choice, name, flag, artifact, listing, env):
     import json
     from concurrent.futures import ThreadPoolExecutor
     from pathlib import Path
 
-    require(FLIGHT not in env, "inherited autosave tracing is not allowed")
+    require(flag not in env, "inherited diagnostic tracing is not allowed")
     failures = []
     package, _, binary = artifact
     directory = Path(package["manifest_path"]).parent
-    args = ["--test-threads=1", "--color", "never", "--format", "pretty", "--exact", SHARE_NAME, "--show-output"]
+    args = ["--test-threads=1", "--color", "never", "--format", "pretty", "--exact", name, "--show-output"]
     try:
         original = share_binary_identity(binary)
     except (OSError, shards.GateError):
@@ -637,8 +649,9 @@ def run_share_pair(artifact, listing, env):
         label = "trace-on" if traced else "trace-off"
         child_env = dict(env, CARGO_MANIFEST_DIR=str(directory))
         if traced:
-            child_env[FLIGHT] = "1"
-        print(f"Diagnostic only: {label} {SHARE_NAME}", flush=True)
+            child_env[flag] = "1"
+        print(f"Diagnostic only: {label} {name}", flush=True)
+        limit = SHARE_LIMIT if choice == SHARE_CASE else pad_limit(choice, traced)
         try:
             process = subprocess.Popen([str(binary), *args], cwd=directory, env=child_env,
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -646,8 +659,8 @@ def run_share_pair(artifact, listing, env):
             failures.append(f"{label}: could not start diagnostic process")
             break
         with ThreadPoolExecutor(max_workers=2) as readers:
-            out = readers.submit(read_share_stream, process.stdout)
-            err = readers.submit(read_share_stream, process.stderr)
+            out = readers.submit(read_share_stream, process.stdout, limit)
+            err = readers.submit(read_share_stream, process.stderr, limit)
             stdout_bytes, out_error = out.result()
             stderr_bytes, err_error = err.result()
         code = process.wait()
@@ -672,16 +685,30 @@ def run_share_pair(artifact, listing, env):
             failures.append(f"{label}: invalid UTF-8 evidence")
             continue
         try:
-            body, passed = share_named_capture(stdout, len(listing["inventory"]) - 1, code)
-            receipt = check_share_capture(body, stderr, traced, passed)
+            total = len(listing["inventory"])
+            body, passed = share_named_capture(stdout, total - 1, code, name)
+            if choice == SHARE_CASE:
+                receipt = check_share_capture(body, stderr, traced, passed)
+                evidence = "numeric evidence: " + json.dumps(receipt, sort_keys=True, allow_nan=False)
+            else:
+                statuses = shards.test_statuses(stdout, [name], set(), total)
+                if passed:
+                    shards.require_success(statuses, code)
+                    check_pad_success(name, stdout, total - 1)
+                # Rust captures eprintln! with the test. Never use direct stderr as replay evidence.
+                require(not any(PAD_MARKER.search(line) for line in stderr.split("\n"))
+                        and not re.search(r"\bskipped:", stderr, re.I), "unexpected pad evidence on stderr")
+                # Only full-matched producer rows can leave the capture, even on exit 101.
+                evidence = "pad evidence:\n" + "\n".join(check_pad_trace(choice, stdout, traced))
         except shards.GateError:
             # Never relay raw parser context, child text, or an overflow prefix.
             failures.append(f"{label}: malformed or incomplete named evidence")
             continue
-        print(f"{label} numeric evidence: " + json.dumps(receipt, sort_keys=True, allow_nan=False), flush=True)
+        print(f"{label} {evidence}", flush=True)
         if not passed:
             failures.append(f"{label}: test failure (exit {code})")
-    require(not failures, "autosave share pair failed or incomplete: " + "; ".join(failures))
+    kind = "autosave share" if choice == SHARE_CASE else "pad"
+    require(not failures, f"{kind} pair failed or incomplete: " + "; ".join(failures))
 
 
 def main():
