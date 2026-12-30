@@ -794,7 +794,8 @@ mod tests {
     fn native_shadow_second_light_complete_notation_and_refusal_preserves_plan() {
         let mut state = ShadowState::default();
         let ctx = Context::default();
-        crate::look::install_fonts(&ctx);
+        // Keep the input/layout sequence independent of asynchronous system font reloading.
+        crate::look::install_fonts_now(&ctx);
         let first = lookup_notation("10B 7/12").unwrap();
         let old_second = lookup_notation("5R 6/8").unwrap();
         let next_second = lookup_notation("5R 5/2").unwrap();
