@@ -42,6 +42,9 @@ pub struct ColourView {
     /// Atlas source chip (possibly clipped), or managed paint preview for
     /// channel and swatch drafts. staged_cam always describes this code.
     pub preview_srgb: Option<u32>,
+    /// Channel or swatch draft only. Equal sRGB codes can have different
+    /// clipping, ICC identity or nominal white handling.
+    pub staged_paint: Option<NativeAtlasStudyReference>,
     /// Atlas only. Appearance of the same numerical RGB in the exact
     /// destination encoding. None when the target cannot supply a study.
     pub atlas_destination: Option<NativeAtlasStudyReference>,
@@ -118,6 +121,7 @@ impl ColourPanel {
             palette: palettes.and_then(|p| page(p, p.default_palette(), &target)),
             staged: None,
             preview_srgb: None,
+            staged_paint: None,
             atlas_destination: None,
             atlas_destination_cam: None,
             conditions,
@@ -161,16 +165,20 @@ impl ColourPanel {
     }
 
     fn stage(&mut self, selection: Option<Selection>) -> Result<(), ColourError> {
-        let (preview, destination) = match selection.as_ref() {
-            Some(Selection::Atlas(a)) => (Some(a.chip.rgb), self.target.study_reference(a.chip.rgb)),
-            Some(s) => (self.target.study_reference(s.paint(false)?.code()).map(|r| r.srgb), None),
-            None => (None, None),
+        let (preview, destination, staged_paint) = match selection.as_ref() {
+            Some(Selection::Atlas(a)) => (Some(a.chip.rgb), self.target.study_reference(a.chip.rgb), None),
+            Some(s) => {
+                let reference = self.target.study_reference(s.paint(false)?.code());
+                (reference.as_ref().map(|r| r.srgb), None, reference)
+            }
+            None => (None, None, None),
         };
         let (cam, destination_cam) =
             draft_appearance(preview, destination.as_ref().map(|r| r.srgb), self.view.conditions)?;
         self.view.atlas_destination = destination;
         self.view.atlas_destination_cam = destination_cam;
         self.view.preview_srgb = preview;
+        self.view.staged_paint = staged_paint;
         self.view.staged_cam = cam;
         self.view.staged = selection;
         Ok(())
@@ -316,7 +324,9 @@ mod tests {
         assert_eq!(panel.staged_atlas(&session), Some(i));
         panel.apply(&session, ColourIntent::Channel(Channel::Blue, 10))?;
         assert!(panel.view().atlas_destination.is_none() && panel.view().atlas_destination_cam.is_none());
+        assert!(panel.view().staged_paint.is_some());
         panel.apply(&session, ColourIntent::Atlas(i))?;
+        assert!(panel.view().staged_paint.is_none());
         panel.apply(&session, ColourIntent::Discard)?;
         assert!(panel.view().atlas_destination.is_none() && panel.view().atlas_destination_cam.is_none());
         assert_eq!(before, (session.color(), session.edits(), session.current_brush()));
@@ -363,6 +373,8 @@ mod tests {
         let original = session.color();
         let mut panel = ColourPanel::read(&session, Some(&store))?;
         panel.apply(&session, ColourIntent::Swatch(0))?;
+        let expected = session.native_atlas_target().study_reference(0x35547b).ok_or(ColourError::InvalidReference)?;
+        assert_eq!(panel.view().staged_paint.as_ref(), Some(&expected));
         store.set_swatch(index, 0, Some(0x552200));
         assert_eq!(panel.apply(&session, ColourIntent::Apply), Err(ColourError::ChangedOwner));
         assert_eq!(session.color(), original);

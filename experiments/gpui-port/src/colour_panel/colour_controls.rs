@@ -66,26 +66,31 @@ fn source_alternative(a: &AtlasChoice) -> Option<(usize, String)> {
     Some((id, format!("{} · #{:06X}\nNearest source · ΔE₀₀ {d:.4}", munsell::notation(c), c.rgb)))
 }
 
+fn paint_preview_label(title: &str, reference: &NativeAtlasStudyReference) -> String {
+    let route = match reference.route {
+        NativeAtlasStudyRoute::BuiltinRgb { outside_srgb: false } => "built-in RGB",
+        NativeAtlasStudyRoute::BuiltinRgb { outside_srgb: true } => "clipped to sRGB",
+        NativeAtlasStudyRoute::OwnedRgbIcc => "owned RGB ICC · gamut unknown",
+        NativeAtlasStudyRoute::PressIcc => "press ICC · gamut unknown",
+    };
+    let white = if reference.uses_white_override() { "\nNominal display white override" } else { "" };
+    format!("{title} · sRGB #{:06X}\n{route}{white}", reference.srgb)
+}
+
 impl Inspector {
-    fn paint_preview(&self, title: &str, reference: &NativeAtlasStudyReference) -> Div {
-        let route = match reference.route {
-            NativeAtlasStudyRoute::BuiltinRgb { outside_srgb: false } => "built-in RGB",
-            NativeAtlasStudyRoute::BuiltinRgb { outside_srgb: true } => "clipped to sRGB",
-            NativeAtlasStudyRoute::OwnedRgbIcc => "owned RGB ICC · gamut unknown",
-            NativeAtlasStudyRoute::PressIcc => "press ICC · gamut unknown",
-        };
-        let white = if reference.uses_white_override() { "\nNominal display white override" } else { "" };
-        row()
-            .child(chip(reference.srgb))
-            .child(self.note(format!("{title} · sRGB #{:06X}\n{route}{white}", reference.srgb)))
+    fn paint_preview(&self, id: &'static str, title: &str, reference: &NativeAtlasStudyReference) -> Div {
+        let label = paint_preview_label(title, reference);
+        row().child(chip(reference.srgb)).child(self.note(label.clone()).id(id).role(Role::Label).aria_label(label))
     }
 
     pub(super) fn colour(&self, v: &ColourView, cx: &Buttons<'_, '_, Self>) -> (Div, Div) {
         let mut body = stack().child(format!("Paint code #{:06X}", v.paint.code()));
         if let Some(current) = &v.current {
-            body = body
-                .child(self.note(paint_space(current.route, &current.profile)))
-                .child(self.paint_preview("Study", current));
+            body = body.child(self.note(paint_space(current.route, &current.profile))).child(self.paint_preview(
+                "colour-current-preview",
+                "Study",
+                current,
+            ));
         } else {
             body = body
                 .child(self.note(format!("Document profile · {}", v.profile)))
@@ -116,7 +121,7 @@ impl Inspector {
                         .child(chip(a.chip.rgb))
                         .child(self.note(format!("{} · {title} #{:06X}", a.notation, a.chip.rgb)));
                     footer.child(source).child(match &v.atlas_destination {
-                        Some(reference) => self.paint_preview("Same code as paint", reference),
+                        Some(reference) => self.paint_preview("colour-atlas-preview", "Same code as paint", reference),
                         None => self.note("Same code as paint · preview unsupported for this profile."),
                     })
                 }
@@ -126,8 +131,8 @@ impl Inspector {
                         _ => "RGB edit".into(),
                     };
                     let code = paint.code();
-                    footer.child(self.note(format!("{detail} · paint code #{code:06X}"))).child(match v.preview_srgb {
-                        Some(srgb) => row().child(chip(srgb)).child(self.note(format!("Study sRGB #{srgb:06X}"))),
+                    footer.child(self.note(format!("{detail} · paint code #{code:06X}"))).child(match &v.staged_paint {
+                        Some(reference) => self.paint_preview("colour-draft-preview", "Staged paint", reference),
                         None => self.note("Managed preview unavailable for this profile."),
                     })
                 }
@@ -330,6 +335,37 @@ impl Inspector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn equal_rgb_codes_keep_their_staged_paint_route() -> Result<(), crate::colour_panel::ColourError> {
+        use crate::colour_panel::{ColourError, ColourPanel};
+        let session = menrva_core::CanvasSession::new(8, 8);
+        for (profile, raw, route) in [
+            ("sRGB IEC61966-2.1", 0xff0000, "built-in RGB"),
+            ("Display P3", 0xff0000, "clipped to sRGB"),
+            ("Generic CMYK", 0xffffff, "press ICC · gamut unknown\nNominal display white override"),
+        ] {
+            assert!(session.set_new_profile(profile.to_owned()));
+            let gb = if raw == 0xffffff { 1.0 } else { 0.0 };
+            session.set_color(0.0, gb, gb);
+            let before = (session.color(), session.edits(), session.profile());
+            let expected = session.native_atlas_target().study_reference(raw).ok_or(ColourError::InvalidReference)?;
+            let mut panel = ColourPanel::read(&session, None)?;
+            panel.apply(&session, ColourIntent::Channel(Channel::Red, 255))?;
+            let conditions = ViewingConditions { adapting_luminance: 12., ..ViewingConditions::default() };
+            panel.apply(&session, ColourIntent::Conditions(conditions))?;
+            let view = panel.view();
+            let sample = view.staged_paint.as_ref().ok_or(ColourError::InvalidReference)?;
+            assert_eq!(sample, &expected);
+            assert_eq!(view.preview_srgb, Some(raw));
+            assert_eq!(view.staged_cam, menrva_core::viewing_conditions::appearance(expected.srgb, conditions));
+            assert_eq!(paint_preview_label("Staged paint", sample), format!("Staged paint · sRGB #{raw:06X}\n{route}"));
+            panel.apply(&session, ColourIntent::Discard)?;
+            assert!(panel.view().staged_paint.is_none() && panel.view().preview_srgb.is_none());
+            assert_eq!((session.color(), session.edits(), session.profile()), before);
+        }
+        Ok(())
+    }
+
     #[test]
     fn press_name_is_separate_from_rgb_encoding() {
         assert_eq!(
