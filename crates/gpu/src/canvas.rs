@@ -20194,14 +20194,43 @@ impl Canvas {
         masked: bool,
         bounds: IRect,
     ) -> Option<Vec<Option<(u32, u32)>>> {
-        let region = row_end_region(bounds.intersect(self.full()));
+        self.row_ends_with_bounds(gpu, layers, masked, bounds, None)
+    }
+
+    /// Each layer has its own conservative painted bound, from the same unaltered canvas
+    /// as the enclosing bound. The order and length must match the layers. An uncertain
+    /// per-layer bound must be the enclosing bound, not an empty rectangle.
+    pub fn row_ends_bounded_each(
+        &self,
+        gpu: &Gpu,
+        layers: &[LayerId],
+        masked: bool,
+        bounds: IRect,
+        layer_bounds: &[IRect],
+    ) -> Option<Vec<Option<(u32, u32)>>> {
+        if layer_bounds.len() != layers.len() {
+            return None;
+        }
+        self.row_ends_with_bounds(gpu, layers, masked, bounds, Some(layer_bounds))
+    }
+
+    fn row_ends_with_bounds(
+        &self,
+        gpu: &Gpu,
+        layers: &[LayerId],
+        masked: bool,
+        bounds: IRect,
+        layer_bounds: Option<&[IRect]>,
+    ) -> Option<Vec<Option<(u32, u32)>>> {
+        let bounds = bounds.intersect(self.full());
         let device = &gpu.device;
         let mask = if masked { Some(&self.selection.as_ref()?.view) } else { None };
         let (h, across) = (self.height, self.width.div_ceil(BOUNDS_STRETCH).max(1));
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("row ends") });
         let mut targets = Vec::with_capacity(layers.len());
-        for id in layers {
+        for (i, id) in layers.iter().enumerate() {
             let layer = self.layers.get(id)?;
+            let region = row_end_region(layer_bounds.map_or(bounds, |each| bounds.intersect(each[i])));
             let view =
                 |binding, view| wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(view) };
             let (layout, pipeline, entries) = match mask {
@@ -24186,6 +24215,52 @@ mod tests {
         assert_eq!(row_end_region(IRect::EMPTY), IRect::EMPTY);
         assert_eq!(row_end_region(IRect::new(512, 3, 1024, 7)), IRect::new(3, 1, 7, 2));
         assert_eq!(row_end_region(IRect::new(511, 3, 1025, 7)), IRect::new(3, 0, 7, 3));
+    }
+
+    #[test]
+    fn native_row_ends_keep_exact_layer_union_at_stretch_edges_with_and_without_a_soft_mask() {
+        use super::{Canvas, IRect};
+        use crate::Gpu;
+        use menrva_engine::document::Document;
+        let Ok(gpu) = Gpu::headless() else { return };
+        let (w, h) = (1030, 8);
+        let mut doc = Document::new(w, h);
+        let a = doc.current();
+        let b = doc.add_layer();
+        let empty = doc.add_layer();
+        let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+        let index = |x: usize, y: usize| y * w as usize + x;
+        let mut pixels = vec![0; w as usize * h as usize * 4];
+        for x in [511, 512] {
+            pixels[index(x, 1) * 4 + 3] = 255;
+        }
+        canvas.put_layer(a, pixels);
+        let mut pixels = vec![0; w as usize * h as usize * 4];
+        for x in [1024, 1029] {
+            pixels[index(x, 5) * 4 + 3] = 128;
+        }
+        canvas.put_layer(b, pixels);
+        canvas.render(&gpu, &mut doc, None);
+        let full = IRect::from_size(w, h);
+        let ids = [a, b, empty];
+        let bounds = [IRect::new(511, 1, 513, 2), IRect::new(1024, 5, 1030, 6), full];
+        assert_eq!(canvas.painted_boxes(&gpu, &ids), [Some(bounds[0]), Some(bounds[1]), None]);
+        let mut wanted = vec![None; h as usize];
+        wanted[1] = Some((511, 513));
+        wanted[5] = Some((1024, 1030));
+        assert_eq!(canvas.row_ends_bounded(&gpu, &ids, false, full), Some(wanted.clone()));
+        assert_eq!(canvas.row_ends_bounded_each(&gpu, &ids, false, full, &bounds), Some(wanted));
+        let mut coverage = vec![0; w as usize * h as usize];
+        coverage[index(512, 1)] = 1;
+        coverage[index(1024, 5)] = 1; // 128 * 1 rounds to one alpha byte.
+        canvas.set_selection(&gpu, Some(&coverage));
+        let mut wanted = vec![None; h as usize];
+        wanted[1] = Some((512, 513));
+        wanted[5] = Some((1024, 1025));
+        assert_eq!(canvas.row_ends_bounded(&gpu, &ids, true, full), Some(wanted.clone()));
+        assert_eq!(canvas.row_ends_bounded_each(&gpu, &ids, true, full, &bounds), Some(wanted));
+        assert!(canvas.row_ends_bounded_each(&gpu, &ids, true, full, &bounds[..2]).is_none());
+        assert_eq!(gpu.errors(), 0);
     }
 
     #[test]

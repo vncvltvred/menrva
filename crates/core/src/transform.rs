@@ -202,20 +202,23 @@ pub(crate) fn transform_area(
     targets: &[LayerId],
     selection: Option<&menrva_engine::selection::Mask>,
     (width, height): (u32, u32),
-) -> IRect {
-    // only where they are painted (and the selection takes) is read; all of them where the GPU
-    // can't tell
+) -> (IRect, Vec<IRect>) {
+    // Keep the individual boxes from the same query, so a distant second layer
+    // does not make the first search every empty row between them.
     let boxes = canvas.painted_boxes(gpu, targets);
-    let full = IRect::from_size(width, height);
+    transform_bounds(&boxes, IRect::from_size(width, height), selection.and_then(crate::layer_ops::mask_rect))
+}
+
+fn transform_bounds(boxes: &[Option<IRect>], full: IRect, taken: Option<IRect>) -> (IRect, Vec<IRect>) {
     let area = boxes
         .iter()
         .copied()
         .collect::<Option<Vec<_>>>()
         .map_or(full, |b| b.into_iter().reduce(IRect::union).unwrap_or(IRect::EMPTY));
-    match selection.and_then(crate::layer_ops::mask_rect) {
-        Some(taken) => area.intersect(taken),
-        None => area,
-    }
+    let area = taken.map_or(area, |taken| area.intersect(taken));
+    // An uncertain per-layer box still searches the entire enclosing area.
+    let layers = boxes.iter().map(|&b| b.map_or(area, |b| area.intersect(b))).collect();
+    (area, layers)
 }
 
 /// The shape of what `targets` hold together within `area` (on the canvas, holding all of it), as
@@ -226,9 +229,10 @@ fn targets_shape(
     gpu: &menrva_gpu::Gpu,
     targets: &[LayerId],
     area: IRect,
+    layer_bounds: &[IRect],
     selection: Option<&menrva_engine::selection::Mask>,
 ) -> Option<([f32; 4], Vec<Vec2>)> {
-    match shape_on_gpu(canvas, gpu, targets, area, selection) {
+    match shape_on_gpu(canvas, gpu, targets, area, layer_bounds, selection) {
         Some(found) => found,
         None => shape_read_back(canvas, gpu, targets, area, selection),
     }
@@ -241,13 +245,14 @@ pub(crate) fn shape_on_gpu(
     gpu: &menrva_gpu::Gpu,
     targets: &[LayerId],
     area: IRect,
+    layer_bounds: &[IRect],
     selection: Option<&menrva_engine::selection::Mask>,
 ) -> Option<Option<([f32; 4], Vec<Vec2>)>> {
     // (the GPU's selection is the one painting keeps to: the state's own, unless they differ)
     if selection.is_some() != canvas.has_selection() {
         return None;
     }
-    let ends = canvas.row_ends_bounded(gpu, targets, selection.is_some(), area)?;
+    let ends = canvas.row_ends_bounded_each(gpu, targets, selection.is_some(), area, layer_bounds)?;
     let (left, top) = (area.x0.max(0).cast_unsigned(), area.y0.max(0).cast_unsigned());
     let rows = area.y1.max(0).cast_unsigned().saturating_sub(top) as usize;
     let at = |x: u32| x.saturating_sub(left) as usize;
@@ -767,7 +772,7 @@ impl CanvasSession {
         if let Some(pixels) = &taken_pixels {
             canvas.set_selection(gpu, Some(&pixels.data));
         }
-        let area = transform_area(canvas, gpu, &targets, takes, (width, height));
+        let (area, layer_bounds) = transform_area(canvas, gpu, &targets, takes, (width, height));
         let outside = if takes.is_none() && st.transform_items.is_none() {
             targets
                 .iter()
@@ -778,7 +783,8 @@ impl CanvasSession {
         } else {
             IRect::EMPTY
         };
-        let shape = (!area.is_empty()).then(|| targets_shape(canvas, gpu, &targets, area, takes)).flatten();
+        let shape =
+            (!area.is_empty()).then(|| targets_shape(canvas, gpu, &targets, area, &layer_bounds, takes)).flatten();
         if shape.is_none() && outside.is_empty() {
             if taken_pixels.is_some() {
                 canvas.set_selection(gpu, st.selection.as_ref().filter(|m| !m.is_empty()).map(|m| m.data.as_slice()));
@@ -1187,6 +1193,24 @@ pub fn mesh_handle_at(mesh: Vec<f32>, view: Vec<f32>, x: f32, y: f32, density: f
 #[cfg(test)]
 mod handles {
     use super::*;
+
+    #[test]
+    fn transform_keeps_its_union_and_conservative_individual_bounds() {
+        let full = IRect::from_size(1030, 8);
+        let a = IRect::new(511, 1, 513, 2);
+        let b = IRect::new(1024, 5, 1030, 6);
+        assert_eq!(transform_bounds(&[Some(a), Some(b)], full, None), (a.union(b), vec![a, b]));
+        let taken = IRect::new(512, 0, 1028, 8);
+        let (area, layers) = transform_bounds(&[Some(a), None, Some(b)], full, Some(taken));
+        assert_eq!(area, taken);
+        assert_eq!(layers, [a.intersect(taken), taken, b.intersect(taken)]);
+        let taken = IRect::new(0, 3, 1030, 4);
+        assert_eq!(
+            transform_bounds(&[Some(a), Some(b)], full, Some(taken)),
+            (a.union(b).intersect(taken), vec![IRect::EMPTY, IRect::EMPTY])
+        );
+        assert_eq!(transform_bounds(&[], full, None), (IRect::EMPTY, vec![]));
+    }
 
     #[test]
     fn transforms_filter_bilinear_until_another_is_chosen() {

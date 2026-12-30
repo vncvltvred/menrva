@@ -6557,12 +6557,12 @@ fn a_transform_s_box_is_found_from_its_rows_ends_not_its_pixels() {
         let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
         canvas.render(gpu, &mut st.doc, None);
         gpu.flush();
-        let area = transform_area(canvas, gpu, targets, st.selection.as_ref(), size);
+        let (area, layer_bounds) = transform_area(canvas, gpu, targets, st.selection.as_ref(), size);
         let (mut on_gpu, mut read) = (f64::MAX, f64::MAX);
         let (mut a, mut b) = (None, None);
         for _ in 0..5 {
             let t = std::time::Instant::now();
-            a = shape_on_gpu(canvas, gpu, targets, area, st.selection.as_ref());
+            a = shape_on_gpu(canvas, gpu, targets, area, &layer_bounds, st.selection.as_ref());
             on_gpu = on_gpu.min(ms(t));
             let t = std::time::Instant::now();
             b = shape_read_back(canvas, gpu, targets, area, st.selection.as_ref());
