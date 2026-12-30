@@ -247,7 +247,7 @@ jobs:
           toolchain: ${{ env.RUST_VERSION }}
       - name: Require exact core coverage and all other test lanes
         if: ${{ !github.event.repository.private }}
-        run: python3 -B tools/ci_rust_shards.py verify "${{ runner.temp }}/menrva-core-receipts"
+        run: python3 -B tools/ci_rust_shards.py verify "$RUNNER_TEMP/menrva-core-receipts"
 
   rust-lint:
     name: ${{ (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && 'Rust (format and Clippy)' || 'CI diagnostic - deferred rust-lint' }}
@@ -333,7 +333,7 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
           MENRVA_MIGRATION_WITNESS_DIR: ${{ runner.temp }}/menrva-migration-witness
-        run: python3 -B tools/ci_rust_shards.py core "${SHARD#core-}" "${{ runner.temp }}/menrva-core-receipts/$SHARD.json"
+        run: python3 -B tools/ci_rust_shards.py core "${SHARD#core-}" "$RUNNER_TEMP/menrva-core-receipts/$SHARD.json"
       - name: Publish core shard coverage
         id: core_receipt
         if: ${{ always() && startsWith(matrix.shard, 'core-') && steps.core_cases.outcome != 'skipped' }}
@@ -366,7 +366,7 @@ jobs:
         if: startsWith(matrix.shard, 'integration-')
         env:
           SHARD: ${{ matrix.shard }}
-        run: python3 -B tools/ci_rust_shards.py integration "$SHARD" "${{ runner.temp }}/menrva-core-receipts/$SHARD.json"
+        run: python3 -B tools/ci_rust_shards.py integration "$SHARD" "$RUNNER_TEMP/menrva-core-receipts/$SHARD.json"
       - name: Publish integration coverage including failures
         id: integration_receipt
         if: ${{ always() && startsWith(matrix.shard, 'integration-') && steps.integration_tests.outcome != 'skipped' }}
@@ -382,7 +382,7 @@ jobs:
         if: ${{ (matrix.shard == 'other' && steps.other_units.outcome == 'success' && steps.doc_tests.outcome == 'success' && steps.workspace_examples.outcome == 'success') }}
         env:
           SHARD: ${{ matrix.shard }}
-        run: python3 -B tools/ci_rust_shards.py complete-lane "$SHARD" "${{ runner.temp }}/menrva-core-receipts/lane-$SHARD.json"
+        run: python3 -B tools/ci_rust_shards.py complete-lane "$SHARD" "$RUNNER_TEMP/menrva-core-receipts/lane-$SHARD.json"
       - name: Publish non-core lane receipt
         id: noncore_receipt
         if: matrix.shard == 'other'
