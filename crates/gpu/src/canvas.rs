@@ -20221,6 +20221,39 @@ impl Canvas {
         bounds: IRect,
         layer_bounds: Option<&[IRect]>,
     ) -> Option<Vec<Option<(u32, u32)>>> {
+        let (h, across) = (self.height, self.width.div_ceil(BOUNDS_STRETCH).max(1));
+        let (render, targets) = self.row_end_targets(gpu, layers, masked, bounds, layer_bounds)?;
+        let full = IRect::from_size(h, across);
+        let mut render = Some(render);
+        // Copy only the scissored stretches; the rest of the target is the cleared sentinel.
+        // Still copy a cleared target for an empty region, keeping its completion receipt.
+        // The first copy follows all its producers in their encoder, not a separate submission.
+        let reads: Vec<_> = targets
+            .iter()
+            .map(|(target, region)| {
+                let rect = row_end_read_region(*region, full);
+                (rect, start_reading_part_in(gpu, target, rect, render.take(), false))
+            })
+            .collect();
+        if let Some(render) = render {
+            // Keep the original empty-layer-list submission.
+            gpu.queue.submit([render.finish()]);
+        }
+        let mut rows: Vec<Option<(u32, u32)>> = vec![None; h as usize];
+        for (rect, read) in reads {
+            merge_row_ends(&mut rows, rect, &read.pixels().ok()?)?;
+        }
+        Some(rows)
+    }
+
+    fn row_end_targets(
+        &self,
+        gpu: &Gpu,
+        layers: &[LayerId],
+        masked: bool,
+        bounds: IRect,
+        layer_bounds: Option<&[IRect]>,
+    ) -> Option<(wgpu::CommandEncoder, Vec<(wgpu::Texture, IRect)>)> {
         let bounds = bounds.intersect(self.full());
         let device = &gpu.device;
         let mask = if masked { Some(&self.selection.as_ref()?.view) } else { None };
@@ -20260,27 +20293,9 @@ impl Canvas {
                 pass.draw(0..3, 0..1);
             }
             drop(pass);
-            targets.push(target);
+            targets.push((target, region));
         }
-        gpu.queue.submit([encoder.finish()]);
-        // all copied back together, then each read
-        let reads: Vec<Readback> = targets.iter().map(|t| start_reading(gpu, t, h, across)).collect();
-        let mut rows: Vec<Option<(u32, u32)>> = vec![None; h as usize];
-        for read in reads {
-            let pixels = read.pixels().ok()?;
-            // target pixel (y, k) holds row y's stretch k
-            for (k, line) in (0u32..).zip(pixels.chunks_exact((4 * h as usize).max(1))) {
-                for (row, &[f0, f1, l0, l1]) in rows.iter_mut().zip(line.as_chunks::<4>().0) {
-                    let (first, last) = (u32::from(f0) | u32::from(f1) << 8, u32::from(l0) | u32::from(l1) << 8);
-                    if first == 0 {
-                        continue;
-                    }
-                    let (from, to) = (k * BOUNDS_STRETCH + first - 1, k * BOUNDS_STRETCH + last);
-                    *row = Some(row.map_or((from, to), |(a, b)| (a.min(from), b.max(to))));
-                }
-            }
-        }
-        Some(rows)
+        Some((encoder, targets))
     }
 
     /// A layer's pixels inside `rect` (on the canvas), rows top to bottom; none if it is off the
@@ -23859,6 +23874,35 @@ fn row_end_region(bounds: IRect) -> IRect {
     IRect::new(bounds.y0, bounds.x0 / step, bounds.y1, (bounds.x1 - 1) / step + 1)
 }
 
+/// A cleared, empty target still gets the original full readback and proof.
+fn row_end_read_region(region: IRect, full: IRect) -> IRect {
+    if region.is_empty() { full } else { region }
+}
+
+/// Target pixel (y, k) holds canvas row y's stretch k, even when only part was copied.
+fn merge_row_ends(rows: &mut [Option<(u32, u32)>], rect: IRect, pixels: &[u8]) -> Option<()> {
+    let first_row = usize::try_from(rect.x0).ok()?;
+    let first_stretch = u32::try_from(rect.y0).ok()?;
+    let width = rect.width() as usize;
+    let height = rect.height() as usize;
+    let row_bytes = width.checked_mul(4)?;
+    if rect.is_empty() || pixels.len() != row_bytes.checked_mul(height)? {
+        return None;
+    }
+    let rows = rows.get_mut(first_row..first_row.checked_add(width)?)?;
+    for (k, line) in (first_stretch..).zip(pixels.chunks_exact(row_bytes)) {
+        for (row, &[f0, f1, l0, l1]) in rows.iter_mut().zip(line.as_chunks::<4>().0) {
+            let (first, last) = (u32::from(f0) | u32::from(f1) << 8, u32::from(l0) | u32::from(l1) << 8);
+            if first == 0 {
+                continue;
+            }
+            let (from, to) = (k * BOUNDS_STRETCH + first - 1, k * BOUNDS_STRETCH + last);
+            *row = Some(row.map_or((from, to), |(a, b)| (a.min(from), b.max(to))));
+        }
+    }
+    Some(())
+}
+
 /// The whole target drawn (its three vertices) within each of `rects` alone.
 pub(crate) fn draw_within(pass: &mut wgpu::RenderPass<'_>, rects: &[IRect]) {
     for rect in rects {
@@ -24220,6 +24264,44 @@ mod tests {
     }
 
     #[test]
+    fn compact_row_ends_match_full_zero_sentinel_decode_and_reject_bad_receipts() {
+        use super::{IRect, merge_row_ends, row_end_read_region, row_end_region};
+        let full = IRect::from_size(8, 3);
+        let a = row_end_region(IRect::new(511, 1, 513, 2));
+        let b = row_end_region(IRect::new(1024, 5, 1030, 6));
+        assert_eq!(a, IRect::new(1, 0, 2, 2));
+        assert_eq!(b, IRect::new(5, 2, 6, 3));
+        assert_eq!(row_end_read_region(IRect::EMPTY, full), full);
+        assert_eq!(row_end_read_region(a, full), a);
+        assert_eq!(row_end_read_region(b, full), b);
+        let mut all = [0; 8 * 3 * 4];
+        all[4..8].copy_from_slice(&[0, 2, 0, 2]); // stretch zero, column 511
+        all[36..40].copy_from_slice(&[1, 0, 1, 0]); // stretch one, column 512
+        all[84..88].copy_from_slice(&[1, 0, 6, 0]); // short last stretch of 1030px
+        let mut whole = vec![None; 8];
+        assert_eq!(merge_row_ends(&mut whole, full, &all), Some(()));
+        let mut compact = vec![None; 8];
+        assert_eq!(merge_row_ends(&mut compact, a, &[0, 2, 0, 2, 1, 0, 1, 0]), Some(()));
+        assert_eq!(merge_row_ends(&mut compact, b, &[1, 0, 6, 0]), Some(()));
+        assert_eq!(merge_row_ends(&mut compact, full, &[0; 8 * 3 * 4]), Some(()));
+        assert_eq!(compact, whole);
+        assert_eq!(compact, vec![None, Some((511, 513)), None, None, None, Some((1024, 1030)), None, None]);
+        for (rect, bytes) in [
+            (a, &[0; 4][..]),                       // short
+            (b, &[0; 8][..]),                       // long
+            (IRect::new(8, 0, 9, 1), &[0; 4][..]),  // bad row
+            (IRect::new(0, -1, 1, 0), &[0; 4][..]), // bad stretch
+            (IRect::EMPTY, &[][..]),
+        ] {
+            assert_eq!(merge_row_ends(&mut compact, rect, bytes), None);
+            assert_eq!(compact, whole);
+        }
+        // An actual union of overlapping layer row ranges.
+        assert_eq!(merge_row_ends(&mut compact, IRect::new(1, 1, 2, 2), &[5, 0, 9, 0]), Some(()));
+        assert_eq!(compact[1], Some((511, 521)));
+    }
+
+    #[test]
     fn native_row_ends_keep_exact_layer_union_at_stretch_edges_with_and_without_a_soft_mask() {
         use super::{Canvas, IRect};
         use crate::{Gpu, wgpu};
@@ -24261,10 +24343,45 @@ mod tests {
         let ids = [a, b, empty];
         let bounds = [IRect::new(511, 1, 513, 2), IRect::new(1024, 5, 1030, 6), full];
         assert_eq!(canvas.painted_boxes(&gpu, &ids), [Some(bounds[0]), Some(bounds[1]), None]);
+        // Both arms use the original real row-end render. The old arm submits
+        // that render separately and reads the whole zero-cleared targets.
+        let check_compact = |canvas: &Canvas, masked: bool, expected: &[Option<(u32, u32)>], bounds: &[IRect]| {
+            use super::{BOUNDS_STRETCH, start_reading};
+            let across = w.div_ceil(BOUNDS_STRETCH).max(1);
+            let before = crate::work_here();
+            let (render, targets) = canvas.row_end_targets(&gpu, &ids, masked, full, Some(bounds)).unwrap();
+            gpu.queue.submit([render.finish()]);
+            let reads: Vec<_> = targets.iter().map(|(target, _)| start_reading(&gpu, target, h, across)).collect();
+            let mut old_rows: Vec<Option<(u32, u32)>> = vec![None; h as usize];
+            for read in reads {
+                let pixels = read.pixels().unwrap();
+                for (k, line) in (0u32..).zip(pixels.chunks_exact((4 * h as usize).max(1))) {
+                    for (row, &[f0, f1, l0, l1]) in old_rows.iter_mut().zip(line.as_chunks::<4>().0) {
+                        let (first, last) = (u32::from(f0) | u32::from(f1) << 8, u32::from(l0) | u32::from(l1) << 8);
+                        if first == 0 {
+                            continue;
+                        }
+                        let (from, to) = (k * BOUNDS_STRETCH + first - 1, k * BOUNDS_STRETCH + last);
+                        *row = Some(row.map_or((from, to), |(a, b)| (a.min(from), b.max(to))));
+                    }
+                }
+            }
+            let old_work = crate::work_here().since(before);
+            let before = crate::work_here();
+            let compact = canvas.row_ends_bounded_each(&gpu, &ids, masked, full, bounds).unwrap();
+            let new_work = crate::work_here().since(before);
+            assert_eq!(old_rows, expected);
+            assert_eq!(compact, old_rows);
+            // Fresh-texture workarounds may add equal clears on both arms.
+            assert_eq!(old_work.submissions, new_work.submissions + 1);
+            assert_eq!(old_work.passes, new_work.passes);
+        };
         let mut wanted = vec![None; h as usize];
         wanted[1] = Some((511, 513));
         wanted[5] = Some((1024, 1030));
         assert_eq!(canvas.row_ends_bounded(&gpu, &ids, false, full), Some(wanted.clone()));
+        check_compact(&canvas, false, &wanted, &bounds);
+        check_compact(&canvas, false, &wanted, &[bounds[0], bounds[1], IRect::EMPTY]);
         assert_eq!(canvas.row_ends_bounded_each(&gpu, &ids, false, full, &bounds), Some(wanted));
         let mut coverage = vec![0; w as usize * h as usize];
         coverage[index(512, 1)] = 1;
@@ -24274,6 +24391,12 @@ mod tests {
         wanted[1] = Some((512, 513));
         wanted[5] = Some((1024, 1025));
         assert_eq!(canvas.row_ends_bounded(&gpu, &ids, true, full), Some(wanted.clone()));
+        check_compact(&canvas, true, &wanted, &bounds);
+        check_compact(&canvas, true, &wanted, &[bounds[0], bounds[1], IRect::EMPTY]);
+        gpu.refuse_work(true);
+        let refused = canvas.row_ends_bounded_each(&gpu, &ids, true, full, &bounds);
+        gpu.refuse_work(false);
+        assert!(refused.is_none(), "an uncompleted compact copy may not supply rows");
         assert_eq!(canvas.row_ends_bounded_each(&gpu, &ids, true, full, &bounds), Some(wanted));
         assert!(canvas.row_ends_bounded_each(&gpu, &ids, true, full, &bounds[..2]).is_none());
         assert_eq!(gpu.errors(), 0);
