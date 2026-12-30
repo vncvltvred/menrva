@@ -475,10 +475,7 @@ use menrva_core::{
     material_status::{MaterialCustodyStatus, MaterialOwnerKind},
     wet_optics::CapturedCell,
 };
-use std::sync::{
-    Arc, Weak,
-    mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
-};
+use std::sync::{Arc, OnceLock, Weak};
 
 /// The host supplies its active paint panel and an optional explicit canvas
 /// coordinate. A display-space pointer or a reference-window point is invalid.
@@ -594,6 +591,7 @@ pub enum Reading {
 #[derive(Clone, Debug)]
 pub struct Publication {
     edition: Edition,
+    inbox: Weak<OnceLock<Request>>,
     available: Available,
     result: Option<Result<Reading, String>>,
 }
@@ -627,7 +625,8 @@ pub struct Host {
     target: NativeAtlasTarget,
     edition: Edition,
     available: Available,
-    receiver: Receiver<Request>,
+    inbox: Arc<OnceLock<Request>>,
+    port: Weak<()>,
     cell: Option<CapturedCell>,
 }
 
@@ -637,7 +636,8 @@ fn input_settled(session: &CanvasSession) -> bool {
 
 impl Host {
     pub fn open(input: Inputs<'_>) -> (Self, Port) {
-        let (sender, receiver) = mpsc::sync_channel(1);
+        let lease = Arc::new(());
+        let inbox = Arc::new(OnceLock::new());
         let edition = Edition::first();
         let available = Available::read(input);
         let host = Self {
@@ -646,10 +646,12 @@ impl Host {
             target: input.session.native_atlas_target(),
             edition: edition.clone(),
             available: available.clone(),
-            receiver,
+            inbox,
+            port: Arc::downgrade(&lease),
             cell: None,
         };
-        (host, Port { sender, published: Publication { edition, available, result: None }, pending: false })
+        let published = Publication { edition, inbox: Arc::downgrade(&host.inbox), available, result: None };
+        (host, Port { _lease: lease, published, pending: false })
     }
 
     fn attached(&self, input: Inputs<'_>) -> Result<(), HostError> {
@@ -696,20 +698,34 @@ impl Host {
         self.target = target;
         self.available = available;
         self.cell = if matches!(result, Some(Ok(Reading::Cell(_)))) { cell } else { None };
-        Ok(Publication { edition: self.edition.clone(), available: self.available.clone(), result })
+        // A reset can reach the port before the old wake reaches the host.
+        // Even a send racing this reset can fill only the previous edition's slot.
+        self.inbox = Arc::new(OnceLock::new());
+        Ok(Publication {
+            edition: self.edition.clone(),
+            inbox: Arc::downgrade(&self.inbox),
+            available: self.available.clone(),
+            result,
+        })
     }
 
     /// One bounded request. `settled` must also cover the host's queues,
     /// returned actions, active editors, exports and document transitions.
     pub fn poll(&mut self, input: Inputs<'_>, settled: bool) -> Result<Option<Publication>, HostError> {
         self.attached(input)?;
-        let request = match self.receiver.try_recv() {
-            Ok(r) => r,
-            Err(TryRecvError::Empty) => return Ok(None),
-            Err(TryRecvError::Disconnected) => return Err(HostError::Closed),
-        };
+        // Observe the offer first. Upgrading the sole port's lease claims only
+        // that offer, even if the port submits and closes during this poll.
+        let pending = self.inbox.get();
+        let _claim = self.port.upgrade().ok_or(HostError::Closed)?;
+        let Some(request) = pending else { return Ok(None) };
         if !request.edition.matches(&self.edition) {
             return Ok(None);
+        }
+        // A terminal edition cannot issue a receipt. Retire the offer now,
+        // before sampling, since publish cannot rotate this slot on error.
+        if self.edition.number == u64::MAX {
+            self.inbox = Arc::default();
+            return Err(HostError::Exhausted);
         }
         let session = input.session;
         let mut capture = None;
@@ -824,7 +840,7 @@ impl Host {
 /// The UI can ask for a reading. Only a later publication from this exact
 /// inspector can acknowledge an operation or replace the visible receipt.
 pub struct Port {
-    sender: SyncSender<Request>,
+    _lease: Arc<()>,
     published: Publication,
     pending: bool,
 }
@@ -839,10 +855,10 @@ impl Port {
         if self.pending {
             return Err("A study is already pending.");
         }
-        self.sender.try_send(Request { edition: self.published.edition.clone(), study }).map_err(|e| match e {
-            TrySendError::Full(_) => "Study queue busy. Try again.",
-            TrySendError::Disconnected(_) => "Studio disconnected. Reopen the study.",
-        })?;
+        let inbox = self.published.inbox.upgrade().ok_or("Study expired. Wait for an update or reopen the studio.")?;
+        inbox
+            .set(Request { edition: self.published.edition.clone(), study })
+            .map_err(|_| "Study queue busy. Try again.")?;
         self.pending = true;
         Ok(())
     }
@@ -2615,6 +2631,46 @@ mod session_tests {
         assert!(host.poll(input, true).map_err(|e| format!("{e:?}"))?.is_none());
         assert!(port.published().result().is_none());
         assert_eq!(start, (s.color(), s.edits(), s.current_brush()));
+        Ok(())
+    }
+
+    #[test]
+    fn resetting_a_queued_cell_allows_immediate_reissue_without_an_old_wake() -> Result<(), String> {
+        let s = CanvasSession::new(8, 8);
+        let (_owner, token) = CanvasInputOwner::new(s.clone(), 8, 16).map_err(|e| format!("{e:?}"))?;
+        let input = Inputs { session: &s, token, colour: None, reference_index: 0, chosen_pixel: None };
+        let (mut host, mut port) = Host::open(input);
+        let cell = Study::Cell([4, 4]);
+        port.request(cell)?;
+        let reset = host.invalidate(input).map_err(|e| format!("{e:?}"))?;
+        assert!(port.acknowledge(reset) && !port.pending());
+        port.request(cell)?;
+        let reply = host.poll(input, false).map_err(|e| format!("{e:?}"))?.ok_or("missing fresh request")?;
+        assert!(matches!(reply.result(), Some(Err("Finish the current action before sampling."))));
+        assert!(port.acknowledge(reply));
+        let later = host.invalidate(input).map_err(|e| format!("{e:?}"))?;
+        assert!(port.request(cell).is_err() && !port.pending());
+        assert!(port.acknowledge(later));
+        port.request(cell)?;
+        assert!(port.pending());
+        drop(port);
+        assert!(matches!(host.poll(input, false), Err(HostError::Closed)));
+        Ok(())
+    }
+
+    #[test]
+    fn exhausted_cell_request_is_retired_on_the_first_poll() -> Result<(), String> {
+        let s = CanvasSession::new(8, 8);
+        let (_owner, token) = CanvasInputOwner::new(s.clone(), 8, 16).map_err(|e| format!("{e:?}"))?;
+        let input = Inputs { session: &s, token, colour: None, reference_index: 0, chosen_pixel: None };
+        let (mut host, mut port) = Host::open(input);
+        host.edition.number = u64::MAX - 1;
+        let last = host.invalidate(input).map_err(|e| format!("{e:?}"))?;
+        assert!(port.acknowledge(last) && port.published().number() == u64::MAX);
+        port.request(Study::Cell([4, 4]))?;
+        assert!(matches!(host.poll(input, true), Err(HostError::Exhausted)));
+        assert!(matches!(host.poll(input, true), Ok(None)));
+        assert!(port.published().result().is_none());
         Ok(())
     }
 
