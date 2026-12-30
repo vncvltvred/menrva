@@ -35,6 +35,7 @@ pub(crate) mod plugin_compute;
 pub(crate) mod plugin_filter;
 pub(crate) mod plugin_picture;
 mod provisional;
+mod resident;
 mod rewind;
 mod rule_check;
 mod rule_ways_check;
@@ -4657,6 +4658,14 @@ struct LayerGpu {
     view: wgpu::TextureView,
 }
 
+#[derive(Clone, Copy)]
+struct TraceOverlay<'a> {
+    clear: wgpu::Color,
+    view: &'a wgpu::TextureView,
+    rect: IRect,
+    uniform: LayerUniform,
+}
+
 /// Whether `op` makes an undo step once it is laid.
 fn makes_step(op: &Op) -> bool {
     // (a stroke painting an adjustment on is a step of its mask's)
@@ -5161,7 +5170,7 @@ pub struct Canvas {
     /// shares the painting passes' changing uniform buffer.
     separate_display_uniform: bool,
     display_params: Option<(DisplayUniform, wgpu::BindGroup)>,
-    layers: HashMap<LayerId, LayerGpu>,
+    layers: resident::Layers,
     stroke: wgpu::Texture,
     stroke_view: wgpu::TextureView,
     /// Where the open stroke's tip is drawn (see [`Canvas::set_tip`]), and what it covered.
@@ -6112,7 +6121,7 @@ impl Canvas {
                 info.backend == wgpu::Backend::Dx12 && info.name.to_ascii_lowercase().contains("adreno")
             },
             display_params: None,
-            layers: HashMap::new(),
+            layers: resident::Layers::default(),
             stroke: stroke_texture,
             stroke_view,
             tip: None,
@@ -10603,7 +10612,7 @@ impl Canvas {
 
     /// How many layers are parked (kept compressed, without a texture).
     pub fn parked_layers(&self) -> usize {
-        self.parked.keys().filter(|id| !self.layers.contains_key(*id)).count()
+        self.parked.keys().filter(|id| !self.layers.contains_key(id)).count()
     }
 
     /// Gives layer `id` its texture again from its compressed pixels, if it is parked; whether
@@ -10874,6 +10883,120 @@ impl Canvas {
         Some((self.dim_others, id))
     }
 
+    /// Over a full fade, a simple current layer is the identity outside its proven
+    /// writes. Keep the full layer stack for every unknown or ineligible source.
+    fn trace_overlay(&self, doc: &Document, layer: &Layer, rect: IRect, solid: [f32; 4]) -> Option<TraceOverlay<'_>> {
+        let full = self.full();
+        let clear = playback_clear(&[rect], full, solid)?;
+        if self.low_memory()
+            || self.paper.is_some()
+            || layer.kind != LayerKind::Paint
+            || layer.parent.is_some()
+            || layer.clipped
+            || layer.blend != BlendMode::Normal
+            || !(layer.opacity > 0.0 && layer.opacity <= 1.0)
+            || doc.mask_of(layer.id).is_some()
+            || self.stroke_shown().is_some()
+            || self.fill_preview.is_some()
+            || self.gpu.is_lost()
+            || self.gpu.errors() != 0
+        {
+            return None;
+        }
+        let (view, rect) = self.layers.bounded(&layer.id)?;
+        if rect.is_empty() || rect == full || rect.intersect(full) != rect {
+            return None;
+        }
+        let uniform = LayerUniform { opacity: layer.opacity, blend: layer.blend.id(), ..Default::default() };
+        Some(TraceOverlay { clear, view, rect, uniform })
+    }
+
+    /// Exactly the ordinary bottom-up paint stack, with an all-channel write bound on
+    /// every resident source. A single unknown layer sends the whole stack through the
+    /// normal path. These bounds only apply during this render.
+    fn bounded_paint_areas(&self, doc: &Document) -> Option<Vec<IRect>> {
+        if self.low_memory()
+            || self.paper.is_some()
+            || self.stroke_shown().is_some()
+            || self.fill_preview.is_some()
+            || self.gpu.is_lost()
+            || self.gpu.errors() != 0
+            || self.size() != (doc.width(), doc.height())
+            || self.cache_composites
+            || self.caches.is_some()
+            || self.busy()
+            || self.picture_only
+            || self.lays_over_frames()
+            || self.active.is_some()
+            || self.held.is_some()
+            || self.smudge.is_some()
+            || self.provisional.is_some()
+            || self.selection.is_some()
+            || self.transforming.is_some()
+            || !self.transform_more.is_empty()
+            || self.liquify.is_some()
+            || self.scaled.is_some()
+            || self.play_frame.is_some()
+            || doc.animation.is_some()
+            || !self.stores.is_empty()
+            || !self.parked.is_empty()
+            || self.lacking.is_some()
+        {
+            return None;
+        }
+        let full = self.full();
+        let mut areas = Vec::with_capacity(doc.layers().len());
+        for layer in doc.layers() {
+            if layer.kind != LayerKind::Paint
+                || doc.layer(layer.id).is_none_or(|found| !std::ptr::eq(found, layer))
+                || layer.parent.is_some()
+                || layer.clipped
+                || layer.filter.is_some()
+                || layer.plugin.is_some()
+                || layer.text.is_some()
+                || layer.outside.is_some()
+                || layer.blend != BlendMode::Normal
+                || !(layer.opacity > 0.0 && layer.opacity <= 1.0)
+                || !doc.in_picture(layer.id)
+            {
+                return None;
+            }
+            let (_, area) = self.layers.bounded(&layer.id)?;
+            if area.intersect(full) != area {
+                return None;
+            }
+            areas.push(area);
+        }
+        Some(areas)
+    }
+
+    /// Only immediately after this encoder rebuilt the whole canvas from ordinary layers.
+    /// With no cache or other source, the composite is the exact solid outside their writes.
+    /// There the fade gives k * solid over solid, i.e. solid again (transparent or opaque).
+    /// Keep the full fade on any uncertainty. Nothing here survives the render.
+    fn trace_fade_parts(&self, doc: &Document, overlay: TraceOverlay<'_>, rebuilt: bool) -> Option<Vec<IRect>> {
+        if !rebuilt {
+            return None;
+        }
+        let full = self.full();
+        let mut others = IRect::EMPTY;
+        for (layer, area) in doc.layers().iter().zip(self.bounded_paint_areas(doc)?) {
+            if layer.id != doc.current() {
+                others = others.union(area);
+            }
+        }
+        // Masks, clipped runs and groups were rejected across the whole document.
+        // One box over all other layers, plus at most four disjoint strips of the
+        // current layer. Drawing the intersection twice would change the fade.
+        let mut parts = Vec::with_capacity(5);
+        if !others.is_empty() {
+            parts.push(others);
+        }
+        parts.extend(overlay.rect.outside(others));
+        let area: u64 = parts.iter().map(|p| p.area()).sum();
+        (area > 0 && area < full.area()).then_some(parts)
+    }
+
     /// Draws what the screen shows while the canvas is traced within `rect` (all of it when what
     /// it traces changed): the background, the composite over it at what the dim leaves, then the
     /// layer shown as it is, if it shows. Lets its picture go while not traced.
@@ -10884,6 +11007,7 @@ impl Canvas {
         encoder: &mut wgpu::CommandEncoder,
         uniforms: &mut UniformData,
         rect: IRect,
+        rebuilt: bool,
     ) {
         let Some(shows) = self.tracing(doc) else {
             self.trace = None;
@@ -10902,8 +11026,9 @@ impl Canvas {
         };
         let rect = if trace.shows == Some(shows) { rect.intersect(self.full()) } else { self.full() };
         if !rect.is_empty() {
-            let background_offset = uniforms.push(&self.background_uniform(doc));
-            let background_bind = self.stroke_bind();
+            let layer = doc.layer(id).filter(|_| doc.shows(id) && !doc.soloed_out(id));
+            let background = self.background_uniform(doc);
+            let overlay = layer.and_then(|l| self.trace_overlay(doc, l, rect, background.solid));
             let faded = LayerUniform {
                 opacity: 1.0 - dim,
                 blend: BlendMode::Normal.id(),
@@ -10914,25 +11039,42 @@ impl Canvas {
             let blank = &self.stroke_view;
             let faded_bind = self.quad_masked(gpu, [&self.composite_view, blank, blank, blank], blank, blank);
             {
-                // Both draws write the same scissor of the trace, and neither
-                // samples it. Keep the fixed-function blends and only specialize
-                // the plain-source fade, without storing and reloading between.
-                let mut pass = render_pass(encoder, "trace background and fade", &trace.view, wgpu::LoadOp::Load);
+                // Fade the actual composite everywhere except a proven unchanged background.
+                // Only a known overlay allows an exact clear and a second blend in this pass.
+                let load = overlay.map_or(wgpu::LoadOp::Load, |o| wgpu::LoadOp::Clear(o.clear));
+                let mut pass = render_pass(encoder, "trace background and fade", &trace.view, load);
                 scissor(&mut pass, rect);
-                pass.set_pipeline(&self.pipelines.solid);
-                pass.set_bind_group(0, background_bind, &[]);
-                pass.set_bind_group(1, &self.uniform_bind, &[background_offset]);
-                pass.draw(0..3, 0..1);
+                if overlay.is_none() {
+                    pass.set_pipeline(&self.pipelines.solid);
+                    pass.set_bind_group(0, self.stroke_bind(), &[]);
+                    pass.set_bind_group(1, &self.uniform_bind, &[uniforms.push(&background)]);
+                    pass.draw(0..3, 0..1);
+                }
                 pass.set_pipeline(self.pipelines.trace_faded_layer(&faded));
                 pass.set_bind_group(0, &faded_bind, &[]);
                 pass.set_bind_group(1, &self.uniform_bind, &[faded_offset]);
-                pass.draw(0..3, 0..1);
+                if let Some(parts) = overlay.and_then(|o| self.trace_fade_parts(doc, o, rebuilt)) {
+                    draw_within(&mut pass, &parts);
+                    #[cfg(test)]
+                    resident::FADE_PARTS.set(parts);
+                } else {
+                    pass.draw(0..3, 0..1);
+                }
+                if let Some(o) = overlay {
+                    let bind = self.quad_masked(gpu, [o.view, blank, blank, blank], blank, blank);
+                    scissor(&mut pass, o.rect);
+                    pass.set_pipeline(&self.pipelines.layer);
+                    pass.set_bind_group(0, &bind, &[]);
+                    pass.set_bind_group(1, &self.uniform_bind, &[uniforms.push(&o.uniform)]);
+                    pass.draw(0..3, 0..1);
+                    self.layers_composited.fetch_add(1, Ordering::Relaxed);
+                }
             }
             let stack =
                 Stack { first: (&trace.texture, &trace.view), second: Second::OnDemand(&self.composite_second, gpu) };
             let mut current = 0;
             // the layer as it is, if it shows (it and the groups it is in shown, none other alone)
-            if let Some(layer) = doc.layer(id).filter(|_| doc.shows(id) && !doc.soloed_out(id)) {
+            if let Some(layer) = layer.filter(|_| overlay.is_none()) {
                 match layer.kind {
                     LayerKind::Paint => self.composite_layer(
                         gpu,
@@ -11688,15 +11830,14 @@ impl Canvas {
                 continue;
             }
             // a kept texture, cleared, else a new one (new textures are zeroed: transparent)
-            let spare = self.take_spare();
-            let reused = spare.is_some();
-            let texture = spare.unwrap_or_else(|| texture_among(&new, "layer", self.width, self.height, LAYER_FORMAT));
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            if reused {
+            if let Some(texture) = self.take_spare() {
+                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
                 let encoder = clears.get_or_insert_with(|| gpu.device.create_command_encoder(&Default::default()));
                 drop(render_pass(encoder, "spare cleared", &view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)));
+                self.layers.insert(id, LayerGpu { texture, view });
+            } else {
+                self.layers.allocate(id, &new, self.width, self.height);
             }
-            self.layers.insert(id, LayerGpu { texture, view });
             if !laid.contains(&id) {
                 self.blank.insert(id, self.steps_made);
             }
@@ -13850,11 +13991,14 @@ impl Canvas {
                 }
                 self.redrawn.push_back((redraws_before, self.last_parts.clone()));
             }
+            // A union spanning the canvas or a changed trace source does not mean that
+            // every composite pixel was rebuilt in this encoder.
+            let rebuilt = dirty == self.full() && parts.is_empty() && !history_changed && !deferred;
             let dirty = parts.iter().fold(dirty, |all, part| all.union(*part));
             self.pass_is(&mut encoder, crate::pass_times::Pass::Other);
             // and what the screen shows of it while traced
             let was = self.trace.as_ref().and_then(|t| t.shows);
-            self.draw_trace(gpu, doc, &mut encoder, &mut uniforms, dirty);
+            self.draw_trace(gpu, doc, &mut encoder, &mut uniforms, dirty, rebuilt);
             if self.trace.as_ref().and_then(|t| t.shows) != was {
                 self.frost_stale = self.full();
                 // Entering, leaving or changing the trace redraws its entire source, even
@@ -15084,13 +15228,11 @@ impl Canvas {
                     );
                     let dual =
                         (stroke.second.is_some() || stroke.style.full_grain.is_some()).then(|| quad(&self.stroke_view));
-                    if let Some(layer) = self.layers.get(&stroke.layer) {
-                        let mut pass = render_pass(encoder, "commit", &layer.view, wgpu::LoadOp::Load);
+                    if let Some(mut pass) = self.layers.commit_pass(encoder, &stroke.layer, rect) {
                         pass.set_pipeline(match tool {
                             StrokeTool::Paint | StrokeTool::Smudge | StrokeTool::Laid => &self.pipelines.commit_paint,
                             StrokeTool::Erase => &self.pipelines.commit_erase,
                         });
-                        scissor(&mut pass, rect);
                         pass.set_bind_group(0, dual.as_ref().unwrap_or_else(|| self.stroke_bind()), &[]);
                         pass.set_bind_group(1, &self.uniform_bind, &[offset]);
                         pass.draw(0..3, 0..1);
@@ -15455,7 +15597,7 @@ impl Canvas {
 
     /// Copies a region of a layer aside.
     fn snapshot(&self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, id: LayerId, rect: IRect) -> Option<Snapshot> {
-        let layer = self.layers.get(&id)?;
+        let layer = self.layers.source(&id)?;
         let rect = rect.intersect(self.full());
         if rect.is_empty() {
             return None;
@@ -16524,6 +16666,35 @@ impl Canvas {
             main.settle(gpu, encoder, rects, current);
             return;
         }
+        // The background still covers the whole target. Normal source-over with
+        // zero RGBA leaves even an already painted destination unchanged. With no
+        // masks, clipping, groups or animation, these are exactly the members and
+        // arguments that composite_items would send to composite_layer, in order.
+        let full = self.full();
+        if rects == [full]
+            && playback_clear(rects, full, self.background_uniform(doc).solid).is_some()
+            && let Some(areas) = self.bounded_paint_areas(doc)
+            && areas.iter().all(|area| !area.is_empty())
+            && areas.iter().any(|area| *area != full)
+        {
+            let mut current = 0;
+            for (layer, area) in doc.layers().iter().zip(areas) {
+                self.composite_layer(
+                    gpu,
+                    doc,
+                    encoder,
+                    uniforms,
+                    &[area],
+                    layer,
+                    Look::PLAIN,
+                    CLIP_NONE,
+                    &main,
+                    &mut current,
+                );
+            }
+            main.settle(gpu, encoder, rects, current);
+            return;
+        }
         let current = self.composite_members(gpu, doc, encoder, uniforms, rects, None, &main);
         main.settle(gpu, encoder, rects, current);
     }
@@ -16772,7 +16943,7 @@ impl Canvas {
         // (a group has no texture of its own to bring back: only its layers do)
         let missing = needed
             .iter()
-            .filter(|id| !self.layers.contains_key(*id) && doc.layer(**id).is_some_and(|l| l.kind != LayerKind::Group))
+            .filter(|id| !self.layers.contains_key(id) && doc.layer(**id).is_some_and(|l| l.kind != LayerKind::Group))
             .count();
         // caches as they were need no remake, however many layers there are: what is worked on
         // is brought back below and composited around them (a remake of nothing began at each
@@ -17024,7 +17195,7 @@ impl Canvas {
     /// stamp.wgsl): its texture, untouched while a stroke is laid apart from it; a blank stand-in
     /// for a stroke onto an adjustment's mask (`pencil`) or a layer not held.
     fn before_view(&mut self, gpu: &Gpu, layer: LayerId, pencil: bool) -> wgpu::TextureView {
-        match self.layers.get(&layer).filter(|_| !pencil) {
+        match self.layers.source(&layer).filter(|_| !pencil) {
             Some(l) => l.view.clone(),
             None => self.spares(gpu).eight.view.clone(),
         }
@@ -18153,7 +18324,7 @@ impl Canvas {
         if !layer.visible || !clip_visible || opacity <= 0.0 {
             return;
         }
-        let Some(gpu_layer) = self.layers.get(&layer.id) else {
+        let Some(gpu_layer) = self.layers.source(&layer.id) else {
             self.left_out(layer.id);
             return;
         };
@@ -19283,7 +19454,7 @@ impl Canvas {
         // a parked layer's from its small picture
         let parked: HashMap<LayerId, u8> = paint
             .iter()
-            .filter(|id| !self.layers.contains_key(*id))
+            .filter(|id| !self.layers.contains_key(id))
             .filter_map(|id| {
                 let w = &self.pictures.get(id)?.whole;
                 let px = (u64::from(x) * u64::from(w.width) / u64::from(self.width.max(1))) as usize;
@@ -20384,7 +20555,7 @@ impl Canvas {
                 .pixels(self.width, self.height)
                 .ok_or_else(|| GpuError::Readback(format!("layer {id:?} parked damaged")));
         }
-        let layer = self.layers.get(&id).ok_or_else(|| GpuError::Readback(format!("no layer {id:?}")))?;
+        let layer = self.layers.source(&id).ok_or_else(|| GpuError::Readback(format!("no layer {id:?}")))?;
         read_texture(gpu, &layer.texture, self.width, self.height)
     }
 
