@@ -128,11 +128,7 @@ fn cs_deposit_run(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         // as the window keeps it, and the next stamp finds it
         word = pack4x8unorm(d.out);
-        if (d.into_grained) {
-            found.grained = unpack4x8unorm(word);
-        } else {
-            found.work = unpack4x8unorm(word);
-        }
+        found.paint = unpack4x8unorm(word);
     }
     if (!laid) {
         return;

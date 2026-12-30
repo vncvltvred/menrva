@@ -14141,7 +14141,7 @@ impl Canvas {
         crate::slow_model::went_over(&gpu.device, pixels_before, self.pixels_done());
         self.passes_sent(gpu, &mut encoder, None);
         let sending = std::time::Instant::now();
-        let sent = gpu.queue.submit([encoder.finish()]);
+        let sent = gpu.queue.submit_encoder(encoder);
         let paced = self.paced.then(|| gpu.paced_submission(sent));
         let passes = crate::work_said::passes_begun().wrapping_sub(passes_before);
         self.counting.render_sent(started, sending, passes);
@@ -17172,7 +17172,7 @@ impl Canvas {
         let mut done = std::mem::replace(encoder, fresh);
         self.passes_sent(gpu, &mut done, Some(encoder));
         self.write_uniforms(gpu, uniforms);
-        let sent = gpu.queue.submit([done.finish()]);
+        let sent = gpu.queue.submit_encoder(done);
         *uniforms = UniformData::default();
         self.window_unsent.store(false, Ordering::Relaxed);
         self.uniforms_given.store(0, Ordering::Relaxed);

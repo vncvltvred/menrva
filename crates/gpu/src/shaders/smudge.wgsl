@@ -709,12 +709,12 @@ fn paper_lets(at: vec2<f32>) -> f32 {
     return mix(soft, sharp, st.paper.w);
 }
 
-// how much wet stamp `d` lays at canvas point `p` (stamp frame point `t`): its shape and its grain
+// Reuse the shape sampled for this dab's coverage check. Its shape and grain are
 // combined by the grain's blend mode (unless the grain is laid over the stroke once), then the
 // bleed as a contrast on that (none of the faint parts, all of the strong ones, more of both the
 // harder the pressure's bleed), times the stamp's alpha
-fn wet_weight(d: Dab, p: vec2<f32>, t: vec2<f32>) -> f32 {
-    var through = mask(d, t);
+fn wet_weight(d: Dab, p: vec2<f32>, shape: f32) -> f32 {
+    var through = shape;
     if (st.grain >= 0 && st.grain_once <= 0.5) {
         through = grain_combine(through, grain_plain(d, p), d.grain_depth, st.grain_blend);
     }
@@ -744,13 +744,11 @@ struct Deposit {
     shown_set: bool,
 }
 
-// What a stamp finds at a pixel of the window, and leaves there for the next: the layer as the
-// stroke has left it, the colour the stroke mixed there (wet paint laid apart, see `as_laid`), how
-// much of the paint the pixel has taken and how much of it shows (each of those two read only
-// where the pass keeps it).
+// What a stamp finds at a pixel of the window and leaves there for the next. The whole run
+// reads and updates one colour, chosen by the pass. Wet paint laid apart keeps the stroke's
+// own colour (see `as_laid`), other passes the layer. Amount and shown are read where kept.
 struct Found {
-    work: vec4<f32>,
-    grained: vec4<f32>,
+    paint: vec4<f32>,
     amount: f32,
     shown: f32,
 }
@@ -760,10 +758,10 @@ struct Found {
 // on a GPU that doesn't keep reads within a buffer, OpenGL ES's)
 fn found_at(p: vec2<i32>) -> Found {
     var f: Found;
-    f.work = work_at(p);
-    f.grained = f.work;
     if (st.laid_apart == 2u) {
-        f.grained = grained_at(p);
+        f.paint = grained_at(p);
+    } else {
+        f.paint = work_at(p);
     }
     f.amount = 0.0;
     f.shown = 0.0;
@@ -810,7 +808,7 @@ fn deposit(d: Dab, p: vec2<i32>, found: Found) -> Deposit {
         return dep;
     }
     // (wet paint laid apart: the colour the stroke mixed there, see `as_laid`)
-    let w = select(found.work, found.grained, st.laid_apart == 2u);
+    let w = found.paint;
     var out = w;
     if (st.mode == 0u) {
         // smudging: the grain lets less of what is carried through (the stamps over a pixel build
@@ -831,7 +829,7 @@ fn deposit(d: Dab, p: vec2<i32>, found: Found) -> Deposit {
             laid = plot_at(PASS_PLOTS, d.index * st.plot * st.plot, st.plot, t);
         }
         // (as far as the paper lets it through there, as dry paint is)
-        var weight = wet_weight(d, vec2<f32>(p) + 0.5, t) * paper_lets(vec2<f32>(p) + 0.5);
+        var weight = wet_weight(d, vec2<f32>(p) + 0.5, shape) * paper_lets(vec2<f32>(p) + 0.5);
         if (st.rule == 1u) {
             // the paint shows as far as the strongest stamp over the pixel
             dep.amount = max(found.amount, weight);
@@ -1141,7 +1139,12 @@ fn wet_walk_on(walk: WetWalk, k: u32, t: vec2<f32>) -> WetWalk {
         on.out = laid * max(w.more.w, (1.0 - w.mixing.z) * here.a);
         return on;
     }
-    on.carried = mix(to_mix(layer_at(plot_point(w, t))), on.carried, w.mixing.y);
+    // The first pickup is already in the mix's space, even when the carry came from a prior pass.
+    var under = walk.under_first;
+    if (k != 0u) {
+        under = to_mix(layer_at(plot_point(w, t)));
+    }
+    on.carried = mix(under, on.carried, w.mixing.y);
     on.carried = mix(on.carried, to_mix(w.paint), w.mixing.z);
     on.out = mix(on.under_first, on.carried, w.mixing.w);
     return on;

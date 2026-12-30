@@ -574,6 +574,56 @@ impl Piece {
     }
 }
 
+/// A joined second-tip synthesis sometimes writes part of the layer twice in one
+/// resident compute pass. The layer is write-only there. Pickup and deposits use
+/// the saved paint, and the selection is fixed. Only drop whole trailing groups
+/// whose in-bounds writes the final synthesis replaces. Keep both uniforms,
+/// every paint dispatch, the original window and all tile and mark bookkeeping.
+fn leading_synthesis_groups(pieces: &[Piece]) -> Option<[u32; 2]> {
+    let [first, middle @ .., last] = pieces else { return None };
+    let synthesis = |piece: &Piece| {
+        let [(Pipe::Synthesize, 0, groups)] = piece.dispatches.as_slice() else { return None };
+        let [u] = piece.uniforms.as_slice() else { return None };
+        let [x0, y0, x1, y1] = u.bbox;
+        let rect = IRect::new(x0, y0, x1, y1);
+        (u.mode == 1
+            && u.laid_apart == 2
+            && !rect.is_empty()
+            && rect == rect.intersect(IRect::from_size(u.size[0], u.size[1]))
+            && rect == piece.writes
+            && *groups == [rect.width().div_ceil(8), rect.height().div_ceil(8)])
+        .then_some((rect, u.size, *groups))
+    };
+    let (a, size, [x, y]) = synthesis(first)?;
+    let (b, end_size, _) = synthesis(last)?;
+    if size != end_size
+        || !middle.iter().all(|p| {
+            p.dispatches.iter().all(|&(pipe, k, _)| {
+                matches!(pipe, Pipe::WetPlots | Pipe::Deposit | Pipe::DepositRun)
+                    && p.uniforms.get(k).is_some_and(|u| u.mode == 1 && u.laid_apart == 2)
+            })
+        })
+    {
+        return None;
+    }
+    let covered = a.intersect(b);
+    if covered.is_empty() {
+        return None;
+    }
+    if covered == a {
+        return Some([0, 0]);
+    }
+    if covered.y0 == a.y0 && covered.y1 == a.y1 && covered.x1 == a.x1 {
+        let keep = covered.x0.abs_diff(a.x0).div_ceil(8);
+        return (keep < x).then_some([keep, y]);
+    }
+    if covered.x0 == a.x0 && covered.x1 == a.x1 && covered.y1 == a.y1 {
+        let keep = covered.y0.abs_diff(a.y0).div_ceil(8);
+        return (keep < y).then_some([x, keep]);
+    }
+    None
+}
+
 /// Bytes a row of a window `width` pixels wide takes (rows start at multiples of [`PLACEMENT`]).
 pub(super) fn row_bytes(width: u32) -> u32 {
     (width.max(1) * 4).div_ceil(PLACEMENT) * PLACEMENT
@@ -957,8 +1007,9 @@ impl Canvas {
         // (the pixels its pieces are dispatched over, eight by eight, for the stroke's line in the
         // log: see `counted.rs`)
         let groups = pieces.iter().flat_map(|p| &p.dispatches).map(|&(_, _, [x, y])| u64::from(x) * u64::from(y));
-        let said = &mut self.counting.said;
-        said.in_place_pixels = said.in_place_pixels.saturating_add(groups.sum::<u64>().saturating_mul(64));
+        let groups = groups.sum::<u64>();
+        let previous_pixels = self.counting.said.in_place_pixels;
+        self.counting.said.in_place_pixels = previous_pixels.saturating_add(groups.saturating_mul(64));
         // without compute passes, in fragment passes (see `fragments`)
         if self.pipelines.compute.is_none() {
             return self.lay_window_in_fragments(gpu, encoder, params, pieces, reach, (brush, second));
@@ -1086,6 +1137,13 @@ impl Canvas {
             pass.set_bind_group(1, brush, &[]);
             pass
         };
+        // One binding set and one compute pass only. Never cross a carry handover,
+        // resident growth, a window copy or a submission.
+        let leading = if resident_textures && pipelines.is_some() && overs.peek().is_none() {
+            leading_synthesis_groups(pieces)
+        } else {
+            None
+        };
         let mut pass = begin(encoder);
         for (k, piece) in pieces.iter().enumerate() {
             if let Some((_, out, into)) = overs.next_if(|o| o.0 == k) {
@@ -1100,6 +1158,19 @@ impl Canvas {
                 .collect();
             for &(pipe, which, [x, y]) in &piece.dispatches {
                 let Some(&offset) = offsets.get(which) else { continue };
+                let [x, y] = if k == 0
+                    && let Some([nx, ny]) = leading
+                {
+                    let saved = u64::from(x) * u64::from(y) - u64::from(nx) * u64::from(ny);
+                    self.counting.said.in_place_pixels =
+                        previous_pixels.saturating_add((groups - saved).saturating_mul(64));
+                    if nx == 0 || ny == 0 {
+                        continue;
+                    }
+                    [nx, ny]
+                } else {
+                    [x, y]
+                };
                 pass.set_bind_group(0, &bind, &[offset, piece.listed]);
                 pass.set_pipeline(match pipe {
                     Pipe::Carry => &compute.smudge_carry,
@@ -1852,6 +1923,53 @@ impl super::Smudge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resident_synthesis_preserves_every_uncovered_group() {
+        let make = |r: IRect| Piece {
+            uniforms: vec![SmudgeUniform {
+                mode: 1,
+                laid_apart: 2,
+                size: [1000, 1100],
+                bbox: [r.x0, r.y0, r.x1, r.y1],
+                ..bytemuck::Zeroable::zeroed()
+            }],
+            dispatches: vec![(Pipe::Synthesize, 0, [r.width().div_ceil(8), r.height().div_ceil(8)])],
+            listed: 0,
+            reach: r,
+            writes: r,
+            work: true,
+            kept: false,
+            carry: 0,
+        };
+        let a = IRect::new(3, 5, 36, 29);
+        let mut wet = make(a);
+        wet.dispatches = vec![(Pipe::WetPlots, 0, [4, 4]), (Pipe::DepositRun, 0, [5, 3])];
+        wet.work = false;
+        wet.kept = true;
+        let mut windows = [make(a), wet, make(a)];
+        assert_eq!(leading_synthesis_groups(&windows), Some([0, 0]));
+        windows[2] = make(IRect::new(12, 4, 37, 29));
+        assert_eq!(leading_synthesis_groups(&windows), Some([2, 3]));
+        windows[2] = make(IRect::new(3, 13, 36, 30));
+        assert_eq!(leading_synthesis_groups(&windows), Some([5, 1]));
+        windows[2] = make(IRect::new(4, 6, 36, 29));
+        assert_eq!(leading_synthesis_groups(&windows), None);
+        windows[2] = make(IRect::new(3, 22, 36, 29));
+        assert_eq!(leading_synthesis_groups(&windows), None);
+        windows[2] = make(a);
+        windows[2].uniforms[0].size[0] += 1;
+        assert_eq!(leading_synthesis_groups(&windows), None);
+        windows[2] = make(a);
+        windows[2].dispatches[0].2 = [1, 1];
+        assert_eq!(leading_synthesis_groups(&windows), None);
+        windows[2] = make(a);
+        windows[1].uniforms[0].laid_apart = 0;
+        assert_eq!(leading_synthesis_groups(&windows), None);
+        windows[1].uniforms[0].laid_apart = 2;
+        windows[1].dispatches[0].0 = Pipe::Carry;
+        assert_eq!(leading_synthesis_groups(&windows), None);
+    }
 
     #[test]
     fn a_run_is_the_longest_that_fits_and_never_none() {

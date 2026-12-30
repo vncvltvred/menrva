@@ -352,6 +352,7 @@ pub(crate) mod disk_touch {
 
     struct Trace {
         holder: *const Holder,
+        read_only: bool,
         ordinal: usize,
         active: Option<Waits>,
         worst: Option<(Duration, Instant, &'static str, f64, usize, Waits)>,
@@ -374,11 +375,22 @@ pub(crate) mod disk_touch {
         if std::env::var("PROCRAFT_DISK_TOUCH_TRACE").as_deref() != Ok("1") {
             return None;
         }
+        arm(holder, false)
+    }
+
+    // Reuse the exact blocking stamps recorded by Shared::lock, including on a cold view read.
+    // One interface thread, one Holder, no last-holder lookup or timed-probe aggregation.
+    pub(crate) fn reads(holder: &Holder) -> Option<Scope<'_>> {
+        arm(holder, true)
+    }
+
+    fn arm(holder: &Holder, read_only: bool) -> Option<Scope<'_>> {
         TRACE.with_borrow_mut(|slot| {
             if slot.is_some() {
                 return None;
             }
-            *slot = Some(Box::new(Trace { holder, ordinal: 0, active: None, worst: None }));
+            let active = read_only.then(Waits::default);
+            *slot = Some(Box::new(Trace { holder, ordinal: 0, active, worst: None, read_only }));
             Some(Scope(holder, std::marker::PhantomData))
         })
     }
@@ -422,6 +434,15 @@ pub(crate) mod disk_touch {
         let _ = TRACE.try_with(|slot| {
             let mut slot = slot.borrow_mut();
             let Some(trace) = slot.as_mut().filter(|t| std::ptr::eq(t.holder, holder)) else { return };
+            if trace.read_only {
+                if timed.is_none()
+                    && let Some(waits) = &mut trace.active
+                    && waits.blocking.longest.as_ref().is_none_or(|w| long > w.0)
+                {
+                    waits.blocking.longest = Some((long, began, at, None));
+                }
+                return;
+            }
             let Some(waits) = &mut trace.active else { return };
             let group = match timed {
                 None => &mut waits.blocking,
@@ -442,6 +463,14 @@ pub(crate) mod disk_touch {
     }
 
     impl Scope<'_> {
+        pub(crate) fn blocking_start(&self, wait: Duration, site: &Location<'_>) -> Option<Instant> {
+            TRACE.with_borrow(|slot| {
+                let trace = slot.as_ref().filter(|t| t.read_only && std::ptr::eq(t.holder, self.0))?;
+                let (long, began, at, _) = trace.active.as_ref()?.blocking.longest.as_ref()?;
+                (*long == wait && *at == site).then_some(*began)
+            })
+        }
+
         pub(crate) fn report(self, call: Duration) {
             if let Some(trace) = TRACE.take()
                 && std::ptr::eq(trace.holder, self.0)

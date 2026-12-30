@@ -88,6 +88,8 @@ pub use scene::{
     GrainLook, Light, MOST_LIGHTS, MaterialLook, MeshView, Orbit, ProjectedCarry, SharedProjectedCarry, ShownSelection,
     StrokeCarry, SurfaceMap, material_source, material_source_proved,
 };
+#[doc(hidden)]
+pub use sent::DrawSubmits;
 pub use sent::{Queue, WaitsForNone, waits_for_none, work_sent_here};
 pub use sphere::{SphereLook, SpherePreview, preview_environment};
 pub use stale::{STALE, StaleTextures, clears_new_textures, draws_copies, starts_stale};

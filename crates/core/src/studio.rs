@@ -1408,6 +1408,10 @@ impl CanvasSession {
         let mut guard = self.held_once_lifted();
         let Some((gpu, unfit)) = guard.twin_ready(twin) else { return Redrawn::InPlace };
         if let Some((doc, epoch)) = unfit {
+            // A new ask can settle while we prepare brush pictures or wait for the pen.
+            if self.newer_ask_rested() {
+                return Redrawn::GivenUp;
+            }
             drop(guard);
             // (the old one let go before the new one is made)
             *twin = None;
@@ -1426,6 +1430,10 @@ impl CanvasSession {
                     _ => return Redrawn::Changed,
                 }
             }
+        }
+        // Also check after making a twin, before changing the brush or queuing its clear.
+        if self.newer_ask_rested() {
+            return Redrawn::GivenUp;
         }
         let (epoch, gpu, every) = {
             let st = &mut *guard;
@@ -1467,7 +1475,13 @@ impl CanvasSession {
             if st.pad_epoch != epoch || st.sphere.is_some() || st.canvas.is_none() {
                 return Redrawn::Changed;
             }
-            let Some((pointer, input)) = st.pad_strokes.as_ref().and_then(|kept| kept.get(fed)).cloned() else {
+            let next = st.pad_strokes.as_ref().and_then(|kept| kept.get(fed));
+            if next.is_some() && self.newer_ask_rested() {
+                return Redrawn::GivenUp;
+            }
+            // Keep the check after cloning too: a long input can outlast the rest.
+            // A complete picture still shows even if the next brush cannot be drawn.
+            let Some((pointer, input)) = next.cloned() else {
                 // all of them laid: the second picture is the pad's own from here on, and the one
                 // it showed its second
                 st.finish_stroke();
@@ -1521,6 +1535,11 @@ impl CanvasSession {
     ) -> bool {
         let began = std::time::Instant::now();
         loop {
+            // A newer ask can settle while the pen is down or between paced shares.
+            // Give up before sending another private share, even if it would be the last.
+            if self.newer_ask_rested() {
+                return false;
+            }
             let drawing = self.shared.stroke_open.load(std::sync::atomic::Ordering::Acquire);
             if drawing && began.elapsed() < TOUCH_WAIT_MOST {
                 std::thread::sleep(std::time::Duration::from_millis(4));
@@ -1553,12 +1572,12 @@ impl CanvasSession {
                     let _ = release.recv_timeout(std::time::Duration::from_secs(10));
                 }
             }
-            if self.newer_ask_rested() {
-                return false;
-            }
             // (the GPU still at work it was given, with nothing left to give it: looked at again soon)
             let wait = every.or_else(|| (!twin.canvas.lays_over_frames()).then_some(PAD_BUSY_LOOK));
             if let Some(wait) = wait {
+                if self.newer_ask_rested() {
+                    return false;
+                }
                 std::thread::sleep(wait);
                 let mut sync = self.shared.pad_sync.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 sync.slept += wait;
@@ -1872,8 +1891,8 @@ pub(crate) struct PadTwin {
     /// The pad's document as it was when the redraw began, for the renders that lay it.
     doc: menrva_engine::document::Document,
     pub(crate) canvas: Box<menrva_gpu::Canvas>,
-    /// What those renders draw to.
-    unseen: wgpu::Texture,
+    /// Every share draws to the same view, which keeps its private texture alive.
+    unseen: wgpu::TextureView,
     /// The pad's [`State::pad_epoch`] when it was made: one made before the pad's strokes were
     /// last replaced (or its canvas was) isn't used again.
     epoch: u64,
@@ -1884,7 +1903,7 @@ impl PadTwin {
     /// where its canvas can't be made.
     fn made(gpu: &menrva_gpu::Gpu, doc: menrva_engine::document::Document, epoch: u64) -> Option<PadTwin> {
         let (canvas, _, _) = crate::canvas_of_opened(gpu, &doc, &[], crate::Making::SHOWN, |_| None, |_, _| {}).ok()?;
-        let unseen = gpu.texture(&wgpu::TextureDescriptor {
+        let texture = gpu.texture(&wgpu::TextureDescriptor {
             label: Some("pad unseen"),
             size: wgpu::Extent3d { width: PAD_UNSEEN_SIDE, height: PAD_UNSEEN_SIDE, depth_or_array_layers: 1 },
             mip_level_count: 1,
@@ -1894,6 +1913,7 @@ impl PadTwin {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
+        let unseen = texture.create_view(&wgpu::TextureViewDescriptor::default());
         Some(PadTwin { doc, canvas, unseen, epoch })
     }
 
@@ -1914,10 +1934,9 @@ impl PadTwin {
     }
 
     fn lay_for(&mut self, gpu: &menrva_gpu::Gpu, to_screen: Affine, private: bool) -> bool {
-        let view = self.unseen.create_view(&wgpu::TextureViewDescriptor::default());
         let size = (PAD_UNSEEN_SIDE, PAD_UNSEEN_SIDE);
         let target = menrva_gpu::Target {
-            view: &view,
+            view: &self.unseen,
             format: wgpu::TextureFormat::Rgba8Unorm,
             size,
             to_screen,

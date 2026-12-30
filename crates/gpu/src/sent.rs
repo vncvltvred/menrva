@@ -236,7 +236,85 @@ struct ShareTiming {
     work: crate::WorkHere,
 }
 
+/// Render-thread diagnostics only. The same clock as the caller's frame and lock samples.
+#[doc(hidden)]
+pub struct DrawSubmit {
+    pub at: &'static Location<'static>,
+    pub guarded: bool,
+    pub begin: Instant,
+    pub end: Instant,
+    pub finish: Option<(Instant, Instant)>,
+}
+
+#[doc(hidden)]
+pub struct DrawSubmits {
+    pub thread: std::thread::ThreadId,
+    pub entries: Vec<DrawSubmit>,
+    pub dropped: usize,
+    pub invalid: bool,
+}
+
+impl DrawSubmits {
+    const LIMIT: usize = 8192;
+
+    /// Called once on a fresh thread. An already active book cannot be borrowed by another run.
+    pub fn capture(run: impl FnOnce()) -> Option<Self> {
+        let armed = flight_enabled()
+            && FLIGHT_PROBE_BOOK.with_borrow_mut(|slot| {
+                if let Some(book) = slot.as_mut() {
+                    // Discard an outer capture before any nested work can be attributed to it.
+                    book.draw = None;
+                    return false;
+                }
+                let t = std::thread::current();
+                let mut book = FlightProbeBook::new(format!("{} {:?}", t.name().unwrap_or("unnamed"), t.id()));
+                book.draw = Some(Self {
+                    thread: t.id(),
+                    entries: Vec::with_capacity(Self::LIMIT),
+                    dropped: 0,
+                    invalid: false,
+                });
+                *slot = Some(book);
+                true
+            });
+        if !armed {
+            run();
+            return None;
+        }
+        // The outer TLS borrow ends before run. The only owner is this fresh thread.
+        struct Armed;
+        impl Drop for Armed {
+            fn drop(&mut self) {
+                let _ = FLIGHT_PROBE_BOOK.try_with(|slot| {
+                    if let Some(book) = slot.borrow_mut().as_mut() {
+                        book.draw = None;
+                    }
+                });
+            }
+        }
+        let _armed = Armed;
+        run();
+        FLIGHT_PROBE_BOOK.with_borrow_mut(|slot| slot.as_mut()?.draw.take())
+    }
+
+    fn note(&mut self, at: &'static Location<'static>, guarded: bool, begin: Instant, elapsed: Duration) {
+        if self.entries.len() >= Self::LIMIT {
+            self.dropped = self.dropped.saturating_add(1);
+            return;
+        }
+        let Some(end) = begin.checked_add(elapsed) else {
+            self.invalid = true;
+            return;
+        };
+        if end <= begin || self.entries.last().is_some_and(|prev| prev.end > begin) {
+            self.invalid = true;
+        }
+        self.entries.push(DrawSubmit { at, guarded, begin, end, finish: None });
+    }
+}
+
 struct FlightProbeBook {
+    draw: Option<DrawSubmits>,
     longest_share: Option<ShareTiming>,
     thread: String,
     rows: Vec<FlightProbeRow>,
@@ -245,7 +323,7 @@ struct FlightProbeBook {
 
 impl FlightProbeBook {
     fn new(thread: String) -> Self {
-        Self { thread, rows: Vec::new(), native_sites: Vec::new(), longest_share: None }
+        Self { thread, rows: Vec::new(), native_sites: Vec::new(), longest_share: None, draw: None }
     }
 
     fn read_native_totals(&self) -> [(u64, u64); READ_NATIVE_STAGES.len()] {
@@ -611,6 +689,11 @@ impl Drop for FlightProbeSpan {
                 FlightProbeBook::new(format!("{} {:?}", thread.name().unwrap_or("unnamed"), thread.id()))
             });
             book.record(self.kind, self.guarded, elapsed, self.at, self.clear_shape);
+            if self.kind == FlightProbeKind::NativeSubmit
+                && let Some(draw) = book.draw.as_mut()
+            {
+                draw.note(self.at, self.guarded, began, elapsed);
+            }
         });
     }
 }
@@ -829,6 +912,41 @@ impl Queue {
     /// (see [`Steps::said`]).
     pub fn last_steps(&self, at: Instant) -> String {
         self.steps.said(at)
+    }
+
+    /// Diagnostic companion for a single encoder. Pair only with the sole new native event
+    /// at this exact caller, on this thread. A nested submission invalidates the observation.
+    #[doc(hidden)]
+    #[track_caller]
+    #[inline]
+    pub fn submit_encoder(&self, encoder: wgpu::CommandEncoder) -> wgpu::SubmissionIndex {
+        let before = if flight_enabled() {
+            FLIGHT_PROBE_BOOK.with_borrow(|slot| slot.as_ref()?.draw.as_ref().map(|d| d.entries.len()))
+        } else {
+            None
+        };
+        let Some(before) = before else { return self.submit([encoder.finish()]) };
+        let at = Location::caller();
+        let begin = Instant::now();
+        let command = encoder.finish();
+        let end = Instant::now();
+        let index = self.submit([command]);
+        FLIGHT_PROBE_BOOK.with_borrow_mut(|slot| {
+            let Some(draw) = slot.as_mut().and_then(|b| b.draw.as_mut()) else { return };
+            if draw.entries.len() == before + 1
+                && before.checked_sub(1).and_then(|n| draw.entries.get(n)).is_none_or(|prev| prev.end <= begin)
+                && let Some(event) = draw.entries.last_mut()
+                && event.at == at
+                && event.finish.is_none()
+                && begin < end
+                && end <= event.begin
+            {
+                event.finish = Some((begin, end));
+            } else {
+                draw.invalid = true;
+            }
+        });
+        index
     }
 
     /// [`wgpu::Queue::submit`], counted; past [`MOST_IN_FLIGHT`] submissions not known to be done,

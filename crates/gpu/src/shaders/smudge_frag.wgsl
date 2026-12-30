@@ -166,9 +166,11 @@ struct Deposited {
 @fragment
 fn fs_deposit(@builtin(position) pos: vec4<f32>) -> Deposited {
     let p = fragment_pixel(pos);
-    let d = deposit(own_dab(), p, found_for_deposit(p));
+    let prior = found_at(p);
+    let d = deposit(own_dab(), p, found_for_deposit(prior));
     var o: Deposited;
-    o.pixel = select(work_at(p), grained_at(p), d.into_grained);
+    // Where the stamp lays nothing, pass through the original texture value.
+    o.pixel = prior.paint;
     o.amount = bitcast<u32>(amount_at(p));
     o.shown = bitcast<u32>(shown_at(p));
     if (!d.laid) {
@@ -213,14 +215,10 @@ fn kept_eight(c: vec4<f32>) -> vec4<f32> {
 // which can differ by one float ULP and put a dithered channel across a byte rounding boundary.
 // Give both paths the same exact representation of the prior byte, just for the paint a
 // wet or dry in-place deposit actually reads. Other smudge and plot reads are unchanged.
-fn found_for_deposit(p: vec2<i32>) -> Found {
-    var found = found_at(p);
+fn found_for_deposit(prior: Found) -> Found {
+    var found = prior;
     if (st.mode == 1u) {
-        if (st.laid_apart == 2u) {
-            found.grained = kept_eight(found.grained);
-        } else {
-            found.work = kept_eight(found.work);
-        }
+        found.paint = kept_eight(found.paint);
     }
     return found;
 }
@@ -231,9 +229,9 @@ fn found_for_deposit(p: vec2<i32>) -> Found {
 @fragment
 fn fs_deposit_run(@builtin(position) pos: vec4<f32>) -> Deposited {
     let p = fragment_pixel(pos);
-    var found = found_for_deposit(p);
+    var found = found_for_deposit(found_at(p));
     var o: Deposited;
-    o.pixel = select(found.work, found.grained, st.laid_apart == 2u);
+    o.pixel = found.paint;
     o.amount = bitcast<u32>(amount_at(p));
     o.shown = bitcast<u32>(shown_at(p));
     for (var k = st.run.x; k < st.run.y; k++) {
@@ -254,11 +252,7 @@ fn fs_deposit_run(@builtin(position) pos: vec4<f32>) -> Deposited {
             o.shown = bitcast<u32>(d.shown);
         }
         o.pixel = to_eight(d.out);
-        if (d.into_grained) {
-            found.grained = kept_eight(d.out);
-        } else {
-            found.work = kept_eight(d.out);
-        }
+        found.paint = kept_eight(d.out);
     }
     return o;
 }

@@ -58,6 +58,7 @@ struct Recording {
 
 #[derive(Clone, Copy)]
 struct ReadWait {
+    began: Option<Instant>,
     from: Instant,
     call: Duration,
     wait: Duration,
@@ -125,6 +126,104 @@ impl HoldTrace {
                 p.bounds(draw)
             );
         }
+    }
+
+    // Run only after both producer threads have stopped. All intervals are monotonic
+    // [start, end), relative to one run's origin. Include every overlapping hold.
+    fn joined(&self, peak: ReadWait, submits: &menrva_gpu::DrawSubmits, coalesce: bool) -> Option<()> {
+        let start = peak.began?;
+        let stop = start.checked_add(peak.wait)?;
+        if start < peak.from || start >= stop || stop > peak.from.checked_add(peak.call)? {
+            return None;
+        }
+        if self.dropped != 0 || submits.dropped != 0 || submits.invalid {
+            return None;
+        }
+        let first = self.frames.first()?;
+        let origin = first.ended.checked_sub(first.span)?.min(peak.from);
+        let ns = |t: Instant| t.duration_since(origin).as_nanos();
+        let overlap = |a: Instant, b: Instant| stop.min(b).saturating_duration_since(start.max(a)).as_nanos();
+        let mut matches = Vec::new();
+        let mut previous = origin;
+        let mut next = 0;
+        let mut output = 0;
+        for (frame, row) in self.frames.iter().enumerate() {
+            let r = row.recording?;
+            let acquired = row.ended.checked_sub(row.span)?;
+            let held_end = r.held.checked_add(r.took)?;
+            let drawn_end = r.draw.checked_add(r.drawing)?;
+            if previous > acquired
+                || acquired > r.held
+                || r.held > r.draw
+                || drawn_end > held_end
+                || held_end > row.ended
+            {
+                return None;
+            }
+            previous = row.ended;
+            // A pre-frame submit may finish before acquisition. A straddling one is ambiguous.
+            while submits.entries.get(next).is_some_and(|s| s.end <= acquired) {
+                next += 1;
+            }
+            let first_call = next;
+            while let Some(s) = submits.entries.get(next).filter(|s| s.begin < row.ended) {
+                if s.begin < acquired || s.end > row.ended || s.finish.is_some_and(|(a, _)| a < acquired) {
+                    return None;
+                }
+                next += 1;
+            }
+            if (next - first_call) as u64 != row.work.submissions {
+                return None;
+            }
+            if overlap(r.held, held_end) > 0 {
+                output += next - first_call;
+                if matches.len() >= 32 || output > 256 {
+                    return None;
+                }
+                matches.push((frame, r, held_end, drawn_end, first_call..next));
+            }
+        }
+        let run = submits.thread;
+        println!(
+            "HOLD JOIN run={run:?} coalesce={coalesce} origin={origin:?} at={}:{} call_ns={}..{} \
+             wait_ns={}..{} overlapping_frames={} events={output}",
+            crate::held::place(peak.at),
+            peak.at.column(),
+            ns(peak.from),
+            ns(peak.from.checked_add(peak.call)?),
+            ns(start),
+            ns(stop),
+            matches.len()
+        );
+        let mut paired = 0usize;
+        for (frame, r, held_end, drawn_end, calls) in matches {
+            let in_draw = |a: Instant, b: Instant| overlap(a.max(r.draw), b.min(drawn_end));
+            println!(
+                "HOLD FRAME run={run:?} frame={frame} held_ns={}..{} draw_ns={}..{} wait_in_draw_ns={}",
+                ns(r.held),
+                ns(held_end),
+                ns(r.draw),
+                ns(drawn_end),
+                overlap(r.draw, drawn_end)
+            );
+            for call in calls {
+                let s = &submits.entries[call];
+                let finish = s.finish.map(|(a, b)| (ns(a), ns(b), in_draw(a, b)));
+                paired += usize::from(finish.is_some());
+                println!(
+                    "HOLD EVENT run={run:?} frame={frame} call={call} at={}:{} guarded={} \
+                     finish_start_end_draw_wait_ns={finish:?} native_ns={}..{} native_draw_wait_ns={}",
+                    crate::held::place(s.at),
+                    s.at.column(),
+                    s.guarded,
+                    ns(s.begin),
+                    ns(s.end),
+                    in_draw(s.begin, s.end)
+                );
+            }
+        }
+        println!("HOLD JOIN END run={run:?} native={output} with_finish={paired}");
+        Some(())
     }
 
     fn enabled() -> Option<Self> {
@@ -385,8 +484,15 @@ fn stroke_framed(brush: &str, diameter: f32, model: SlowModel, framing: Framing)
     let render = std::thread::Builder::new()
         .name("render".into())
         .spawn(move || {
-            crate::frame_loop::draw_loop(&shared, &mut window, || {});
-            window.trace
+            let submits = if tracing {
+                menrva_gpu::DrawSubmits::capture(|| {
+                    crate::frame_loop::draw_loop(&shared, &mut window, || {});
+                })
+            } else {
+                crate::frame_loop::draw_loop(&shared, &mut window, || {});
+                None
+            };
+            (window.trace, submits)
         })
         .unwrap();
     crate::tests::settled(&s);
@@ -402,6 +508,7 @@ fn stroke_framed(brush: &str, diameter: f32, model: SlowModel, framing: Framing)
             .name("interface".into())
             .spawn(move || {
                 let _ = longest_wait();
+                let reads = if tracing { crate::held::disk_touch::reads(&s.shared.holder) } else { None };
                 let mut call = 0.0f64;
                 let mut peak = None;
                 while drawing.load(Ordering::Relaxed) {
@@ -414,7 +521,8 @@ fn stroke_framed(brush: &str, diameter: f32, model: SlowModel, framing: Framing)
                         && let Some((wait, at)) = crate::held::longest_wait_so_far()
                         && peak.is_none_or(|p: ReadWait| wait > p.wait)
                     {
-                        peak = Some(ReadWait { from: t, call: took, wait, at });
+                        let began = reads.as_ref().and_then(|r| r.blocking_start(wait, at));
+                        peak = Some(ReadWait { from: t, call: took, wait, at, began });
                     }
                     std::thread::sleep(Duration::from_millis(8));
                 }
@@ -518,8 +626,19 @@ fn stroke_framed(brush: &str, diameter: f32, model: SlowModel, framing: Framing)
         st.stop = true;
         s.shared.wake.notify_all();
     }
-    if let Some(t) = render.join().unwrap() {
+    let (trace, submits) = render.join().unwrap();
+    if let Some(t) = trace {
         t.diagnose(began, began + Duration::from_secs_f64(laid_ms / 1e3), after.frames, peak);
+        if let (Some(peak), Some(submits)) = (peak, submits) {
+            if t.joined(peak, &submits, coalesce).is_none() {
+                println!(
+                    "HOLD JOIN incomplete coalesce={coalesce} frames_dropped={} calls_dropped={} invalid={}",
+                    t.dropped, submits.dropped, submits.invalid
+                );
+            }
+        } else {
+            println!("HOLD JOIN incomplete coalesce={coalesce} missing waiter or submit book");
+        }
         t.report(|r| r.ended >= began);
     }
     assert_eq!(gpu.errors(), 0, "GPU validation errors");
