@@ -2973,6 +2973,26 @@ mod tests {
     impl RowRaster {
         const SIZE: (u32, u32) = (1200, 700);
 
+        // These are consecutive captures. A fading Area would change even the shared
+        // panel shadow between them. Observe the real opening on the fixture's 60 Hz clock.
+        fn fully_open(ctx: &egui::Context) -> bool {
+            let start = egui::AreaState::load(ctx, egui::Id::unique("brush library"))
+                .and_then(|area| area.last_became_visible_at)
+                .expect("visible brush library area");
+            let age = ctx.input(|i| (i.time - start) as f32);
+            age >= ctx.global_style().animation_time
+        }
+
+        fn finish_opening(&mut self) {
+            let frames = (self.ctx.global_style().animation_time * 60.0).ceil() as usize;
+            for _ in 0..frames {
+                if Self::fully_open(&self.ctx) {
+                    break;
+                }
+                self.frame(false, false);
+            }
+        }
+
         fn frame(&mut self, former: bool, capture: bool) -> Option<Vec<u8>> {
             use menrva_gpu::wgpu;
             self.library.former_list_rows = former;
@@ -2988,7 +3008,10 @@ mod tests {
                 let button = Rect::from_min_size(pos2(600.0, 10.0), vec2(40.0, 40.0));
                 library.show(ui.ctx(), look, session, crate::panel::Hang::Button(button), &mut Vec::new());
             });
-            for (id, deltas) in std::mem::take(&mut output.textures_delta.set) {
+            // Own both lists before upload. A texture may be set and freed in this frame.
+            let updates = std::mem::take(&mut output.textures_delta.set);
+            let frees = std::mem::take(&mut output.textures_delta.free);
+            for (id, deltas) in updates {
                 for delta in &deltas {
                     crate::interface_pass::upload(renderer, gpu, id, delta);
                 }
@@ -2998,7 +3021,7 @@ mod tests {
                 let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [size.0, size.1], pixels_per_point: 1.0 };
                 let view = target.create_view(&Default::default());
                 let mut encoder = gpu.device.create_command_encoder(&Default::default());
-                let uploads = crate::interface_pass::record(
+                crate::interface_pass::record(
                     renderer,
                     gpu,
                     &mut encoder,
@@ -3007,16 +3030,25 @@ mod tests {
                     &jobs,
                     &screen,
                 )
-                .expect("actual native brush library interface draw");
-                gpu.queue.submit(uploads.into_iter().chain([encoder.finish()]));
-                Some(menrva_gpu::read_texture(gpu, target, size.0, size.1).expect("native brush library RGBA readback"))
+                .map(|uploads| {
+                    gpu.queue.submit(uploads.into_iter().chain([encoder.finish()]));
+                    menrva_gpu::read_texture(gpu, target, size.0, size.1)
+                })
             } else {
                 None
             };
-            for id in &output.textures_delta.free {
+            for id in &frees {
                 renderer.free_texture(id);
             }
-            screenshot
+            if !capture {
+                return None;
+            }
+            // Retire this frame's textures before reporting capture or opening failures.
+            let pixels = screenshot
+                .expect("actual native brush library interface draw")
+                .expect("native brush library RGBA readback");
+            assert!(Self::fully_open(ctx), "brush library capture during opening fade");
+            Some(pixels)
         }
 
         fn compare(&mut self, expected: &[(u32, u32)], highlighted: Option<(u32, u32)>) -> Vec<u8> {
@@ -3026,6 +3058,7 @@ mod tests {
                 self.frame(false, false);
             }
             assert!(self.library.wanted.is_empty() && self.library.drawing.is_none());
+            self.finish_opening();
             let old = self.frame(true, true).unwrap();
             let old_rects = self.library.brush_rects.clone();
             let old_sets = self.library.set_rects.clone();
@@ -3125,6 +3158,7 @@ mod tests {
             for _ in 0..2 {
                 open.frame(false, false);
             }
+            open.finish_opening();
             open.library.former_set_rows = true;
             let old = open.frame(false, true).unwrap();
             let old_work = open.library.set_row_work;
