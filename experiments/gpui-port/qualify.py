@@ -372,11 +372,59 @@ GALLERY_PAGING = "gallery_view::tests::paging_releases_ready_rows_and_reads_each
 GALLERY_FOCUS = (
     "native_focus::connected_focus_contract::gallery_header_chooser_cancel_and_back_restore_before_a_fresh_editor_owner"
 )
+# Only the two shared-button session tests require the native viewport.
+SCIENCE_STUDIO_CASES = (
+    "science_studio::evidence::tests::every_split_partitions_an_odd_or_even_extent_exactly_once",
+    "science_studio::evidence::tests::no_partial_comparison_when_one_side_is_absent",
+    "science_studio::evidence::tests::display_receipt_keeps_encoding_and_origin_through_centre_crop",
+    "science_studio::evidence::tests::atlas_context_keeps_the_exact_row_and_a_real_missing_opposite",
+    "science_studio::evidence::tests::receipt_samples_exact_550_nm_slot_order_and_excludes_binder",
+    "science_studio::evidence::tests::same_number_never_reopens_an_unrelated_inspector",
+    "science_studio::palette_tests::absent_age_book_is_distinct_from_a_retained_zero_clock",
+    "science_studio::palette_tests::palette_admission_excludes_flat_canvas_and_mismatched_routes",
+    "science_studio::palette_tests::palette_options_keep_the_reviewed_side_and_ground",
+    "science_studio::reading_tests::black_means_are_undefined_but_rounded_black_can_have_defined_contrast",
+    "science_studio::reading_tests::disconnected_samples_and_opaque_backing_keep_different_weights",
+    "science_studio::reading_tests::backing_only_requires_zero_stock_in_every_actual_pigment_slot",
+    "science_studio::session_tests::regional_press_readback_does_not_claim_a_verified_proof",
+    "science_studio::session_tests::shadow_stays_with_the_staged_row_and_original_issue",
+    "science_studio::session_tests::only_the_matching_host_can_acknowledge_a_request",
+    "science_studio::session_tests::reference_replacement_between_click_and_capture_refuses_the_old_request",
+)
+SCIENCE_VIEWPORT_CASES = (
+    "science_studio::session_tests::reference_widgets_are_shared_buttons_without_worker_requests",
+    "science_studio::session_tests::context_choices_need_a_local_staged_chip_and_never_request_samples",
+)
+SCIENCE_TARGETS = {
+    "science_panel_custody_contract": Suite(
+        True,
+        required_passes=(
+            "foreign_staged_atlas_cannot_be_published_as_active_document_source",
+            "current_profile_layer_and_brush_are_required_before_republish_or_fresh_open",
+            "stale_colour_source_invalidates_pending_region_request_without_touching_reference_or_brush",
+            "inspector_replacement_revokes_same_session_same_counter_publication_without_mock_device_loss",
+            "unshown_real_core_has_no_spectral_cell_or_material_activation_evidence",
+        ),
+        required_ignored=(
+            "prepared_spectral_source_blocks_legacy_modes_but_does_not_supply_a_captured_cell",
+        ),
+    ),
+    "science_parity_contract": Suite(True, required_passes=(
+        "numerical::exact_atlas_source_hash_and_all_raw_rows_round_trip_without_invented_chips",
+        "numerical::gamut_flags_lower_chroma_and_target_vs_display_reference_are_exact",
+        "numerical::discrete_harmony_and_distinct_layer_context_leave_atlas_and_reference_identity_unchanged",
+        "numerical::public_display_cam16_matches_independent_vectors_and_preserves_condition_semantics",
+        "numerical::published_ciede2000_pairs_and_object_measurement_condition_custody",
+        "numerical::actual_canvas_study_math_coverage_alpha_rank_and_immutable_source",
+        "numerical::unsupported_profile_invalid_numeric_roi_alpha_and_length_refuse_without_mutation",
+        "full_core_session::actual_signature_and_builtin_canvas_reference_profile_and_brush_custody",
+        "full_core_session::actual_reference_proxy_palette_reads_refuse_tampering_foreign_and_stale_identity",
+    )),
+}
 # All other integration targets, the library and the binary are always required.
 CORE_ONLY = {
     "colour_pipeline_contract", "core_adapter_contract", "document_io_contract",
-    "layer_history_contract", "material_parity_contract", "science_panel_custody_contract",
-    "science_parity_contract",
+    "layer_history_contract", "material_parity_contract", *SCIENCE_TARGETS,
 }
 # Each native target records its Unix restriction and the open-gate expectations.
 NATIVE_FIXTURES = {
@@ -415,6 +463,8 @@ def suite_plan(mode, unix, linux=False):
         (True, lib_passes, XI2_MODEL_CASES),
         (xi2_host, lib_passes, XI2_HOST_CASES),
         (xi2_host and core, lib_passes, XI2_HOST_CORE_CASES),
+        (core, lib_passes, SCIENCE_STUDIO_CASES),
+        (native, lib_passes, SCIENCE_VIEWPORT_CASES),
     ):
         (expected if enabled else lib_closed).extend(names)
     plan["src/lib.rs"] = Suite(
@@ -442,8 +492,7 @@ def suite_plan(mode, unix, linux=False):
     for name in CORE_ONLY:
         path = f"tests/{name}.rs"
         require(path in targets, f"missing adapter target {path}")
-        if not core:
-            plan[path] = GATED
+        plan[path] = SCIENCE_TARGETS.get(name, REQUIRED) if core else GATED
     for name, (unix_only, fixture) in NATIVE_FIXTURES.items():
         path = f"tests/{name}.rs"
         require(path in targets, f"missing opt-in target {path}")

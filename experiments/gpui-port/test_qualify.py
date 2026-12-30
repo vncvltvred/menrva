@@ -183,6 +183,48 @@ class ReportTests(TestCase):
                                 with self.assertRaisesRegex(ValueError, name):
                                     self.check({target: rule}, log)
 
+    def test_science_receipts_follow_adapter_and_viewport(self):
+        lib = "src/lib.rs"
+        custody = "tests/science_panel_custody_contract.rs"
+        parity = "tests/science_parity_contract.rs"
+        spectral = "prepared_spectral_source_blocks_legacy_modes_but_does_not_supply_a_captured_cell"
+        viewport = {
+            "science_studio::session_tests::reference_widgets_are_shared_buttons_without_worker_requests",
+            "science_studio::session_tests::context_choices_need_a_local_staged_chip_and_never_request_samples",
+        }
+        for mode, core, native in [
+            ("default", False, False), ("gpui-input,x11-tablet", False, False),
+            ("core-adapter", True, False), ("native-viewport", True, True),
+            ("native-viewport,gpui-input,wayland-tablet,x11-tablet", True, True),
+        ]:
+            for unix, linux in [(False, False), (True, True)]:
+                plan = qualify.suite_plan(mode, unix, linux)
+                for path, count in [(lib, 18 if native else 16), (custody, 5), (parity, 9)]:
+                    rule = plan[path]
+                    if path != lib and not core:
+                        self.assertEqual(rule, qualify.GATED)
+                        continue
+                    passes = {n for n in rule.required_passes if path != lib or n.startswith("science_studio::")}
+                    self.assertEqual(len(passes), count if core else 0)
+                    if path == lib:
+                        closed = {n for n in rule.closed_cases if n.startswith("science_studio::")}
+                        self.assertEqual(len(passes | closed), 18)
+                        self.assertEqual(passes & viewport, viewport if native else set())
+                        self.assertEqual(closed & viewport, set() if native else viewport)
+                    else:
+                        self.assertEqual(rule.required_ignored, (spectral,) if path == custody else ())
+                    rows = [n + " ... ok" for n in rule.required_passes]
+                    rows.extend(n + " ... ignored" for n in rule.required_ignored)
+                    self.check({path: rule}, suite(path, *rows))
+                    if path == lib:
+                        for name in closed:
+                            with self.subTest(mode=mode, leaked=name), self.assertRaisesRegex(ValueError, name):
+                                self.check({path: rule}, suite(path, *rows, name + " ... ok"))
+                    for name in passes | ({spectral} if path == custody else set()):
+                        changed = [r.replace(name + " ...", "unrelated ...") for r in rows]
+                        with self.subTest(mode=mode, path=path, name=name), self.assertRaisesRegex(ValueError, name):
+                            self.check({path: rule}, suite(path, *changed))
+
     def test_sibling_history_requires_an_ordinary_native_viewport_pass(self):
         name = "layers_panel::actual_sibling_move_has_one_native_history_step"
         target = "src/lib.rs"
