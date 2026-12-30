@@ -261,6 +261,12 @@ pub(crate) fn longest_wait_behind() -> String {
     BEHIND.with(|behind| behind.borrow().clone())
 }
 
+/// Observe the same record without changing which wait wins or clearing it.
+#[cfg(test)]
+pub(crate) fn longest_wait_so_far() -> Option<(Duration, &'static Location<'static>)> {
+    LONGEST.get()
+}
+
 /// This thread's longest wait on the canvas since this was last asked, and where it waited.
 #[cfg(test)]
 pub(crate) fn take_longest_wait() -> Option<(Duration, &'static Location<'static>)> {

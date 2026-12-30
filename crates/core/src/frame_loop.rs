@@ -65,6 +65,10 @@ pub(crate) trait Screen {
     /// presented, for [`Screen::behind`] (see [`InFlight`]).
     fn laid(&mut self, _load: Load) {}
 
+    /// Existing measurement windows, handed over only after the fair unlock.
+    #[cfg(test)]
+    fn recorded(&mut self, _held: Instant, _took: Duration, _draw: Instant, _drawing: Duration) {}
+
     /// Whether a frame timed to a latch that then waited for its image (see [`IMAGE_WAIT_MISSES`])
     /// missed that latch: where the window has just the images frames timed so need (the iPad's
     /// three), each one free again by the time the next is begun unless one before wasn't taken
@@ -709,6 +713,8 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
             // whoever waited on the lock meanwhile (a touch) has it next, before this thread's
             // next frame
             parking_lot::MutexGuard::unlock_fair(guard);
+            #[cfg(test)]
+            screen.recorded(held, took, draw_began, draw_took);
         }
         let drawn = Instant::now();
         // The acquired image is consumed by present, and the encoder's view is no longer
