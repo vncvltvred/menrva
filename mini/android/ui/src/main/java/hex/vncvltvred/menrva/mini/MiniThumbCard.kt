@@ -12,6 +12,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.drawOutline
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativePaint
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
@@ -66,7 +67,7 @@ fun Modifier.thumbCard(box: Dp, light: Boolean, lifted: Boolean = false): Modifi
             val h = (size.height - inset * 2).coerceAtLeast(1f)
             val outline = SmoothCornerShape(((t.Corner - t.ShadowInset) * k).coerceAtLeast(0.dp)).createOutline(Size(w, h), layoutDirection, this)
             val paint = Paint().apply { color = Color.Black.copy(alpha = if (light) t.SHADOW_ALPHA else t.SHADOW_ALPHA_DARK) }
-            paint.asFrameworkPaint().maskFilter = BlurMaskFilter(blurRadiusFor(t.ShadowSigma.toPx() * k), BlurMaskFilter.Blur.NORMAL)
+            paint.nativePaint.maskFilter = BlurMaskFilter(blurRadiusFor(t.ShadowSigma.toPx() * k), BlurMaskFilter.Blur.NORMAL)
             onDrawBehind {
                 drawIntoCanvas { c ->
                     c.save()

@@ -54,6 +54,7 @@ import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawOutline
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativePaint
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -420,7 +421,7 @@ private fun QuickCard(k: QuickColours, cx: Dp, cy: Dp, content: @Composable () -
         Modifier.drawWithCache {
             val outline = shape.createOutline(Size(size.width, size.height), layoutDirection, this)
             val paint = Paint().apply { color = Color.Black.copy(alpha = s.ShadowAlpha) }
-            paint.asFrameworkPaint().maskFilter = BlurMaskFilter(blurRadiusFor(s.ShadowSigma.toPx()), BlurMaskFilter.Blur.NORMAL)
+            paint.nativePaint.maskFilter = BlurMaskFilter(blurRadiusFor(s.ShadowSigma.toPx()), BlurMaskFilter.Blur.NORMAL)
             onDrawBehind { drawIntoCanvas { it.drawOutline(outline, paint) } }
         }
     }
