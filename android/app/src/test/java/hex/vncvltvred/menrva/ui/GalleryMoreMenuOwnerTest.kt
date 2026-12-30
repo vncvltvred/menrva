@@ -1,6 +1,7 @@
 package hex.vncvltvred.menrva.ui
 
 import android.app.Application
+import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -11,6 +12,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.testTag
@@ -25,6 +27,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import hex.vncvltvred.menrva.core.GalleryAction
 import java.io.File
+import java.time.Duration
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotSame
@@ -37,6 +40,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowSystemClock
 
 /** Controls the actual Full Gallery scrim, popover, and row dispatch across layout/route changes. */
 @RunWith(RobolectricTestRunner::class)
@@ -206,7 +210,14 @@ class GalleryMoreMenuOwnerTest {
         val old = owner.request
         compose.mainClock.autoAdvance = false
         try {
+            // MenuGrowth starts at uptime and samples the Compose frame clock. Let
+            // Robolectric catch up with the opening animation before starting the close.
+            val lead = compose.mainClock.currentTime - SystemClock.uptimeMillis()
+            if (lead > 0L) ShadowSystemClock.advanceBy(Duration.ofMillis(lead))
             compose.onNodeWithText("Import").performTouchInput { click() }
+            // The row clears its request in the up callback. Publish the write before
+            // the paused clock's first frame, while the card is still visible.
+            compose.runOnUiThread { Snapshot.sendApplyNotifications() }
             compose.mainClock.advanceTimeByFrame()
             compose.runOnIdle {
                 assertEquals(1, imports)
