@@ -734,12 +734,14 @@ impl Studio {
         }
         #[cfg(all(feature = "native-viewport", unix))]
         if status == Status::Disconnected {
-            let mut items = vec![(None, div().flex_shrink_0().text_xl().child("Start in Studio").into_any_element())];
-            for label in [
+            let title = "Start in Studio";
+            let mut items = vec![(None, div().flex_shrink_0().text_xl().child(title).into_any_element())];
+            let guidance = [
                 "New and Import create a session in a private folder you choose.",
                 "Compatible imports may omit private oil data and undo history.",
                 "Gallery is read only. Painting and saving are unavailable.",
-            ] {
+            ];
+            for label in guidance {
                 items.push((None, div().flex_shrink_0().text_sm().child(label).into_any_element()));
             }
             for action in studio_shell::launch::Action::ALL {
@@ -757,6 +759,9 @@ impl Studio {
                 self.launch_scroll.mounted(&self.focus, &roster, [self.layout_generation, self.geometry_generation]);
             return area
                 .id("studio-launch")
+                .role(Role::Group)
+                .aria_label(title)
+                .aria_description(guidance.join(" "))
                 .overflow_scroll()
                 .track_scroll(&handle)
                 .flex()
@@ -1100,13 +1105,15 @@ impl Render for Studio {
         #[cfg(all(feature = "native-viewport", unix))]
         if self.selecting.is_some() {
             self.unmount_lists();
+            let message = "Waiting for selection · choose or cancel in the dialog";
             return div()
                 .id("studio-picker")
                 .size_full()
                 .role(Role::Status)
+                .aria_label(message)
                 .bg(rgb(self.settings.theme.tokens().surface(SurfaceRole::Panel).hex()))
                 .text_color(rgb(self.settings.theme.tokens().text(TextRole::Primary).hex()))
-                .child("Waiting for selection · choose or cancel in the dialog")
+                .child(message)
                 .into_any_element();
         }
         let size = window.viewport_size();
