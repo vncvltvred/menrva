@@ -1445,7 +1445,10 @@ pub mod settings {
                     Theme::NeutralDark => 51,
                     Theme::NeutralLight => 52,
                 };
-                row(id, theme.label(), theme.label().into(), Edit::Theme(theme), Some(self.theme == theme), true);
+                let current = self.theme == theme;
+                let key = theme.label();
+                let caption = if current { format!("{key} · Current") } else { key.to_owned() };
+                row(id, key, caption, Edit::Theme(theme), Some(current), true);
             }
             for request in plan.slots() {
                 let Slot::Dock(target) = request.slot else { continue };
@@ -1493,6 +1496,27 @@ mod settings_tests {
     };
     use std::num::NonZeroU64;
     const STAMP: ResizeStamp = ResizeStamp { document: 1, layout: 2, geometry: 3 };
+
+    #[test]
+    fn settings_register_the_current_theme_under_the_same_button_identity() -> Result<(), String> {
+        let (mut model, shell, _) = Workspace::restore(None);
+        let owner = OwnerEpoch(NonZeroU64::MIN);
+        let plan = model.plan(shell, STAMP, 1200., 800.).ok_or("plan")?;
+        for active in Theme::ALL {
+            assert!(model.apply(Edit::Theme(active), &plan));
+            let rows = model.rows(owner, &plan);
+            for (theme, control) in [(Theme::NeutralDark, 51), (Theme::NeutralLight, 52)] {
+                let row = rows.iter().find(|r| r.edit == Edit::Theme(theme)).ok_or("theme")?;
+                let expected =
+                    if theme == active { format!("{} · Current", theme.label()) } else { theme.label().to_owned() };
+                assert_eq!(row.control.id, FocusId { owner, control });
+                assert_eq!(row.control.label_key, theme.label());
+                assert_eq!(row.control.label, expected);
+                assert_eq!(row.selected, Some(theme == active));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn default_chrome_has_no_file_owner_and_no_hidden_resize_controls() -> Result<(), String> {

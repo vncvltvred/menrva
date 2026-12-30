@@ -995,14 +995,9 @@ impl Studio {
             .overflow_y_scroll()
             .track_scroll(&handle);
         for row in rows {
-            let text = if row.selected == Some(true) {
-                format!("{} · Current", row.control.label)
-            } else {
-                row.control.label
-            };
             list = list.child(self.button(
                 row.control.id,
-                text,
+                row.control.label,
                 row.selected,
                 (!row.control.enabled).then_some("Dock limit reached"),
                 cx,
