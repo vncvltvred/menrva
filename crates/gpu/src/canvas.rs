@@ -19423,8 +19423,10 @@ impl Canvas {
             pass.draw(0..3, 0..1);
         }
         self.write_uniforms(gpu, &data);
-        gpu.queue.submit([encoder.finish()]);
-        PendingThumbnail { width: w, height: h, read: start_reading(gpu, &small, w, h) }
+        // Keep this render, its copy, and any readback proof in one submission.
+        // The caller can let go of the canvas without a second queue admission.
+        let read = start_reading_part_in(gpu, &small, IRect::from_size(w, h), Some(encoder), false);
+        PendingThumbnail { width: w, height: h, read }
     }
 
     /// Layer `id` of canvas `from` (on the same device) as this canvas's, its pixels moved by
@@ -25548,6 +25550,108 @@ mod tests {
             assert_eq!(actual, expected);
         }
         println!("FINE_THUMBNAIL_NATIVE_GPU_RECEIPT_EXECUTED");
+    }
+
+    /// Compare with the previous real two-submission sampler, including a padded
+    /// copy, non-square fit, nonuniform premultiplied alpha, and no enlargement.
+    #[test]
+    fn native_thumbnail_render_and_read_share_one_submission_without_changing_pixels() {
+        use super::{
+            Canvas, DisplayUniform, IRect, LAYER_FORMAT, PendingThumbnail, Readback, UniformData, render_pass,
+            sampled_bind, start_reading, texture,
+        };
+        use crate::{Gpu, wgpu};
+        use menrva_engine::document::Document;
+        let gpu = Gpu::headless().expect("native thumbnail render and read");
+        let (width, height) = (54, 120);
+        let mut doc = Document::new(width, height);
+        doc.background_visible = false;
+        let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+        let pixels: Vec<u8> = (0..height)
+            .flat_map(|y| {
+                (0..width).flat_map(move |x| {
+                    let a = ((x * 13 + y * 17) % 256) as u8;
+                    [a / 3, a / 2, a / 5, a]
+                })
+            })
+            .collect();
+        canvas.upload_layer(&gpu, doc.current(), &pixels).unwrap();
+        canvas.render(&gpu, &mut doc, None);
+        let legacy = |max_side: u32| {
+            let source = &canvas.composite_view;
+            let rect = canvas.full();
+            let side = max_side.clamp(1, 2048) as f32;
+            let (rw, rh) = (rect.width().max(1) as f32, rect.height().max(1) as f32);
+            let scale = (side / rw).min(side / rh).min(1.0);
+            let (w, h) = (((rw * scale).round() as u32).max(1), ((rh * scale).round() as u32).max(1));
+            let small = texture(&gpu, "thumbnail", w, h, LAYER_FORMAT);
+            let view = small.create_view(&wgpu::TextureViewDescriptor::default());
+            let bind = sampled_bind(&gpu.device, &canvas.pipelines.sampled_layout, source, &canvas.sampler);
+            let mut data = UniformData::default();
+            // the target size and the source pixels each target pixel covers; the source rectangle
+            let (cw, ch) = (canvas.width.max(1) as f32, canvas.height.max(1) as f32);
+            let offset = data.push(&DisplayUniform::new(
+                [w as f32, h as f32, rw / w as f32, rh / h as f32],
+                [rect.x0 as f32 / cw, rect.y0 as f32 / ch, rw / cw, rh / ch],
+                None,
+                false,
+            ));
+            let mut encoder =
+                gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("thumbnail") });
+            {
+                let mut pass =
+                    render_pass(&mut encoder, "thumbnail", &view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
+                pass.set_pipeline(&canvas.pipelines.thumb);
+                pass.set_bind_group(0, &bind, &[]);
+                pass.set_bind_group(1, &canvas.uniform_bind, &[offset]);
+                pass.draw(0..3, 0..1);
+            }
+            canvas.write_uniforms(&gpu, &data);
+            gpu.queue.submit([encoder.finish()]);
+            PendingThumbnail { width: w, height: h, read: start_reading(&gpu, &small, w, h) }
+        };
+        for (side, expected) in [(17, (8, 17)), (96, (43, 96)), (1920, (54, 120))] {
+            let before = crate::work_here();
+            let separate = legacy(side);
+            let old = crate::work_here().since(before);
+            assert!(matches!(&separate.read, Readback::Copying { mark: Some(_), .. }));
+            let separate = separate.pixels().unwrap();
+            let before = crate::work_here();
+            let together = canvas.start_composite_thumbnail_as_laid(&gpu, side);
+            let new = crate::work_here().since(before);
+            assert!(matches!(&together.read, Readback::Copying { mark: Some(_), .. }));
+            let together = together.pixels().unwrap();
+            // A GPU's fresh-texture workaround can add a clear to either arm.
+            assert_eq!(old.submissions, new.submissions + 1);
+            assert_eq!(old.passes, new.passes);
+            assert_eq!((together.width, together.height), expected);
+            assert!(together.rgba.chunks_exact(4).any(|p| p[3] > 0));
+            assert!(together.rgba.chunks_exact(4).any(|p| p[3] < 255));
+            assert_eq!(together, separate);
+        }
+        // Force an exact previously successful buffer to be reused and ensure
+        // that its old proof cannot admit bytes from a refused new producer.
+        // The device startup checks may have pooled several equal-sized
+        // readback buffers. Isolate this test's exact buffer identity.
+        gpu.let_go_of_kept_buffers();
+        let warm = canvas.start_composite_thumbnail_as_laid(&gpu, 96);
+        let previous_buffer = match &warm.read {
+            Readback::Copying { buffer, mark: Some(_), .. } => buffer.clone(),
+            _ => panic!("native warm thumbnail did not queue a proved copy"),
+        };
+        let warm = warm.pixels().unwrap();
+        gpu.refuse_work(true);
+        let refused = canvas.start_composite_thumbnail_as_laid(&gpu, 96);
+        gpu.refuse_work(false);
+        match &refused.read {
+            Readback::Copying { buffer, mark: Some(_), .. } => assert_eq!(buffer, &previous_buffer),
+            _ => panic!("native refused thumbnail did not queue a proved copy"),
+        }
+        assert!(refused.pixels().is_err());
+        let recovered = canvas.start_composite_thumbnail_as_laid(&gpu, 96).pixels().unwrap();
+        assert_eq!(recovered, warm);
+        assert_eq!(recovered, legacy(96).pixels().unwrap());
+        assert_eq!(gpu.errors(), 0);
     }
 
     /// A parked layer's whole picture reads only the rows it is painted on (with any alpha), and
