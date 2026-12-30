@@ -18,6 +18,7 @@ use crate::{
     dispatch::{AfterCancel, Progress, Refused, Reject, Request, SessionToken, Transition},
     document_worker::PaintPermit,
     layers_panel as flat, model_layers_panel as model, paint_study_worker as study,
+    platform_services::{Error as ClipboardError, clipboard_worker as clipboard},
     selection_tool_focus::worker as wand,
     selection_tool_view as selection,
 };
@@ -101,6 +102,16 @@ impl Stamp {
         Ok(())
     }
 
+    fn verify_clipboard(self, observed: Stamp, busy: &Busy) -> Result<(), ClipboardError> {
+        if self != observed || observed.phase != Phase::Active {
+            return Err(ClipboardError::Stale);
+        }
+        if busy.queued.1 != 0 || busy.local_handoff_busy() {
+            return Err(ClipboardError::Busy);
+        }
+        Ok(())
+    }
+
     fn confirmed(self, saved: Option<u64>, observed: u64) -> bool {
         saved == Some(self.edits) && self.edits == observed
     }
@@ -177,13 +188,12 @@ impl Busy {
         self.queued.0 != 0 || self.returned_actions != 0 || self.input_unsettled
     }
 
+    fn local_handoff_busy(&self) -> bool {
+        self.input_busy() || self.editor_open || !self.export_stage.is_empty() || self.canvas_error.is_some()
+    }
+
     fn check_handoff(&self, host: HostWork) -> Result<(), Error> {
-        if host != HostWork::Settled
-            || self.input_busy()
-            || self.editor_open
-            || !self.export_stage.is_empty()
-            || self.canvas_error.is_some()
-        {
+        if host != HostWork::Settled || self.local_handoff_busy() {
             return Err(Error::Busy);
         }
         Ok(())
@@ -880,6 +890,28 @@ impl DocumentSession {
         Ok(result)
     }
 
+    // Binding has checked the caller's host declaration. This checks only
+    // the serialized owner. It cannot attest a window, renderer or mask editor.
+    fn clipboard_context(&self, stamp: Stamp) -> Result<(&Live, Snapshot), ClipboardError> {
+        let live = self.get(stamp.token).map_err(|_| ClipboardError::Stale)?;
+        if live.phase != Phase::Active || stamp.phase != Phase::Active || live.sequence != stamp.sequence {
+            return Err(ClipboardError::Stale);
+        }
+        // Refuse pending work before ordinary snapshot getters can wait for core.
+        if live.owner.queued() != (0, 0)
+            || live.owner.pending_actions() != 0
+            || !live.session.touch_input_quiescent()
+            || live.owner.deadline(stamp.token).map_err(|_| ClipboardError::Stale)?.is_some()
+            || live.session.plugin_kind().is_some()
+            || !live.session.freehand_path().is_empty()
+        {
+            return Err(ClipboardError::Busy);
+        }
+        let now = self.snapshot(stamp.token).map_err(|_| ClipboardError::Stale)?;
+        stamp.verify_clipboard(now.stamp, &now.busy)?;
+        Ok((live, now))
+    }
+
     fn mounted_snapshot(
         &self,
         token: SessionToken,
@@ -1511,6 +1543,36 @@ impl DocumentSession {
         live.session.release_canvas();
         self.live = replacement;
         Ok(self.token())
+    }
+}
+
+impl clipboard::Owner for DocumentSession {
+    fn inspect_clipboard(&self, inspection: clipboard::Inspection) -> Result<clipboard::Witness, ClipboardError> {
+        let (live, now) = self.clipboard_context(inspection.stamp())?;
+        inspection.read(&live.session, &now)
+    }
+
+    fn apply_clipboard(&mut self, operator: clipboard::Operator) -> clipboard::Receipt {
+        let stamp = operator.stamp();
+        let now = match self.clipboard_context(stamp) {
+            Ok((_, now)) => now,
+            Err(error) => return operator.reject(error),
+        };
+        let Ok(live) = self.get_mut(stamp.token) else {
+            return operator.reject(ClipboardError::Stale);
+        };
+        let Ok(next) = live.next_sequence() else {
+            return operator.reject(ClipboardError::Stale);
+        };
+        // run checks the original weak identity, target and revocations.
+        // Even a failed insertion may have changed the document. Preserve
+        // the receipt so the worker can report the attempt without retry.
+        let receipt = operator.run(&live.session, &now);
+        if receipt.attempted_paste() {
+            live.layers = None;
+            live.advance_sequence(next);
+        }
+        receipt
     }
 }
 

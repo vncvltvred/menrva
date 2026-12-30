@@ -529,6 +529,81 @@ fn deselect_spends_the_review_once_and_keeps_uncertain_writes_terminal() -> Resu
 }
 
 #[test]
+fn clipboard_review_tracks_the_live_owner_through_tick_retirement_and_resume() -> Result<(), Error> {
+    let scratch = Scratch::create()?;
+    let mut doc = scratch.fixture()?;
+    let other = scratch.fixture()?;
+    let token = doc.token().ok_or(Reject::Detached)?;
+    let original = Arc::downgrade(&doc.get(token)?.session);
+    let first = doc.snapshot(token)?.stamp;
+    let mut binding = clipboard::Binding::default();
+    let mut inspect =
+        |doc: &DocumentSession, stamp, work| binding.inspect(doc, stamp, clipboard::Intent::PasteExternal, work);
+    assert!(matches!(inspect(&other, first, HostWork::Settled), Err(ClipboardError::Stale)));
+    assert!(matches!(inspect(&doc, first, HostWork::Outstanding), Err(ClipboardError::Busy)));
+    // The original live record resolves. Target admission still rejects an unshown canvas.
+    let (live, now) = doc.clipboard_context(first).map_err(|_| Error::StaleReview)?;
+    assert!(original.ptr_eq(&Arc::downgrade(&live.session)));
+    assert_eq!(now.stamp, first);
+    assert!(!now.canvas_made);
+    assert!(matches!(inspect(&doc, first, HostWork::Settled), Err(ClipboardError::Busy)));
+
+    doc.submit(token, Request::Tick(1.)).map_err(|r| r.reason)?;
+    assert!(matches!(doc.clipboard_context(first), Err(ClipboardError::Busy)));
+    assert_eq!(doc.advance(token)?, Progress::Executed);
+    let current = doc.snapshot(token)?.stamp;
+    assert_eq!(current.edits(), first.edits());
+    assert_ne!(current, first);
+    assert!(matches!(inspect(&doc, first, HostWork::Settled), Err(ClipboardError::Stale)));
+
+    doc.begin_retirement(token)?;
+    assert!(matches!(inspect(&doc, current, HostWork::Settled), Err(ClipboardError::Stale)));
+    assert_eq!(doc.advance(token)?, Progress::Executed);
+    let review = doc.finish_retirement(token)?;
+    assert!(matches!(inspect(&doc, review, HostWork::Settled), Err(ClipboardError::Stale)));
+    let resumed = doc.resume(token)?;
+    assert!(original.ptr_eq(&Arc::downgrade(&doc.get(resumed)?.session)));
+    assert!(matches!(inspect(&doc, current, HostWork::Settled), Err(ClipboardError::Stale)));
+    let fresh = doc.snapshot(resumed)?.stamp;
+    assert!(doc.clipboard_context(fresh).is_ok());
+    let close = retire(&mut doc, resumed)?;
+    assert_eq!(doc.commit(close, Leave::DiscardReviewedChanges, Next::Close, HostWork::Settled)?, None);
+    assert!(matches!(inspect(&doc, fresh, HostWork::Settled), Err(ClipboardError::Stale)));
+    Ok(())
+}
+
+#[cfg(feature = "native-viewport")]
+#[test]
+#[ignore = "requires an editable GPU and the serial qualification slot"]
+fn clipboard_review_accepts_only_the_original_mounted_document() -> Result<(), Error> {
+    let scratch = Scratch::create()?;
+    let mut doc = scratch.fixture()?;
+    let token = doc.token().ok_or(Reject::Detached)?;
+    let session = Arc::clone(&doc.get(token)?.session);
+    session.use_gpu(menrva_gpu::Gpu::headless().map_err(|_| Error::CanvasNotReady)?);
+    session.show_in(240, 180);
+    session.set_display_scale(1.);
+    session.fit_view();
+    assert!(session.canvas_thumbnail(24).is_some());
+    let before = doc.snapshot(token)?;
+    let mut binding = clipboard::Binding::default();
+    let intent = clipboard::Intent::PasteExternal;
+    // Inspection only. No window, system data, paste or publication.
+    let inspected = binding.inspect(&doc, before.stamp, intent, HostWork::Settled);
+    assert!(inspected.is_ok(), "initial inspection failed with {:?}", inspected.err());
+    binding.invalidate();
+    assert_eq!(doc.snapshot(token)?.stamp, before.stamp);
+    retire(&mut doc, token)?;
+    let resumed = doc.resume(token)?;
+    assert!(Arc::ptr_eq(&session, &doc.get(resumed)?.session));
+    assert!(matches!(binding.inspect(&doc, before.stamp, intent, HostWork::Settled), Err(ClipboardError::Stale)));
+    let fresh = doc.snapshot(resumed)?.stamp;
+    let inspected = binding.inspect(&doc, fresh, intent, HostWork::Settled);
+    assert!(inspected.is_ok(), "resumed inspection failed with {:?}", inspected.err());
+    Ok(())
+}
+
+#[test]
 fn handoff_refuses_each_independent_busy_reason() -> Result<(), Error> {
     let ready = Busy {
         queued: (0, 0),

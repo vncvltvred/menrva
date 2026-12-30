@@ -229,8 +229,8 @@ mod sealed {
     impl Session for crate::document_session::DocumentSession {}
 }
 
-/// The adapter stays unavailable until the actual DocumentSession owner
-/// implements both hooks. No shell, renderer or foreign session can implement it.
+/// Only DocumentSession can implement these hooks. Worker admission and
+/// the host's independent lifecycle checks are still required.
 pub trait Owner: sealed::Session {
     fn inspect_clipboard(&self, inspection: Inspection) -> Result<Witness, Error>;
     fn apply_clipboard(&mut self, operator: Operator) -> Receipt;
