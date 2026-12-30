@@ -24219,9 +24219,23 @@ mod tests {
     #[test]
     fn native_row_ends_keep_exact_layer_union_at_stretch_edges_with_and_without_a_soft_mask() {
         use super::{Canvas, IRect};
-        use crate::Gpu;
+        use crate::{Gpu, wgpu};
         use menrva_engine::document::Document;
-        let Ok(gpu) = Gpu::headless() else { return };
+        let require_software = std::env::var_os("PROCRAFT_REQUIRE_SOFTWARE_VULKAN").is_some();
+        let gpu = match Gpu::headless() {
+            Ok(gpu) => gpu,
+            Err(error) => {
+                assert!(!require_software, "CI software Vulkan device is unavailable: {error}");
+                eprintln!("skipped: row-end witness needs a headless GPU: {error}");
+                return;
+            }
+        };
+        if require_software {
+            let info = gpu.adapter.get_info();
+            assert_eq!(info.backend, wgpu::Backend::Vulkan, "CI requires a real Vulkan device");
+            assert_eq!(info.device_type, wgpu::DeviceType::Cpu, "CI requires the software GPU");
+            assert_eq!(gpu.errors(), 0, "fresh CI device must have no validation errors");
+        }
         let (w, h) = (1030, 8);
         let mut doc = Document::new(w, h);
         let a = doc.current();
@@ -25563,6 +25577,12 @@ mod tests {
         use crate::{Gpu, wgpu};
         use menrva_engine::document::Document;
         let gpu = Gpu::headless().expect("native thumbnail render and read");
+        if std::env::var_os("PROCRAFT_REQUIRE_SOFTWARE_VULKAN").is_some() {
+            let info = gpu.adapter.get_info();
+            assert_eq!(info.backend, wgpu::Backend::Vulkan, "CI requires a real Vulkan device");
+            assert_eq!(info.device_type, wgpu::DeviceType::Cpu, "CI requires the software GPU");
+            assert_eq!(gpu.errors(), 0, "fresh CI device must have no validation errors");
+        }
         let (width, height) = (54, 120);
         let mut doc = Document::new(width, height);
         doc.background_visible = false;

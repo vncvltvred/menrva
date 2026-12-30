@@ -9849,7 +9849,21 @@ fn traced_the_current_layer_shows_over_the_layers_above_it() {
 /// exactly as if the entire trace were drawn, without altering the saved composite.
 #[test]
 fn traced_partial_paper_frame_matches_a_full_redraw() {
-    let Some(gpu) = gpu() else { return };
+    let require_software = std::env::var_os("PROCRAFT_REQUIRE_SOFTWARE_VULKAN").is_some();
+    let gpu = match Gpu::headless() {
+        Ok(gpu) => gpu,
+        Err(error) => {
+            assert!(!require_software, "CI software Vulkan device is unavailable: {error}");
+            eprintln!("skipped: trace redraw witness needs a headless GPU: {error}");
+            return;
+        }
+    };
+    if require_software {
+        let info = gpu.adapter.get_info();
+        assert_eq!(info.backend, wgpu::Backend::Vulkan, "CI requires a real Vulkan device");
+        assert_eq!(info.device_type, wgpu::DeviceType::Cpu, "CI requires the software GPU");
+        assert_eq!(gpu.errors(), 0, "fresh CI device must have no validation errors");
+    }
     let _check = NoErrors(&gpu);
     let (side, format) = (64u32, wgpu::TextureFormat::Rgba8Unorm);
     let (target, view) = window_target(&gpu, (side, side), format);

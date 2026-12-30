@@ -660,7 +660,21 @@ fn glass_read_from_copies_shows_as_read_from_the_canvas_itself() {
 /// can reopen unchanged; when it changes, drawing makes the needed copy again.
 #[test]
 fn closing_glass_retires_only_its_copies_and_reopens_the_same_picture() {
-    let Some(gpu) = gpu() else { return };
+    let require_software = std::env::var_os("PROCRAFT_REQUIRE_SOFTWARE_VULKAN").is_some();
+    let gpu = match Gpu::headless() {
+        Ok(gpu) => gpu,
+        Err(error) => {
+            assert!(!require_software, "CI software Vulkan device is unavailable: {error}");
+            eprintln!("skipped: glass ownership witness needs a headless GPU: {error}");
+            return;
+        }
+    };
+    if require_software {
+        let info = gpu.adapter.get_info();
+        assert_eq!(info.backend, wgpu::Backend::Vulkan, "CI requires a real Vulkan device");
+        assert_eq!(info.device_type, wgpu::DeviceType::Cpu, "CI requires the software GPU");
+        assert_eq!(gpu.errors(), 0, "fresh CI device must have no validation errors");
+    }
     let _check = NoErrors(&gpu);
     let (canvas_size, size) = ((512u32, 384u32), (170u32, 143u32));
     let target = screen(&gpu, size, wgpu::TextureFormat::Rgba8Unorm);
