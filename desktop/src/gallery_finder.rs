@@ -3036,10 +3036,11 @@ mod tests {
         let ctx = Context::default();
         crate::look::install_fonts_now(&ctx);
         ctx.enable_accesskit();
+        let mut sizes = std::collections::HashMap::new();
         let mut tick = 0.;
         let mut frame = |search: &mut FinderSearch, events| {
             tick += 1. / 60.;
-            ctx.clone().run_ui(
+            let mut output = ctx.clone().run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760., 650.))),
                     events,
@@ -3047,13 +3048,34 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| search.show(ui.ctx(), root.root(), 0),
-            )
+            );
+            // The accepted badge can add glyphs to the atlas. Observe every
+            // frame, including the frame whose shapes and labels we inspect.
+            let uploads = std::mem::take(&mut output.textures_delta.set);
+            let frees = std::mem::take(&mut output.textures_delta.free);
+            assert!(output.textures_delta.is_empty());
+            for (id, updates) in uploads {
+                for update in updates {
+                    let [w, h] = update.image.size();
+                    if let Some([x, y]) = update.pos {
+                        let [width, height] = sizes[&id];
+                        assert!(x + w <= width && y + h <= height);
+                    } else {
+                        sizes.insert(id, [w, h]);
+                    }
+                }
+            }
+            for id in frees {
+                assert!(sizes.remove(&id).is_some());
+            }
+            assert!(sizes.contains_key(&egui::TextureId::default()));
+            output
         };
         for _ in 0..2 {
-            frame(&mut search, vec![]).textures_delta.clear();
+            frame(&mut search, vec![]);
         }
         assert_eq!(ctx.memory(|m| m.focused()), Some(query_id()));
-        frame(&mut search, vec![egui::Event::Text(query.into())]).textures_delta.clear();
+        frame(&mut search, vec![egui::Event::Text(query.into())]);
         let query_owner =
             Owner { generation: search.generation.unwrap(), revision: search.revision, ticket: search.ticket };
         wait(&mut search, |s| s.status == Status::Ready);
@@ -3113,9 +3135,7 @@ mod tests {
                 target_node: id.accesskit_id(),
                 data: None,
             })],
-        )
-        .textures_delta
-        .clear();
+        );
         assert_eq!(search.selected, Some(at));
         assert_eq!(ctx.memory(|m| m.focused()), Some(query_id()));
         search.verify();
@@ -3129,13 +3149,13 @@ mod tests {
             .query_filtered_with_saved_names_cancellable(query, None, None, FinderSort::GalleryOrder, || false)
             .unwrap();
         ctx.memory_mut(|m| m.request_focus(dimension_id(true)));
-        frame(&mut search, vec![egui::Event::Text(widths[1].to_string())]).textures_delta.clear();
+        frame(&mut search, vec![egui::Event::Text(widths[1].to_string())]);
         assert_eq!(search.status, Status::InvalidDimensions);
         assert!(search.saved_name_matches.is_none() && search.rows.is_empty());
         search.accept(query_owner, Answer::Rows(Ok(obsolete)));
         assert!(search.saved_name_matches.is_none() && search.rows.is_empty());
         ctx.memory_mut(|m| m.request_focus(dimension_id(false)));
-        frame(&mut search, vec![egui::Event::Text("32".into())]).textures_delta.clear();
+        frame(&mut search, vec![egui::Event::Text("32".into())]);
         wait(&mut search, |s| s.status == Status::Ready);
         assert_eq!(search.rows.len(), 1);
         assert_eq!(index.rows()[search.rows[0]].width, widths[1]);
