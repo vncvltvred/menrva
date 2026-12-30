@@ -369,20 +369,26 @@ impl QueryBuffer {
         &self.committed.text
     }
 
+    // The shell can revoke its permit while a native blur is still queued.
+    // Stop exposing the draft immediately, including its selection and mark.
+    fn live_composition(&self) -> Option<&Composition> {
+        self.composition.as_ref().filter(|_| self.permit.is_live())
+    }
+
     pub fn visible_text(&self) -> &str {
-        self.composition.as_ref().map_or(&self.committed.text, |c| &c.draft)
+        self.live_composition().map_or(&self.committed.text, |c| &c.draft)
     }
 
     pub fn selection(&self) -> Selection {
-        self.composition.as_ref().map_or(self.committed.selection, |c| c.selection)
+        self.live_composition().map_or(self.committed.selection, |c| c.selection)
     }
 
     pub fn composing(&self) -> bool {
-        self.composition.is_some()
+        self.live_composition().is_some()
     }
 
     pub fn marked_bytes(&self) -> Option<Range<usize>> {
-        self.composition.as_ref().map(|c| c.marked.clone())
+        self.live_composition().map(|c| c.marked.clone())
     }
 
     pub fn marked_utf16(&self) -> Option<Range<usize>> {
@@ -881,9 +887,21 @@ mod tests {
     fn revoked_modal_owner_cannot_edit_read_selection_or_touch_replacement_owner() {
         let permit = EditorPermit::new(OWNER);
         let mut stale = QueryBuffer::new(permit.clone(), "old");
-        assert_eq!(stale.preedit(None, "仮", None), Effect::Preview);
+        assert_eq!(stale.select_byte(1, true), Effect::Preview);
+        let selection = stale.selection();
+        assert!(selection.reversed());
+        assert_eq!(stale.preedit(None, "仮🎨", Some(1..3)), Effect::Preview);
+        assert_eq!(stale.visible_text(), "o仮🎨");
+        assert_eq!(stale.marked_utf16(), Some(1..4));
+        assert_eq!(stale.selected_utf16(), Some(2..4));
         permit.revoke();
         assert!(!stale.permit().is_live());
+        assert_eq!(stale.visible_text(), "old", "retired draft visible");
+        assert_eq!(stale.selection(), selection, "retired draft selection");
+        assert_eq!(stale.selected_utf16(), Some(1..3));
+        assert_eq!(stale.marked_bytes(), None, "retired draft marked");
+        assert!(!stale.composing(), "retired draft composing");
+        assert_eq!(stale.revision(), 0);
         assert_eq!(stale.replace(None, "late"), Effect::Rejected);
         assert_eq!(stale.preedit(None, "後", None), Effect::Rejected);
         assert_eq!(stale.select_all(), Effect::Rejected);
