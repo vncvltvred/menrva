@@ -47,6 +47,54 @@ fn dot(at: Vec2, radius: f32) -> Stamp {
 }
 
 #[test]
+fn native_stroke_name_stays_with_the_exact_undo_step() {
+    let gpu = Gpu::headless().expect("native stroke history GPU");
+    let _check = NoErrors(&gpu);
+    let mut doc = Document::new(64, 64);
+    let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+    canvas.render(&gpu, &mut doc, None);
+    let paint = |canvas: &mut Canvas, doc: &mut Document, x: f32| {
+        canvas.begin_stroke(doc.current(), style(StrokeTool::Paint, 1.0));
+        canvas.add_stamps(&[dot(Vec2::new(x, 32.0), 8.0)]);
+        canvas.end_stroke();
+        canvas.render_finished(&gpu, doc);
+        canvas.strokes_ended()
+    };
+    let first = paint(&mut canvas, &mut doc, 16.0);
+    assert!(canvas.step_of_stroke(first).is_some());
+    canvas.name_stroke_step(first + 1, "wrong");
+    assert_eq!(canvas.undo_name(), None);
+    canvas.name_stroke_step(first, "Paint stroke");
+    canvas.name_stroke_step(first, "replacement");
+    assert_eq!(canvas.undo_name().as_deref(), Some("Paint stroke"));
+    let before = canvas.undo_step();
+    canvas.begin_drawn_stroke(doc.current(), style(StrokeTool::Paint, 1.0));
+    canvas.end_stroke_within(Vec::new());
+    canvas.render_finished(&gpu, &mut doc);
+    let missed = canvas.strokes_ended();
+    assert_ne!(missed, first);
+    assert_eq!(canvas.step_of_stroke(missed), None);
+    canvas.name_stroke_step(missed, "miss");
+    assert_eq!(canvas.undo_step(), before);
+    assert_eq!(canvas.undo_name().as_deref(), Some("Paint stroke"));
+    let next = paint(&mut canvas, &mut doc, 48.0);
+    assert!(canvas.step_of_stroke(next).is_some());
+    canvas.name_stroke_step(first, "stale");
+    assert_eq!(canvas.undo_name(), None);
+    canvas.undo();
+    canvas.render_finished(&gpu, &mut doc);
+    canvas.name_stroke_step(next, "undone");
+    assert_eq!(canvas.redo_name(), None);
+    assert_eq!(canvas.undo_name().as_deref(), Some("Paint stroke"));
+    canvas.undo();
+    canvas.render_finished(&gpu, &mut doc);
+    assert_eq!(canvas.redo_name().as_deref(), Some("Paint stroke"));
+    canvas.redo();
+    canvas.render_finished(&gpu, &mut doc);
+    assert_eq!(canvas.undo_name().as_deref(), Some("Paint stroke"));
+}
+
+#[test]
 fn paint_undo_redo() {
     let Some(gpu) = gpu() else { return };
     let _check = NoErrors(&gpu);
