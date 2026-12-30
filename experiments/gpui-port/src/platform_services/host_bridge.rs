@@ -305,7 +305,7 @@ mod package {
             self.original.path()
         }
 
-        fn check(&self) -> Result<(), Error> {
+        pub(super) fn check(&self) -> Result<(), Error> {
             exact(self.selected())?;
             if !same(&self.before, &self.input.metadata().map_err(io_error)?)
                 || !same(&self.before, &self.selected().symlink_metadata().map_err(io_error)?)
@@ -403,6 +403,21 @@ impl PackageChoice {
 impl PinnedPackage {
     pub fn selected(&self) -> &std::path::Path {
         self.selection.selected()
+    }
+
+    /// Recheck the original file and chooser lease on the background task
+    /// before creating anything in the selected folder. Preparation still
+    /// verifies the source again when copying into the private session.
+    pub fn reserve_session(
+        &self,
+        current: Document,
+        folder: crate::studio_shell::launch::PendingFolder,
+    ) -> Result<(std::path::PathBuf, crate::studio_shell::developer::Paths), &'static str> {
+        const EXPIRED: &str = "Package selection expired";
+        self.lease.check(&current).map_err(|_| EXPIRED)?;
+        self.selection.check().map_err(|_| "Selected package changed or could not be verified")?;
+        self.lease.check(&current).map_err(|_| EXPIRED)?;
+        folder.reserve()
     }
 
     /// Use only the fresh private session created in the chosen folder and
@@ -892,6 +907,62 @@ mod package_tests {
         assert!(!payload.try_exists().map_err(detail)?);
         assert_eq!(fs::read_dir(&f.private).map_err(detail)?.count(), 1);
         assert_eq!(fs::read(&f.input).map_err(detail)?, b"changed after capture");
+        Ok(())
+    }
+
+    #[test]
+    fn a_stale_import_cannot_create_a_private_session_after_the_folder_prompt() -> Result<(), String> {
+        use super::{Document, PackageChoice};
+        use crate::{
+            platform_services::admission::Gate,
+            studio_shell::launch::{self, Action, PendingFolder},
+        };
+
+        #[derive(Debug)]
+        enum Case {
+            Replaced,
+            Cancelled,
+            WindowDropped,
+            DifferentEpoch,
+            Live,
+        }
+        for case in [Case::Replaced, Case::Cancelled, Case::WindowDropped, Case::DifferentEpoch, Case::Live] {
+            let f = Fixture::new()?;
+            let current = Document::Gallery(7);
+            let mut gate = Gate::default();
+            let asset = Asset::single(std::slice::from_ref(&f.input)).map_err(detail)?;
+            let lease = gate.begin(current).ok_or("busy")?.with(asset);
+            let pin = PackageChoice { current, lease }.pin().map_err(detail)?;
+            assert!(gate.owns(&pin.lease));
+            assert_eq!(pin.current, current);
+            if matches!(case, Case::Replaced) {
+                let original = f.root.join("original");
+                fs::rename(&f.input, &original).map_err(detail)?;
+                fs::copy(original, &f.input).map_err(detail)?;
+            }
+            let choice = launch::selected(Action::Open, vec![f.root.clone()], Some(pin.selected().to_owned()))?;
+            let launch::Selection::Document { fresh, .. } = choice else { return Err("missing folder".into()) };
+            let folder = PendingFolder::inspect(fresh.clone())?;
+            let observed = match case {
+                Case::DifferentEpoch => Document::Gallery(8),
+                _ => current,
+            };
+            match case {
+                Case::Cancelled => gate.cancel(),
+                Case::WindowDropped => drop(gate),
+                _ => {}
+            }
+            let result = pin.reserve_session(observed, folder);
+            if matches!(case, Case::Live) {
+                let (root, paths) = result?;
+                assert_eq!(root, fresh);
+                assert!(root.join("gallery").is_dir() && paths.locks.is_dir());
+            } else {
+                assert!(!fresh.try_exists().map_err(detail)?, "{case:?} created a session");
+                assert!(result.is_err(), "{case:?} was accepted");
+            }
+            assert_eq!(fs::read(&f.input).map_err(detail)?, b"boundary bytes only");
+        }
         Ok(())
     }
 

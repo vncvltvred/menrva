@@ -5388,13 +5388,19 @@ pub mod native {
                                 if !ui.update_in(app, |s, _, _| current(s)).unwrap_or(false) {
                                     return Err(Protocol("Session launch expired"));
                                 }
-                                let (config, fresh) =
-                                    app.background_executor()
-                                        .spawn(async move {
-                                            folder.reserve().map(|(path, paths)| (configuration(paths), path))
-                                        })
-                                        .await
-                                        .map_err(Protocol)?;
+                                let (config, fresh, pin) = app
+                                    .background_executor()
+                                    .spawn(async move {
+                                        let reserved = match &pin {
+                                            Some(source) => {
+                                                source.reserve_session(Document::Gallery(epoch.get()), folder)
+                                            }
+                                            None => folder.reserve(),
+                                        };
+                                        reserved.map(|(path, paths)| (configuration(paths), path, pin))
+                                    })
+                                    .await
+                                    .map_err(Protocol)?;
                                 ui.update_in(app, |s, _, c| {
                                     if !current(s) {
                                         return Err(Protocol("Session launch expired"));
