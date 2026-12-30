@@ -992,6 +992,8 @@ mod interpolation_tests {
                 let mut time = 0.;
                 let mut map = GradientMap::default();
                 map.edit(index, &library);
+                let warm_frames = (ctx.global_style().animation_time * 60.0).ceil() as usize + 4;
+                let mut texture_frames = Vec::new();
                 let mut frame = |map: &mut GradientMap, events: Vec<Event>| {
                     time += 1. / 60.;
                     backdrop.clear();
@@ -999,11 +1001,24 @@ mod interpolation_tests {
                         RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() },
                         |ui| map.show(ui.ctx(), &mut look, &session, &shown, &library, &colours, &mut backdrop),
                     );
-                    out.textures_delta.clear();
+                    // This fixture keeps every actual texture publication and retirement
+                    // alongside the shape/input observations, without a screen painter.
+                    texture_frames.push((
+                        std::mem::take(&mut out.textures_delta.set),
+                        std::mem::take(&mut out.textures_delta.free),
+                    ));
+                    assert!(out.textures_delta.is_empty());
                     out
                 };
-                frame(&mut map, vec![]);
+                // Area's sizing frame is invisible; its subsequent fade premultiplies
+                // painted stop colors. Let the real panel reach full opacity before
+                // sampling its exact RGB and sending the actual pointer input.
+                for _ in 0..warm_frames {
+                    frame(&mut map, vec![]);
+                }
                 let out = frame(&mut map, vec![]);
+                assert_eq!(map.editing, Some(index));
+                assert_eq!(library.list(), original);
                 let fill = display_colour(seed, mode);
                 let stop =
                     out.shapes.iter().find_map(|s| stop_point(&s.shape, s.clip_rect, fill)).expect("real editor stop");
@@ -1080,6 +1095,22 @@ mod interpolation_tests {
                 assert_eq!(session.profile(), profile.name());
                 assert_eq!(session.color(), paint_before);
                 assert_eq!(colours.hsv, paint_hsv);
+                // A real font atlas was published for the shape renderer; inspect
+                // the original payloads without replacing or clearing their deltas.
+                assert!(texture_frames.iter().any(|(uploads, _)| {
+                    uploads.get(&egui::TextureId::default()).is_some_and(|deltas| {
+                        deltas.iter().any(|delta| {
+                            let egui::ImageData::Color(image) = &delta.image;
+                            delta.is_whole() && image.pixels.first() == Some(&Color32::WHITE)
+                        })
+                    })
+                }));
+                for (uploads, _frees) in &texture_frames {
+                    for delta in uploads.values().flatten() {
+                        let egui::ImageData::Color(image) = &delta.image;
+                        assert_eq!(image.pixels.len(), image.size[0] * image.size[1]);
+                    }
+                }
             }
         }
     }
