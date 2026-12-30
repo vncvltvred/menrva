@@ -15,7 +15,12 @@ from pathlib import Path
 SOURCE_SUFFIXES = frozenset({
     "rs", "kt", "kts", "swift", "py", "sh", "c", "h", "cpp", "hpp",
     "java", "js", "jsx", "ts", "tsx", "go", "rb", "php", "cs",
-    "wgsl", "glsl", "lua", "yml", "yaml", "toml", "xml", "nix",
+    "wgsl", "glsl", "lua", "yml", "yaml", "toml", "xml", "nix", "json", "plist",
+})
+# Known tracked shell entrypoints without suffixes. Their names alone are
+# not sufficient: source_name and checkout/scanned identity still apply.
+EXTENSIONLESS_SOURCES = frozenset({
+    "android/gradlew", "packaging/linux/AppRun", "packaging/linux/procraft-launch",
 })
 SOURCE_ROOTS = (
     ".github/workflows/", "android/", "crates/", "desktop/", "ios/",
@@ -36,10 +41,24 @@ MAX_SPANS = 64
 
 def source_type(value):
     if isinstance(value, str) and len(value) <= 240:
+        if value.removeprefix("./") in EXTENSIONLESS_SOURCES:
+            return "sh"
         suffix = value.rsplit(".", 1)[-1]
         if suffix in SOURCE_SUFFIXES:
             return suffix
     return "unknown"
+
+
+def unknown_source_reason(value):
+    # Use only fixed categories. A missing span or an unrecognized path
+    # class is not evidence of any particular failing source.
+    if not isinstance(value, str):
+        return "missing or non-string path"
+    if not value:
+        return "empty path"
+    if len(value) > 240:
+        return "overlong path"
+    return "unrecognized source class"
 
 
 def source_name(value):
@@ -205,9 +224,13 @@ def partial_locations(report, errors):
                         # Use the Git inventory's identical canonical name.
                         out.append(f"{prefix}{name} lines {first}-{last}")
                         continue
-                out.append(f"{prefix}location withheld (source type {source_type(value)})")
+                kind = source_type(value)
+                reason = (f" (reason: {unknown_source_reason(value)})"
+                          if kind == "unknown" else "")
+                out.append(f"{prefix}location withheld (source type {kind}){reason}")
             else:
-                out.append(f"{prefix}location withheld (source type unknown)")
+                out.append(f"{prefix}location withheld (source type unknown)"
+                           " (reason: absent or malformed span)")
     if omitted:
         out.append(f"Semgrep partial location records omitted by limit={omitted}")
     return out
