@@ -758,6 +758,8 @@ impl<J: Send + 'static, D: Send + 'static> DocumentWorker<J, D> {
             | Command::SavePackage(stamp, ..)
             | Command::Resume(stamp)
             | Command::Commit(stamp, ..)
+            | Command::Layers(stamp, _)
+            | Command::LayerAction(stamp, ..)
             | Command::ModelLayers(stamp, _)
             | Command::ModelLayerAction(stamp, _, _) => Some(*stamp),
             Command::SetViewStudy(request, _) => Some(request.stamp),
@@ -2303,6 +2305,42 @@ mod document_tests {
         };
         assert_eq!(before.stamp, after.stamp);
         Ok(())
+    }
+
+    #[test]
+    fn replacement_refuses_old_layer_read_and_selection_before_spending_a_fresh_ticket() -> Result<(), String> {
+        use flat::{Context::Ready, RowAction};
+        let (_scratch, mut worker) = fixture()?;
+        let original = open(&mut worker)?;
+        let Ok(Event::Snapshot(before)) = call(&mut worker, Command::Snapshot)? else {
+            return Err("missing original document".into());
+        };
+        let Ok(Event::Layers { stamp, snapshot }) = call(&mut worker, Command::Layers(before.stamp, Ready))? else {
+            return Err("missing original layer view".into());
+        };
+        let row = snapshot.rows().next().ok_or("missing original layer")?.key;
+        let select = snapshot.row_request(row, RowAction::Select).map_err(|e| format!("{e:?}"))?;
+        let reviewed = review(&mut worker)?;
+        let next = Next::Replace(Start::New { width: 24, height: 18 });
+        let replace = Command::Commit(reviewed, Leave::DiscardReviewedChanges, next, HostWork::Settled);
+        let Ok(Event::Committed { next: Some(token), .. }) = call(&mut worker, replace)? else {
+            return Err("missing replacement".into());
+        };
+        assert_ne!(original, token);
+        let ticket = worker.ticket();
+        assert_eq!(ticket.generation(), Some(token));
+        assert!(matches!(
+            worker.submit(ticket, Command::Layers(stamp, Ready)),
+            Err((Refusal::Stale, Command::Layers(old, Ready))) if old == stamp
+        ));
+        assert!(matches!(
+            worker.submit(ticket, Command::LayerAction(stamp, select, Ready)),
+            Err((Refusal::Stale, Command::LayerAction(old, _, Ready))) if old == stamp
+        ));
+        assert_eq!(worker.ticket(), ticket);
+        assert_eq!(worker.pending(), 0);
+        let stamp = review(&mut worker)?;
+        close(&mut worker, stamp)
     }
 
     #[test]
