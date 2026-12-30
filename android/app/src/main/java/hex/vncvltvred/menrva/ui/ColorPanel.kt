@@ -160,8 +160,9 @@ private val HarmonyRadius = 149.dp
 
 // The hue controls are not linear in hue: the core keeps the hues measured at evenly spaced
 // points along each (the classic slider's 25, the disc's ring's 49), for drawing them
-private val SliderHues = hueStops(HueControl.SLIDER).toFloatArray()
-private val RingHues = hueStops(HueControl.RING).toFloatArray()
+// Only the pickers need these native values; looking up a colour mode label does not.
+private val SliderHues by lazy { hueStops(HueControl.SLIDER).toFloatArray() }
+private val RingHues by lazy { hueStops(HueControl.RING).toFloatArray() }
 
 private fun rgbColor(rgb: Int) = CanvasSpace.color(rgb)
 
@@ -1053,7 +1054,7 @@ private fun Disc(c: ColorPick, compact: Boolean = false, short: Boolean = false,
 }
 
 /** How much larger the disc grows pinched open: over the ring, to its outer edge. */
-private val DiscZoom = discZoom()
+private val DiscZoom by lazy { discZoom() }
 
 /** How firmly the disc springs to its size or grown as a pinch on it ends: about 0.3 s, half damped. */
 private const val DISC_SETTLE_STIFFNESS = 438.6f
