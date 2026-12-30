@@ -1179,9 +1179,12 @@ mod tests {
         let initial = lookup_notation("5R 5/4").unwrap();
         colours.munsell.study_jump(initial);
         let mut turn = 0;
+        // This real egui input fixture has no painter. Own every emitted
+        // upload/free separately from TexturesDelta before observing state.
+        let mut texture_observations = Vec::new();
         let mut frame = |colours: &mut Colours, events| {
             turn += 1;
-            ctx.run_ui(
+            let mut out = ctx.run_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(700., 1000.))),
                     time: Some(f64::from(turn) / 60.),
@@ -1197,7 +1200,11 @@ mod tests {
                         None,
                     );
                 },
-            )
+            );
+            texture_observations
+                .push((std::mem::take(&mut out.textures_delta.set), std::mem::take(&mut out.textures_delta.free)));
+            assert!(out.textures_delta.is_empty());
+            out
         };
         let key =
             |k, pressed, modifiers| Event::Key { key: k, physical_key: Some(k), pressed, repeat: false, modifiers };
@@ -1284,6 +1291,8 @@ mod tests {
         assert_eq!(colours.munsell.candidate, lookup_notation("10G 5/2"));
         assert_eq!(colours.munsell.current, Some(current));
         assert_eq!((session.color(), session.info().opacity, colours.history.colours(), palettes.list()), before);
+        assert_eq!(texture_observations.len(), turn as usize, "every frame's texture commands observed");
+        assert!(texture_observations.iter().any(|(set, _)| !set.is_empty()), "actual texture updates observed");
         eprintln!("NATIVE MUNSELL EXACT FIND COMPLETE PASTE, STICKY REFUSAL AND NONCOMMIT EXECUTED");
     }
 
