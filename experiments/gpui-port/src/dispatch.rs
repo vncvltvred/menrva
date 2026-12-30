@@ -179,6 +179,26 @@ impl FrameStamp {
     }
 }
 
+/// Identifies one actual cancellation or due tick on the retiring attachment.
+/// This sequence belongs to retirement alone. It cannot authorize a live
+/// preview, stand in for a native input frame or advance the source clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetirementStamp {
+    token: SessionToken,
+    tick: Option<NonZeroU64>,
+}
+
+impl RetirementStamp {
+    pub fn token(self) -> SessionToken {
+        self.token
+    }
+
+    /// None for the mandatory cancel, Some for each subsequent terminal tick.
+    pub fn tick(self) -> Option<NonZeroU64> {
+        self.tick
+    }
+}
+
 /// Atomic refusal: every original request remains in caller custody.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FrameRefused {
@@ -225,23 +245,29 @@ pub trait ActionSink<S: SessionPort> {
     fn handle(&mut self, session: &Arc<S>, action: &S::Action, last_in_batch: bool) -> ActionResult;
 }
 
-/// Receipt from the existing host after the WHOLE original native frame.
+/// Synchronous receipt for a whole action slice, including all host effects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FrameResult {
+pub enum BatchResult {
     Complete { handled: usize },
     Refused { at: usize },
     Uncertain { processed_prefix: usize, at: usize },
 }
 
+pub use BatchResult as FrameResult;
+pub use BatchStep as FrameStep;
+
 pub trait FrameSink<S: SessionPort> {
     /// The one original action batch is borrowed without cloning. Completion
     /// includes the actual host frame's final coalesced feedback. Refusal
     /// means no action effect. Uncertain retains original custody and faults.
-    fn handle_frame(&mut self, session: &Arc<S>, stamp: FrameStamp, actions: &[S::Action]) -> FrameResult;
+    /// Return the stamp carried by the actual receipt. A matching action
+    /// count alone cannot settle a different frame or attachment.
+    fn handle_frame(&mut self, session: &Arc<S>, stamp: FrameStamp, actions: &[S::Action])
+    -> (FrameStamp, FrameResult);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FrameStep {
+pub enum BatchStep {
     Complete { handled: usize },
     Refused { at: usize },
     Faulted { processed_prefix: Option<usize>, at: Option<usize> },
@@ -286,6 +312,9 @@ pub struct Dispatcher<S: SessionPort> {
     framed: bool,
     last_frame: Option<NonZeroU64>,
     pending_frame: Option<FrameStamp>,
+    // Set only in AwaitingQuiescence. Any remaining actions then belong
+    // exclusively to this terminal batch, even across a no-effect refusal.
+    retirement: Option<RetirementStamp>,
     faulted: bool,
 }
 
@@ -315,6 +344,7 @@ impl<S: SessionPort> Dispatcher<S> {
             framed: false,
             last_frame: None,
             pending_frame: None,
+            retirement: None,
             faulted: false,
         })
     }
@@ -504,26 +534,32 @@ impl<S: SessionPort> Dispatcher<S> {
             return Err(Reject::Stale);
         }
         let session = Arc::clone(&active.session);
-        let count = self.actions.len();
         self.faulted = true;
-        let result = sink.handle_frame(&session, stamp, self.actions.make_contiguous());
-        let step = match result {
-            FrameResult::Complete { handled } if handled == count => {
+        let receipt = sink.handle_frame(&session, stamp, self.actions.make_contiguous());
+        Ok(self.settle_batch(stamp, receipt))
+    }
+
+    fn settle_batch<T: Eq>(&mut self, expected: T, (stamp, result): (T, BatchResult)) -> BatchStep {
+        if stamp != expected {
+            return BatchStep::Faulted { processed_prefix: None, at: None };
+        }
+        let count = self.actions.len();
+        match result {
+            BatchResult::Complete { handled } if handled == count => {
                 self.actions.clear();
                 self.pending_frame = None;
                 self.faulted = false;
-                FrameStep::Complete { handled }
+                BatchStep::Complete { handled }
             }
-            FrameResult::Refused { at } if at <= count => {
+            BatchResult::Refused { at } if at <= count => {
                 self.faulted = false;
-                FrameStep::Refused { at }
+                BatchStep::Refused { at }
             }
-            FrameResult::Uncertain { processed_prefix, at } if processed_prefix <= at && at <= count => {
-                FrameStep::Faulted { processed_prefix: Some(processed_prefix), at: Some(at) }
+            BatchResult::Uncertain { processed_prefix, at } if processed_prefix <= at && at <= count => {
+                BatchStep::Faulted { processed_prefix: Some(processed_prefix), at: Some(at) }
             }
-            _ => FrameStep::Faulted { processed_prefix: None, at: None },
-        };
-        Ok(step)
+            _ => BatchStep::Faulted { processed_prefix: None, at: None },
+        }
     }
 
     /// Normal lifecycle transition: drain what was accepted first and then
@@ -581,7 +617,7 @@ impl<S: SessionPort> Dispatcher<S> {
     /// The host must not dispatch blocked actions to a different session.
     pub fn handle_one(&mut self, token: SessionToken, sink: &mut impl ActionSink<S>) -> Result<ActionStep, Reject> {
         let active = self.active(token)?;
-        if self.pending_frame.is_some() {
+        if self.pending_frame.is_some() || self.retirement.is_some() {
             return Err(Reject::Transition);
         }
         let Some(action) = self.actions.front() else { return Ok(ActionStep::Idle) };
@@ -667,7 +703,7 @@ impl<S: SessionPort> Dispatcher<S> {
         number: NonZeroU64,
     ) -> Result<Progress, Reject> {
         let active = self.active(token)?;
-        if !self.framed || !matches!(active.phase, Phase::AwaitingQuiescence(_)) {
+        if !self.framed || self.retirement.is_some() || !matches!(active.phase, Phase::AwaitingQuiescence(_)) {
             return Err(Reject::Transition);
         }
         if !now_ms.is_finite() || now_ms < 0.0 {
@@ -696,6 +732,71 @@ impl<S: SessionPort> Dispatcher<S> {
         }
     }
 
+    /// Retire framed input when no more source frames are available. After
+    /// begin_cancel, finish all admitted frames first. Each call runs at most
+    /// one real cancel or due tick using the original input clock. Once this
+    /// path runs, cancellation cannot switch back to native frames.
+    pub fn advance_retirement(&mut self, token: SessionToken, now_ms: f64) -> Result<Progress, Reject> {
+        let active = self.active(token)?;
+        if !self.framed || active.phase == Phase::Open {
+            return Err(Reject::Transition);
+        }
+        if !now_ms.is_finite() || now_ms < 0.0 {
+            return Err(Reject::Invalid);
+        }
+        if !self.actions.is_empty() {
+            return Ok(Progress::ActionsPending);
+        }
+        if !self.requests.is_empty() {
+            return Err(Reject::Busy);
+        }
+        let (after, tick) = match active.phase {
+            Phase::Open => return Err(Reject::Transition),
+            Phase::CancelPending(after) => (after, None),
+            Phase::AwaitingQuiescence(after) => {
+                match active.session.touch_deadline() {
+                    Some(due) if !due.is_finite() || due < 0.0 => return Err(Reject::Invalid),
+                    Some(due) if due <= now_ms => {}
+                    _ => return Ok(Progress::AwaitingQuiescence),
+                }
+                let next = match self.retirement.and_then(RetirementStamp::tick) {
+                    None => NonZeroU64::MIN,
+                    Some(last) => last.checked_add(1).ok_or(Reject::Exhausted)?,
+                };
+                (after, Some(next))
+            }
+        };
+        let session = Arc::clone(&active.session);
+        self.faulted = true;
+        self.retirement = Some(RetirementStamp { token, tick });
+        self.actions = if tick.is_some() { session.touch_tick(now_ms) } else { session.touch_cancel() }.into();
+        self.active.as_mut().ok_or(Reject::Detached)?.phase = Phase::AwaitingQuiescence(after);
+        self.faulted = false;
+        Ok(Progress::Executed)
+    }
+
+    pub fn pending_retirement(&self, token: SessionToken) -> Result<Option<RetirementStamp>, Reject> {
+        self.active(token)?;
+        Ok(self.retirement.filter(|_| !self.actions.is_empty()))
+    }
+
+    /// Borrow all originals from one terminal operation. Only retry a
+    /// no-effect refusal. A mismatched receipt preserves custody and faults.
+    pub fn handle_retirement(
+        &mut self,
+        stamp: RetirementStamp,
+        sink: impl FnOnce(&Arc<S>, RetirementStamp, &[S::Action]) -> (RetirementStamp, BatchResult),
+    ) -> Result<BatchStep, Reject> {
+        let active = self.active(stamp.token)?;
+        if self.retirement != Some(stamp) || self.actions.is_empty() {
+            return Err(Reject::Stale);
+        }
+        let session = Arc::clone(&active.session);
+        self.faulted = true;
+        let receipt = sink(&session, stamp, self.actions.make_contiguous());
+        Ok(self.settle_batch(stamp, receipt))
+    }
+
     /// Finish only when the native host independently verifies cancellation
     /// quiescence, all old actions are handled, and no core deadline remains.
     /// An unavailable proof blocks the switch; this is intentionally stricter
@@ -714,6 +815,7 @@ impl<S: SessionPort> Dispatcher<S> {
             AfterCancel::ResumeSameSession => {
                 let token = self.next_token()?;
                 self.framed = false;
+                self.retirement = None;
                 let active = self.active.as_mut().ok_or(Reject::Detached)?;
                 active.token = token;
                 active.phase = Phase::Open;
@@ -722,6 +824,7 @@ impl<S: SessionPort> Dispatcher<S> {
             AfterCancel::Detach => {
                 let active = self.active.take().ok_or(Reject::Detached)?;
                 self.framed = false;
+                self.retirement = None;
                 Ok(Transition::Detached(active.session))
             }
         }
@@ -973,9 +1076,14 @@ mod tests {
         result: FrameResult,
     }
     impl FrameSink<Harness> for FrameHarness {
-        fn handle_frame(&mut self, _: &Arc<Harness>, stamp: FrameStamp, actions: &[&'static str]) -> FrameResult {
+        fn handle_frame(
+            &mut self,
+            _: &Arc<Harness>,
+            stamp: FrameStamp,
+            actions: &[&'static str],
+        ) -> (FrameStamp, FrameResult) {
             self.seen.push((stamp, actions.to_vec()));
-            self.result
+            (stamp, self.result)
         }
     }
     fn number(n: u64) -> Check<NonZeroU64> {
@@ -1142,10 +1250,160 @@ mod tests {
     }
 
     #[test]
+    fn same_count_feedback_from_another_dispatcher_does_not_settle_this_frame() -> Check {
+        struct Previous(FrameStamp);
+        impl FrameSink<Harness> for Previous {
+            fn handle_frame(
+                &mut self,
+                _: &Arc<Harness>,
+                _: FrameStamp,
+                _: &[&'static str],
+            ) -> (FrameStamp, FrameResult) {
+                (self.0, FrameResult::Complete { handled: 2 })
+            }
+        }
+        let (mut other, _, foreign) = bridge()?;
+        let old = other.submit_frame(foreign, number(5)?, vec![down(1)]).map_err(detail)?;
+        let (mut d, _, token) = bridge()?;
+        let actual = d.submit_frame(token, number(5)?, vec![down(1)]).map_err(detail)?;
+        assert_eq!(d.advance_frame(actual), Ok(Progress::Executed));
+        assert_eq!(
+            d.handle_frame(actual, &mut Previous(old)),
+            Ok(FrameStep::Faulted { processed_prefix: None, at: None })
+        );
+        assert_eq!(d.pending_actions(), 2);
+        assert_eq!(d.handle_frame(actual, &mut Previous(actual)), Err(Reject::Faulted));
+        Ok(())
+    }
+
+    #[test]
+    fn framed_retirement_needs_no_later_input_number_and_keeps_each_action_batch() -> Check {
+        let (mut d, session, token) = bridge()?;
+        assert_eq!(d.advance_retirement(token, 0.), Err(Reject::Transition));
+        let frame = d.submit_frame(token, NonZeroU64::MAX, vec![down(1)]).map_err(detail)?;
+        assert_eq!(d.advance_retirement(token, 0.), Err(Reject::Transition));
+        d.begin_cancel(token, AfterCancel::ResumeSameSession).map_err(detail)?;
+        assert_eq!(d.advance_retirement(token, 0.), Err(Reject::Busy));
+        assert_eq!(d.advance_frame(frame), Ok(Progress::Executed));
+        assert_eq!(d.advance_retirement(token, 0.), Ok(Progress::ActionsPending));
+        assert_eq!(d.pending_retirement(token), Ok(None));
+        let mut sink = FrameHarness { seen: vec![], result: FrameResult::Complete { handled: 2 } };
+        assert_eq!(d.handle_frame(frame, &mut sink), Ok(FrameStep::Complete { handled: 2 }));
+        assert_eq!(d.advance_cancel_frame(token, NonZeroU64::MAX), Err(Reject::Stale));
+        assert_eq!(d.advance_retirement(token, 1.), Ok(Progress::Executed));
+        let cancel = d.pending_retirement(token).map_err(detail)?.ok_or("missing cancel")?;
+        assert_eq!((cancel.token(), cancel.tick()), (token, None));
+        assert_eq!(d.pending_frame(token), Ok(None));
+        assert_eq!(d.handle_frame(frame, &mut sink), Err(Reject::Stale));
+        let mut one = Sink(vec![], ActionResult::Applied, vec![]);
+        assert_eq!(d.handle_one(token, &mut one), Err(Reject::Transition));
+        assert_eq!(
+            d.handle_retirement(cancel, |s, stamp, actions| {
+                assert!(Arc::ptr_eq(s, &session));
+                assert_eq!(actions, ["cancel-action"]);
+                (stamp, BatchResult::Refused { at: 0 })
+            }),
+            Ok(BatchStep::Refused { at: 0 })
+        );
+        assert_eq!(d.advance_retirement(token, 10.), Ok(Progress::ActionsPending));
+        assert_eq!(d.pending_retirement(token), Ok(Some(cancel)));
+        assert!(matches!(d.finish_cancel(token), Err(Reject::Busy)));
+        assert_eq!(
+            d.handle_retirement(cancel, |_, stamp, actions| {
+                assert_eq!(actions, ["cancel-action"]);
+                (stamp, BatchResult::Complete { handled: 1 })
+            }),
+            Ok(BatchStep::Complete { handled: 1 })
+        );
+        assert_eq!(d.poll_cancel_frame(token, 10., NonZeroU64::MAX), Err(Reject::Transition));
+        assert_eq!(d.advance_retirement(token, f64::NAN), Err(Reject::Invalid));
+        assert_eq!(d.advance_retirement(token, 9.), Ok(Progress::AwaitingQuiescence));
+        assert_eq!(d.pending_retirement(token), Ok(None));
+        assert_eq!(d.advance_retirement(token, 10.), Ok(Progress::Executed));
+        let tick = d.pending_retirement(token).map_err(detail)?.ok_or("missing tick")?;
+        assert_eq!((tick.token(), tick.tick()), (token, Some(NonZeroU64::MIN)));
+        assert_eq!(d.handle_retirement(cancel, |_, _, _| panic!("stale cancel")), Err(Reject::Stale));
+        assert_eq!(
+            d.handle_retirement(tick, |_, stamp, actions| {
+                assert_eq!(actions, ["deferred"]);
+                (stamp, BatchResult::Complete { handled: 1 })
+            }),
+            Ok(BatchStep::Complete { handled: 1 })
+        );
+        assert_eq!(d.advance_retirement(token, 11.), Ok(Progress::AwaitingQuiescence));
+        assert!(matches!(d.finish_cancel(token), Err(Reject::Busy)));
+        *locked(&session.verified) = true;
+        let Transition::Resumed(next) = d.finish_cancel(token).map_err(detail)? else {
+            return Err("expected resume".into());
+        };
+        assert_eq!(d.pending_retirement(token), Err(Reject::Stale));
+        assert_eq!(d.pending_retirement(next), Ok(None));
+        assert_eq!(d.handle_one(next, &mut one), Ok(ActionStep::Idle));
+        assert_eq!(locked(&session.log).as_slice(), [("tilt", 1), ("down", 1), ("cancel-all", 0), ("tick", 0)]);
+        Ok(())
+    }
+
+    #[test]
+    fn loss_of_frames_after_a_real_cancel_only_runs_due_ticks() -> Check {
+        let (mut d, session, token) = bridge()?;
+        d.begin_cancel(token, AfterCancel::Detach).map_err(detail)?;
+        assert_eq!(d.advance_retirement(token, 1.), Err(Reject::Transition));
+        assert_eq!(d.advance_cancel_frame(token, number(8)?), Ok(Progress::Executed));
+        let cancel = d.pending_frame(token).map_err(detail)?.ok_or("missing cancel frame")?;
+        let mut sink = FrameHarness { seen: vec![], result: FrameResult::Complete { handled: 1 } };
+        assert_eq!(d.handle_frame(cancel, &mut sink), Ok(FrameStep::Complete { handled: 1 }));
+        *locked(&session.due) = Some(f64::INFINITY);
+        assert_eq!(d.advance_retirement(token, 99.), Err(Reject::Invalid));
+        for n in [1, 2] {
+            *locked(&session.due) = Some(100.);
+            assert_eq!(d.advance_retirement(token, 99.), Ok(Progress::AwaitingQuiescence));
+            assert_eq!(d.advance_retirement(token, 100.), Ok(Progress::Executed));
+            let tick = d.pending_retirement(token).map_err(detail)?.ok_or("missing retirement tick")?;
+            assert_eq!(tick.tick(), Some(number(n)?));
+            assert_eq!(
+                d.handle_retirement(tick, |_, stamp, _| (stamp, BatchResult::Complete { handled: 1 })),
+                Ok(BatchStep::Complete { handled: 1 })
+            );
+        }
+        assert_eq!(locked(&session.log).as_slice(), [("cancel-all", 0), ("tick", 0), ("tick", 0)]);
+        *locked(&session.verified) = true;
+        assert!(matches!(d.finish_cancel(token), Ok(Transition::Detached(old)) if Arc::ptr_eq(&old, &session)));
+        let next = d.attach(session).map_err(detail)?;
+        assert_eq!(d.pending_retirement(next), Ok(None));
+        assert_eq!(d.last_frame, Some(number(8)?));
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_receipt_from_a_different_batch_faults_without_replay() -> Check {
+        let (mut d, _, token) = bridge()?;
+        let _unrun = d.submit_frame(token, number(7)?, vec![down(1)]).map_err(detail)?;
+        assert_eq!(d.abort_queue(token, AfterCancel::Detach), Ok((1, 1)));
+        assert_eq!(d.advance_retirement(token, 1.), Ok(Progress::Executed));
+        let cancel = d.pending_retirement(token).map_err(detail)?.ok_or("missing cancel")?;
+        d.handle_retirement(cancel, |_, stamp, _| (stamp, BatchResult::Complete { handled: 1 })).map_err(detail)?;
+        assert_eq!(d.advance_retirement(token, 10.), Ok(Progress::Executed));
+        let tick = d.pending_retirement(token).map_err(detail)?.ok_or("missing tick")?;
+        assert_eq!(
+            d.handle_retirement(tick, |_, _, _| (cancel, BatchResult::Complete { handled: 1 })),
+            Ok(BatchStep::Faulted { processed_prefix: None, at: None })
+        );
+        assert_eq!(d.pending_actions(), 1);
+        assert_eq!(d.handle_retirement(tick, |_, _, _| panic!("replay")), Err(Reject::Faulted));
+        assert!(matches!(d.finish_cancel(token), Err(Reject::Faulted)));
+        Ok(())
+    }
+
+    #[test]
     fn frame_sink_unwind_leaves_original_action_custody_faulted() -> Check {
         struct Panics;
         impl FrameSink<Harness> for Panics {
-            fn handle_frame(&mut self, _: &Arc<Harness>, _: FrameStamp, _: &[&'static str]) -> FrameResult {
+            fn handle_frame(
+                &mut self,
+                _: &Arc<Harness>,
+                _: FrameStamp,
+                _: &[&'static str],
+            ) -> (FrameStamp, FrameResult) {
                 std::panic::resume_unwind(Box::new("test sink unwind after potential effect"));
             }
         }
