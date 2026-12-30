@@ -723,11 +723,16 @@ mod tests {
                 time: Some(time),
                 ..Default::default()
             };
-            ctx.clone().run_ui(raw, |ui| {
+            let mut output = ctx.clone().run_ui(raw, |ui| {
                 let at = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(560.0, 49.0));
                 ui.allocate_rect(at, egui::Sense::hover());
                 assert!(choice(ui, at, super::tr("Language"), options, chosen, id).is_none());
-            })
+            });
+            // Preserve the actual painter commands before comparing this headless fixture.
+            let uploads = std::mem::take(&mut output.textures_delta.set);
+            let frees = std::mem::take(&mut output.textures_delta.free);
+            assert!(output.textures_delta.is_empty());
+            (output, uploads, frees)
         };
         for (step, (system, tag, menu, height)) in [
             ("System", None, false, 720.0),
@@ -750,8 +755,8 @@ mod tests {
                 chosen.checked_sub(1).and_then(|i| owned.get(i)).map(|c| c.tag.clone())
             );
             let time = (step + 1) as f64 / 60.0;
-            let a = draw(&former, &old, old_chosen, menu, height, time);
-            let b = draw(&borrowed, &new, chosen, menu, height, time);
+            let (a, uploads_a, frees_a) = draw(&former, &old, old_chosen, menu, height, time);
+            let (b, uploads_b, frees_b) = draw(&borrowed, &new, chosen, menu, height, time);
             let jobs_a = former.tessellate(a.shapes, a.pixels_per_point);
             let jobs_b = borrowed.tessellate(b.shapes, b.pixels_per_point);
             assert!(!jobs_a.is_empty());
@@ -766,9 +771,9 @@ mod tests {
                 assert_eq!(a.indices, b.indices);
                 assert_eq!(a.vertices, b.vertices);
             }
-            assert_eq!(a.textures_delta.set.len(), b.textures_delta.set.len());
-            for (id, textures) in &a.textures_delta.set {
-                let new = b.textures_delta.set.get(id).expect("matching glyph texture owner");
+            assert_eq!(uploads_a.len(), uploads_b.len());
+            for (id, textures) in &uploads_a {
+                let new = uploads_b.get(id).expect("matching glyph texture owner");
                 assert_eq!(textures.len(), new.len());
                 for (a, b) in textures.iter().zip(new) {
                     assert_eq!((a.pos, a.options), (b.pos, b.options));
@@ -777,6 +782,7 @@ mod tests {
                     assert_eq!(a.pixels, b.pixels);
                 }
             }
+            assert_eq!(frees_a, frees_b);
         }
     }
 
