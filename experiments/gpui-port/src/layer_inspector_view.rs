@@ -490,12 +490,14 @@ fn flat_row(
         block.controls.push(fold);
     }
     if data.current {
-        block.controls.push(action(
+        let mut lock = action(
             "lock",
             if data.locked { "Unlock" } else { "Lock" },
             "Toggle layer lock",
             flat::RowAction::ToggleLock,
-        ));
+        );
+        lock.accessible.push_str(if data.locked { ", currently locked" } else { ", currently unlocked" });
+        block.controls.push(lock);
         block.controls.push(action("solo", "Solo", "Toggle solo visibility", flat::RowAction::HoldVisibility));
         if data.kind == flat::Kind::Paint {
             // The real layer menu offers Alpha Lock only for ordinary
@@ -1598,6 +1600,34 @@ mod tests {
 
     fn move_controls(block: &Block) -> impl Iterator<Item = &Control> {
         block.controls.iter().filter(|control| control.id.ends_with("-move-up") || control.id.ends_with("-move-down"))
+    }
+
+    #[test]
+    fn current_artwork_lock_button_names_the_observed_state_and_keeps_its_ticket() {
+        let source = ArtworkSpy::new();
+        source.state.lock().unwrap().rows = sibling_rows();
+        let mut inspector = flat::Inspector::new(&source).unwrap();
+        for (locked, title, label) in [
+            (false, "Lock", "Toggle layer lock: Same, currently unlocked"),
+            (true, "Unlock", "Toggle layer lock: Same, currently locked"),
+        ] {
+            source.state.lock().unwrap().rows[1].locked = locked;
+            let snap = inspector.refresh(flat::Context::Ready).unwrap();
+            let mut view = artwork_view("studio", Geometry::new(304.0), snap);
+            let mut painted = view.mounted_visual();
+            let key = format!("{}-lock", view.blocks[0].children[1].id);
+            let button = control_by(&mut view.blocks[0].children[1], &key);
+            assert_eq!(button.title, title);
+            assert_eq!(button.accessible, label);
+            assert_eq!(button.toggled, None);
+            let Some(Ticket::Artwork(request)) = button.take() else { panic!("missing original lock ticket") };
+            assert!(button.take().is_none());
+            let copy = control_by(&mut painted.blocks[0].children[1], &key);
+            assert_eq!(copy.accessible, label);
+            assert!(copy.take().is_none());
+            assert_eq!(inspector.execute(request, flat::Context::Ready), flat::Outcome::Applied);
+        }
+        assert_eq!(*source.requests.lock().unwrap(), [flat::CoreCall::Lock(1, true), flat::CoreCall::Lock(1, false)]);
     }
 
     #[test]
