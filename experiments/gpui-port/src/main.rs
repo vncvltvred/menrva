@@ -4311,6 +4311,33 @@ pub mod native {
             }
         }
 
+        // A successful Select can reaffirm the only current layer. The
+        // document sequence alone cannot establish a change or a dirty edit.
+        fn layer_feedback(outcome: flat::Outcome, old: Option<u64>, new: Option<u64>, dirty: bool) -> &'static str {
+            if outcome != flat::Outcome::Applied {
+                return "Layer change refused";
+            }
+            let changed = matches!((old, new), (Some(a), Some(b)) if a != b);
+            match (changed, dirty) {
+                (true, true) => "Active layer changed · unsaved",
+                (true, false) => "Active layer changed",
+                (false, true) => "Layer command complete · unsaved",
+                (false, false) => "Layer command complete",
+            }
+        }
+
+        #[test]
+        fn layer_feedback_needs_observed_layer_ids_and_document_dirty_state() {
+            use flat::Outcome::{Applied, Refused};
+            assert_eq!(layer_feedback(Applied, Some(1), Some(2), true), "Active layer changed · unsaved");
+            assert_eq!(layer_feedback(Applied, Some(1), Some(2), false), "Active layer changed");
+            assert_eq!(layer_feedback(Applied, Some(1), Some(1), true), "Layer command complete · unsaved");
+            for (old, new) in [(Some(1), Some(1)), (None, Some(2)), (Some(1), None), (None, None)] {
+                assert_eq!(layer_feedback(Applied, old, new, false), "Layer command complete");
+            }
+            assert_eq!(layer_feedback(Refused(flat::Disabled::Stale), Some(1), Some(2), true), "Layer change refused");
+        }
+
         impl Driver<'_> {
             async fn drive_layer(
                 &mut self,
@@ -4323,7 +4350,11 @@ pub mod native {
                     && current
                     && port.borrow().layers.dispatch_ready(&job, flat::Context::Ready).is_ok();
                 let (flight, command) = job.into_worker::<Request<Job>>();
-                let editing = matches!(&command, Work::LayerAction(..));
+                let edit_stamp = match &command {
+                    Work::LayerAction(stamp, ..) => Some(*stamp),
+                    _ => None,
+                };
+                let editing = edit_stamp.is_some();
                 let terminal = if !ready {
                     layer::Terminal::Unstarted(Refusal::Cancelled)
                 } else {
@@ -4352,14 +4383,33 @@ pub mod native {
                 };
                 let mut applied = false;
                 match receipt {
-                    layer::Receipt::Action { stamp, outcome, .. } => {
+                    layer::Receipt::Action { stamp, outcome, current_mount } => {
+                        let before = port
+                            .borrow()
+                            .observed
+                            .as_ref()
+                            .filter(|s| current_mount && Some(s.stamp) == edit_stamp)
+                            .and_then(|s| s.current_layer.as_ref().map(|row| row.0));
                         self.observe(port, token).await?;
-                        if !port.borrow().observed.as_ref().is_some_and(|s| s.stamp == stamp) {
-                            return Err(Protocol("Layer readback changed"));
-                        }
+                        let feedback = {
+                            let p = port.borrow();
+                            let s = p
+                                .observed
+                                .as_ref()
+                                .filter(|s| s.stamp == stamp)
+                                .ok_or(Protocol("Layer readback changed"))?;
+                            layer_feedback(outcome, before, s.current_layer.as_ref().map(|row| row.0), s.dirty)
+                        };
                         applied = outcome == flat::Outcome::Applied;
                         self.update(|s, _, _| {
-                            s.message = Some(if applied { "Layer updated · unsaved" } else { "Layer change refused" });
+                            if let Some(link) = &s.canvas
+                                && link.token == token
+                                && !link.retired
+                                && link.gate.may_measure()
+                                && link.host.layer_port().is_some_and(|p| Rc::ptr_eq(port, &p.0))
+                            {
+                                s.message = Some(feedback);
+                            }
                         })?;
                     }
                     layer::Receipt::NeedLayers | layer::Receipt::LayersReady | layer::Receipt::Revoked => {}
