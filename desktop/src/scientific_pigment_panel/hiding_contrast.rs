@@ -1,6 +1,8 @@
 //! Detached 98% contrast worksheet; does not apply color or material.
 use super::{EvaluatedSource, Report, receipt_number};
-use egui::{Color32, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
+#[cfg(test)]
+use egui::Rect;
+use egui::{Color32, Sense, Shape, Stroke, Ui, pos2, vec2};
 use menrva_core::{
     munsell::spectral::{Illuminant, Observer, Receipt},
     pigment_mixture::{
@@ -24,7 +26,7 @@ enum Mode {
 }
 enum Source {
     Uniform { scattering_q: u32 },
-    Current { mixture: Mixture, sources: Vec<EvaluatedSource>, light: Receipt, observer: Receipt },
+    Current { mixture: Box<Mixture>, sources: Vec<EvaluatedSource>, light: Receipt, observer: Receipt },
 }
 impl Source {
     fn current(
@@ -39,7 +41,7 @@ impl Source {
             Self::Uniform { scattering_q } => mode == Mode::Uniform && s == *scattering_q,
             Self::Current { mixture, sources, light: old_light, observer } => {
                 mode == Mode::Current
-                    && current.is_some_and(|r| &r.mixture == mixture && &r.sources == sources)
+                    && current.is_some_and(|r| &r.mixture == mixture.as_ref() && &r.sources == sources)
                     && light.is_some_and(|l| l.receipt() == old_light)
                     && obs.is_some_and(|o| o.receipt() == observer)
             }
@@ -51,38 +53,44 @@ struct Loaded {
     study: Study,
 }
 impl Loaded {
-    fn text(&self) -> String {
+    fn text(&self) -> Result<String, std::fmt::Error> {
         let mut t = String::new();
-        writeln!(&mut t,"menrva_hiding_contrast_98_model_v1\ncriterion_exact_ratio\t49/50\nscope\tmodel_milli_depth_bracket_not_measured_hiding_power_or_visibility").unwrap();
+        writeln!(
+            &mut t,
+            "menrva_hiding_contrast_98_model_v1\ncriterion_exact_ratio\t49/50\nscope\tmodel_milli_depth_bracket_not_measured_hiding_power_or_visibility"
+        )?;
         let i = self.study.input;
         match &self.source {
             Source::Uniform { scattering_q } => {
-                writeln!(&mut t,"source\tauthored_uniform_nonabsorbing_scattering_K0\nS_per_1024_virtual_inverse_length\t{scattering_q}\nreturned_quantity\tuniform_return_times_100_any_normalized_positive_weight").unwrap();
+                writeln!(
+                    &mut t,
+                    "source\tauthored_uniform_nonabsorbing_scattering_K0\nS_per_1024_virtual_inverse_length\t{scattering_q}\nreturned_quantity\tuniform_return_times_100_any_normalized_positive_weight"
+                )?;
             }
             Source::Current { mixture, sources, light, observer } => {
                 let p = mixture.protocol();
-                writeln!(&mut t,"source\tevaluated_positive_volume_mixture\nreturned_quantity\tsampled_relative_Y_Yw100\n{}\n{}\nMedium: {}\nProtocol: {}",p.origin().label(),p.units().label(),p.medium_state(),p.method_id()).unwrap();
+                writeln!(
+                    &mut t,
+                    "source\tevaluated_positive_volume_mixture\nreturned_quantity\tsampled_relative_Y_Yw100\n{}\n{}\nMedium: {}\nProtocol: {}",
+                    p.origin().label(),
+                    p.units().label(),
+                    p.medium_state(),
+                    p.method_id()
+                )?;
                 for (c, s) in mixture.components().iter().zip(sources) {
                     writeln!(
                         &mut t,
                         "Constituent: {} · volume fraction {}", // i18n: literal — canonical scientific source receipt.
                         c.pigment.name(),
                         receipt_number(c.volume_fraction)
-                    )
-                    .unwrap();
+                    )?;
                     t.push_str(&s.text());
                 }
-                writeln!(&mut t, "Light: {}\nObserver: {}", light.description(), observer.description()).unwrap();
-                writeln!(&mut t, "nm\taggregate_K\taggregate_S").unwrap();
+                writeln!(&mut t, "Light: {}\nObserver: {}", light.description(), observer.description())?;
+                writeln!(&mut t, "nm\taggregate_K\taggregate_S")?;
                 let c = mixture.coefficients();
-                for (j, nm) in mix::wavelengths().into_iter().enumerate() {
-                    writeln!(
-                        &mut t,
-                        "{nm}\t{}\t{}",
-                        receipt_number(c.absorption()[j]),
-                        receipt_number(c.scattering()[j])
-                    )
-                    .unwrap();
+                for ((nm, &k), &s) in mix::wavelengths().into_iter().zip(c.absorption()).zip(c.scattering()) {
+                    writeln!(&mut t, "{nm}\t{}\t{}", receipt_number(k), receipt_number(s))?;
                 }
             }
         }
@@ -90,36 +98,36 @@ impl Loaded {
             &mut t,
             "dark_uniform_backing_permille\t{}\nlight_uniform_backing_permille\t{}\nmax_depth_milli\t{}",
             i.dark_permille, i.light_permille, i.max_depth_milli
-        )
-        .unwrap();
+        )?;
         match self.study.reach {
             Reach::Bracket { below, first } => {
                 writeln!(
                     &mut t,
                     "outcome\tmodel_milli_depth_bracket\nnot_meeting_depth_milli\t{}\nfirst_meeting_depth_milli\t{}",
                     below.depth_milli, first.depth_milli
-                )
-                .unwrap();
+                )?;
             }
             Reach::OutsideCap { last } => {
-                writeln!(&mut t, "outcome\tnot_reached_within_model_cap\ncap_milli_depth\t{}", last.depth_milli)
-                    .unwrap();
+                writeln!(&mut t, "outcome\tnot_reached_within_model_cap\ncap_milli_depth\t{}", last.depth_milli)?;
             }
         }
-        writeln!(&mut t,"role\tdepth_milli\tdark_return_x100_or_Y\tlight_return_x100_or_Y\tcontrast_f64\texact_uniform_ratio_or_numerical_Y_predicate\tmeets_exact_49_over_50").unwrap();
+        writeln!(
+            &mut t,
+            "role\tdepth_milli\tdark_return_x100_or_Y\tlight_return_x100_or_Y\tcontrast_f64\texact_uniform_ratio_or_numerical_Y_predicate\tmeets_exact_49_over_50"
+        )?;
         match self.study.reach {
             Reach::Bracket { below, first } => {
-                Self::row(&mut t, "bracket_below", below);
-                Self::row(&mut t, "bracket_first", first);
+                Self::row(&mut t, "bracket_below", below)?;
+                Self::row(&mut t, "bracket_first", first)?;
             }
-            Reach::OutsideCap { last } => Self::row(&mut t, "cap", last),
+            Reach::OutsideCap { last } => Self::row(&mut t, "cap", last)?,
         }
         for &p in &self.study.samples {
-            Self::row(&mut t, "sample", p);
+            Self::row(&mut t, "sample", p)?;
         }
-        t
+        Ok(t)
     }
-    fn row(t: &mut String, role: &str, p: Point) {
+    fn row(t: &mut String, role: &str, p: Point) -> std::fmt::Result {
         let identity = p
             .exact
             .map_or_else(|| "exact_binary64_Y_comparison".to_owned(), |r| format!("{}/{}", r.numerator, r.denominator));
@@ -132,7 +140,6 @@ impl Loaded {
             receipt_number(p.contrast),
             p.meets
         )
-        .unwrap();
     }
 }
 
@@ -150,7 +157,7 @@ pub(super) struct HidingPanel {
     mode: Mode,
     draft: Input,
     scattering_q: u32,
-    loaded: Loaded,
+    loaded: Option<Loaded>,
     notice: Option<String>,
     #[cfg(test)]
     hits: Hits,
@@ -159,14 +166,23 @@ impl Default for HidingPanel {
     fn default() -> Self {
         let draft = Input::default();
         let s = 2048;
-        let study = lab::uniform(draft, s).expect("bounded uniform hiding control"); // i18n: literal — invariant.
+        let result = lab::uniform(draft, s).map(|study| Loaded { source: Source::Uniform { scattering_q: s }, study });
+        Self::with_initial(draft, s, result)
+    }
+}
+impl HidingPanel {
+    fn with_initial(draft: Input, s: u32, result: Result<Loaded, Error>) -> Self {
+        let (loaded, notice) = match result {
+            Ok(loaded) => (Some(loaded), None),
+            Err(error) => (None, Some(Self::error(error))),
+        };
         Self {
             enabled: false,
             mode: Mode::Uniform,
             draft,
             scattering_q: s,
-            loaded: Loaded { source: Source::Uniform { scattering_q: s }, study },
-            notice: None,
+            loaded,
+            notice,
             #[cfg(test)]
             hits: Hits::default(),
         }
@@ -191,7 +207,7 @@ impl HidingPanel {
     }
     #[cfg(test)]
     pub(super) fn fixture_study(&self) -> &Study {
-        &self.loaded.study
+        &self.loaded.as_ref().expect("admitted test study").study // i18n: literal — test diagnostic.
     }
     fn error(e: Error) -> String {
         match e {
@@ -226,7 +242,7 @@ impl HidingPanel {
                 let study = lab::spectral(self.draft, current.mixture.coefficients(), l, o).map_err(Self::error)?;
                 Ok(Loaded {
                     source: Source::Current {
-                        mixture: current.mixture.clone(),
+                        mixture: Box::new(current.mixture.clone()),
                         sources: current.sources.clone(),
                         light: l.receipt().clone(),
                         observer: o.receipt().clone(),
@@ -237,7 +253,7 @@ impl HidingPanel {
         })();
         match result {
             Ok(r) => {
-                self.loaded = r;
+                self.loaded = Some(r);
                 self.notice = None;
             }
             Err(e) => self.notice = Some(e),
@@ -315,19 +331,24 @@ impl HidingPanel {
         if let Some(msg) = &self.notice {
             ui.colored_label(
                 ui.visuals().warn_fg_color,
-                format!("{}: {msg}", tr("Evaluated hiding comparison unchanged")),
+                if self.loaded.is_some() {
+                    format!("{}: {msg}", tr("Evaluated hiding comparison unchanged"))
+                } else {
+                    msg.clone()
+                },
             );
         }
-        if self.draft != self.loaded.study.input
-            || !self.loaded.source.current(self.mode, self.scattering_q, current, light, observer)
+        let Some(loaded) = &self.loaded else { return };
+        if self.draft != loaded.study.input
+            || !loaded.source.current(self.mode, self.scattering_q, current, light, observer)
         {
             ui.small(tr("Draft or source changed. Curves, threshold and Copy retain the previously admitted inputs until Evaluate succeeds."));
         }
         ui.separator();
         ui.strong(tr("Evaluated hiding comparison (frozen)"));
-        let r = &self.loaded.study;
+        let r = &loaded.study;
         let i = r.input;
-        match &self.loaded.source {
+        match &loaded.source {
             Source::Uniform { scattering_q } => {
                 ui.monospace(format!("{} K=0 · S={scattering_q}/1024", tr("Authored uniform virtual source")));
             }
@@ -389,7 +410,12 @@ impl HidingPanel {
             self.hits.copy = Some(copy.rect);
         }
         if copy.clicked() {
-            ui.ctx().copy_text(self.loaded.text());
+            match loaded.text() {
+                Ok(text) => ui.ctx().copy_text(text),
+                Err(error) => {
+                    ui.colored_label(ui.visuals().warn_fg_color, error.to_string());
+                }
+            }
         }
         ui.small(tr("No physical drawdown, substrate roughness, gloss, illumination geometry, spread area, drying, calibration, or measurement uncertainty is represented. Equal source films and the ideal homogeneous model are assumed. No claim of compliance with a hiding-power standard or observer threshold."));
         ui.hyperlink_to(
@@ -419,8 +445,8 @@ fn diagram(ui: &mut Ui, r: &Study) {
     let x = |depth: u32| rect.left() + rect.width() * depth as f32 / r.input.max_depth_milli as f32;
     let y = |v: f64| rect.bottom() - rect.height() * v as f32;
     p.line_segment([pos2(rect.left(), y(0.98)), pos2(rect.right(), y(0.98))], Stroke::new(1., TARGET));
-    let curves: [(Color32, fn(&Point) -> f64); 3] =
-        [(DARK, |p| p.dark / 100.), (LIGHT, |p| p.light / 100.), (CONTRAST, |p| p.contrast)];
+    type Curve = (Color32, fn(&Point) -> f64);
+    let curves: [Curve; 3] = [(DARK, |p| p.dark / 100.), (LIGHT, |p| p.light / 100.), (CONTRAST, |p| p.contrast)];
     for (color, value) in curves {
         let points = r.samples.iter().map(|p| pos2(x(p.depth_milli), y(value(p)))).collect::<Vec<_>>();
         p.add(Shape::line(points, Stroke::new(2., color)));
@@ -534,7 +560,7 @@ mod tests {
         run(&mut p, &mut frame);
         let miss = copy(&mut p, &mut frame);
         assert!(miss.contains("outcome\tnot_reached_within_model_cap\n"));
-        let Reach::OutsideCap { last } = p.loaded.study.reach else {
+        let Reach::OutsideCap { last } = p.loaded.as_ref().unwrap().study.reach else {
             panic!("no crossing");
         };
         assert!((last.contrast - 0.9799649386).abs() < 1e-10 && !last.meets);
@@ -551,5 +577,33 @@ mod tests {
         run(&mut p, &mut frame);
         assert!(p.notice.is_some()); // No current mixture or verified CIE.
         assert_eq!(copy(&mut p, &mut frame), hit);
+    }
+
+    #[test]
+    fn default_failure_recovery_retention() {
+        let i = Input::default();
+        let p = HidingPanel::default();
+        let expected = Loaded { source: Source::Uniform { scattering_q: 2048 }, study: lab::uniform(i, 2048).unwrap() };
+        assert_eq!(p.loaded.as_ref().unwrap().study, expected.study);
+        assert_eq!(p.loaded.as_ref().unwrap().text().unwrap(), expected.text().unwrap());
+        assert!(p.notice.is_none());
+        let mut q = HidingPanel::with_initial(i, 2048, Err(Error::Depth));
+        assert!(q.loaded.is_none());
+        assert_eq!(q.notice, Some(HidingPanel::error(Error::Depth)));
+        q.enabled = true;
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| q.show(ui, None, None, None));
+        assert!(q.hits.evaluate.is_some() && q.hits.copy.is_none());
+        q.draft.max_depth_milli = 0;
+        q.evaluate(None, None, None);
+        assert!(q.loaded.is_none());
+        q.draft = i;
+        q.evaluate(None, None, None);
+        assert_eq!(q.loaded.as_ref().unwrap().text().unwrap(), expected.text().unwrap());
+        assert!(q.notice.is_none());
+        q.draft.dark_permille = 1000;
+        q.evaluate(None, None, None);
+        assert!(q.notice.is_some());
+        assert_eq!(q.loaded.as_ref().unwrap().text().unwrap(), expected.text().unwrap());
     }
 }

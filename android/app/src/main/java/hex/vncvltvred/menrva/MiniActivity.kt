@@ -117,6 +117,7 @@ class MiniActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if (!InterfaceSwitch.askedNow(intent, restored = false)) return
         takeIn(intent)
     }
 

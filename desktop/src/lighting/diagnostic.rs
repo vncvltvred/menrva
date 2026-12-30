@@ -36,13 +36,12 @@ fn report(ui: &mut Ui, report: &ModelEnvironmentCompass) {
     ui.small(tr(
         "Illustrative sRGB swatches use one common maximum channel. Value bars share the six-plane maximum Y.",
     ));
-    for (i, label) in
+    for ((label, rgb), y) in
         [tr("Right (+X)"), tr("Left (-X)"), tr("Up (+Y)"), tr("Down (-Y)"), tr("Toward viewer (+Z)"), tr("Away (-Z)")]
             .into_iter()
-            .enumerate()
+            .zip(report.linear_rgb)
+            .zip(report.relative_y)
     {
-        let rgb = report.linear_rgb[i];
-        let y = report.relative_y[i];
         ui.label(label);
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(24.0, 15.0), Sense::hover());

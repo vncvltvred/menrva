@@ -455,9 +455,11 @@ mod tests {
     }
     #[test]
     fn mirror_and_normal_incidence_are_exact_and_reciprocal_shape_is_not_incident_weight() {
-        let mut i = Input::default();
-        i.light = Direction { polar: 437, azimuth: 217 };
-        i.viewer = Direction { polar: 437, azimuth: 2017 };
+        let mut i = Input {
+            light: Direction { polar: 437, azimuth: 217 },
+            viewer: Direction { polar: 437, azimuth: 2017 },
+            ..Input::default()
+        };
         let c = compare(i).unwrap();
         for v in [c.current, c.quarter_turn] {
             assert_eq!(v.lobe.half_slope, [0., 0.]);

@@ -202,7 +202,7 @@ mod tests {
         assert_eq!(c.number_ratio, Some(Ratio::new(1, 27)));
         let [a, b] = c.rows;
         close(a.bands[0].cross_section_nm2, 2.501106654968679e-8);
-        close(a.bands[34].cross_section_nm2, 5.6992254912804005e-9);
+        close(a.bands[34].cross_section_nm2, 5.699225491280401e-9);
         close(b.bands[34].cross_section_nm2, 4.154735383143412e-6);
         close(a.bands[34].independent_bulk_per_m, 0.0006802949315494585);
         close(b.bands[34].independent_bulk_per_m, 0.01836796315183538);

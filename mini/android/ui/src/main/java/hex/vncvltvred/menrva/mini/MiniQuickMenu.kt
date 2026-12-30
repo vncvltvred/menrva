@@ -273,8 +273,15 @@ class DoubleTaps(private val tapMs: Long = 300L, private val betweenMs: Long = 3
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> down(e.x, e.y, e.eventTime, isFinger)
             MotionEvent.ACTION_POINTER_DOWN -> join()
-            MotionEvent.ACTION_MOVE -> move(e.x, e.y, slop)
-            MotionEvent.ACTION_UP -> return up(e.eventTime, near)
+            MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP -> {
+                if (e.flags and MotionEvent.FLAG_CANCELED != 0) {
+                    cancel()
+                    return false
+                }
+                for (i in 0 until e.historySize) move(e.getHistoricalX(i), e.getHistoricalY(i), slop)
+                move(e.x, e.y, slop)
+                if (e.actionMasked == MotionEvent.ACTION_UP) return up(e.eventTime, near)
+            }
             MotionEvent.ACTION_CANCEL -> cancel()
         }
         return false

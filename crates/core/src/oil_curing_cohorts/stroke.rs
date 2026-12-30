@@ -204,7 +204,7 @@ impl Brush {
                 weighted += b * u64::from(v);
             }
         }
-        Ok(if binder == 0 { None } else { Some((weighted / binder) as u16) })
+        Ok(weighted.checked_div(binder).map(|q| q as u16))
     }
     fn offers(&self) -> Vec<u64> {
         self.lots.iter().zip(&self.workability).map(|(a, q)| target(u64::from(lot_volume(*a)), u64::from(*q))).collect()
@@ -421,9 +421,11 @@ fn biggest_pigment(available: LotAmounts) -> Option<usize> {
     // Stable lower index on ties; affect only a genuinely positive pigment
     // already in this same donor or allocated sample.
     let mut best = None;
-    for i in 0..BINDER {
-        if available[i] > 0 && best.is_none_or(|b: usize| available[i] > available[b]) {
+    let mut best_value = 0;
+    for (i, &value) in available.iter().take(BINDER).enumerate() {
+        if value > best_value {
             best = Some(i);
+            best_value = value;
         }
     }
     best
@@ -492,23 +494,30 @@ impl BinderProjection {
             for (a, b) in total.iter_mut().zip(sample) {
                 *a = a.checked_add(u64::from(*b)).ok_or(Error::Custody)?;
             }
-            if remaining[i][BINDER] > 0 && biggest_pigment(*sample).is_some() && candidates[at].is_none() {
-                candidates[at] = Some(i);
+            let candidate = candidates.get_mut(at).ok_or(Error::Custody)?;
+            if remaining.get(i).ok_or(Error::Custody)?[BINDER] > 0
+                && biggest_pigment(*sample).is_some()
+                && candidate.is_none()
+            {
+                *candidate = Some(i);
             }
         }
         for (i, total) in self.totals.iter_mut().enumerate().skip(1) {
             if !binderless(total) {
                 continue;
             }
-            let slot = candidates[i].ok_or(Error::BinderCustody)?;
-            let sample = &mut samples[slot];
-            let rest = &mut remaining[slot];
+            let slot = candidates.get(i).copied().flatten().ok_or(Error::BinderCustody)?;
+            let sample = samples.get_mut(slot).ok_or(Error::Custody)?;
+            let rest = remaining.get_mut(slot).ok_or(Error::Custody)?;
             let pigment = biggest_pigment(*sample).ok_or(Error::BinderCustody)?;
-            sample[pigment] -= 1;
+            let pigment_sample = sample.get_mut(pigment).ok_or(Error::Custody)?;
+            *pigment_sample = pigment_sample.checked_sub(1).ok_or(Error::Custody)?;
             sample[BINDER] = sample[BINDER].checked_add(1).ok_or(Error::Capacity)?;
-            rest[pigment] = rest[pigment].checked_add(1).ok_or(Error::Capacity)?;
+            let pigment_rest = rest.get_mut(pigment).ok_or(Error::Custody)?;
+            *pigment_rest = pigment_rest.checked_add(1).ok_or(Error::Capacity)?;
             rest[BINDER] = rest[BINDER].checked_sub(1).ok_or(Error::Custody)?;
-            total[pigment] = total[pigment].checked_sub(1).ok_or(Error::Custody)?;
+            let pigment_total = total.get_mut(pigment).ok_or(Error::Custody)?;
+            *pigment_total = pigment_total.checked_sub(1).ok_or(Error::Custody)?;
             total[BINDER] = 1;
         }
         Ok(())
@@ -532,7 +541,8 @@ impl BinderProjection {
             }
             let pigment = biggest_pigment(left).ok_or(Error::BinderCustody)?;
             sample[BINDER] -= 1;
-            sample[pigment] = sample[pigment].checked_add(1).ok_or(Error::Capacity)?;
+            let pigment_sample = sample.get_mut(pigment).ok_or(Error::Custody)?;
+            *pigment_sample = pigment_sample.checked_add(1).ok_or(Error::Capacity)?;
             after = debit_totals(*total, sample)?;
             if binderless(&after) {
                 return Err(Error::Custody);
@@ -699,20 +709,20 @@ fn pulse(
                     continue;
                 }
                 *weights.get_mut(count).ok_or(Error::Capacity)? = w;
-                key[count] = (u64::from(part.cohort.raw()) << 32) | u64::from(w);
-                slots[count] = i;
+                *key.get_mut(count).ok_or(Error::Capacity)? = (u64::from(part.cohort.raw()) << 32) | u64::from(w);
+                *slots.get_mut(count).ok_or(Error::Capacity)? = i;
                 count += 1;
             }
             let shares = pickup_partition(&mut cohort_periods, key, weights, picked).ok_or(Error::Custody)?;
             for i in 0..count {
-                let take = shares[i];
+                let take = *shares.get(i).ok_or(Error::Custody)?;
                 if take == 0 {
                     continue;
                 }
-                if take > weights[i] {
+                if take > *weights.get(i).ok_or(Error::Custody)? {
                     return Err(Error::Custody);
                 }
-                let part = parts.get_mut(slots[i]).ok_or(Error::Custody)?;
+                let part = parts.get_mut(*slots.get(i).ok_or(Error::Custody)?).ok_or(Error::Custody)?;
                 let source = part.mobile;
                 let units =
                     pickup_partition(&mut channel_periods, (part.cohort.raw(), source), source.map(u32::from), take)
@@ -733,7 +743,7 @@ fn pulse(
 
         if deposit > 0 {
             let end = placed.checked_add(deposit).filter(|&n| n <= accepted).ok_or(Error::Custody)?;
-            cumulative_quota_delta(&lot_prefix, placed, end, &mut shares);
+            cumulative_quota_delta(&lot_prefix, placed, end, &mut shares).ok_or(Error::Custody)?;
             placed = end;
             for (i, (sample, &take)) in samples.iter_mut().zip(&shares).enumerate() {
                 if take == 0 {
@@ -745,7 +755,7 @@ fn pulse(
                     return Err(Error::Custody);
                 }
                 let amount = units.map(|q| q as u16);
-                let id = targets[i].ok_or(Error::Custody)?;
+                let id = targets.get(i).copied().flatten().ok_or(Error::Custody)?;
                 if i == 0 {
                     for (v, q) in stage.fresh_placed.iter_mut().zip(amount) {
                         *v += u64::from(q);
@@ -973,7 +983,7 @@ where
     for (i, &p) in pulses.iter().enumerate() {
         if active_flow {
             let m = motions.and_then(|m| m.get(i)).copied().ok_or(Error::Custody)?;
-            let pressure = pressures.map(|a| a[i]);
+            let pressure = pressures.map(|a| a.get(i).copied().ok_or(Error::Custody)).transpose()?;
             advect(&mut work, &brush, p, m, pressure, rates, &mut flux, &mut flow_scratch)?;
         }
         if rates.pickup > 0 || rates.deposit > 0 {
@@ -1304,7 +1314,7 @@ mod tests {
         let units = [100, 0, 0, 0, 100];
         let total = 200;
         let id = deposit(&mut l, 0, units, 0.5);
-        let initial = l.cohort(id).unwrap().clone();
+        let initial = *l.cohort(id).unwrap();
         assert_eq!(initial.workability_q16(), u16::MAX);
         let before = l.encode();
         let visible_stock = raw(&l);

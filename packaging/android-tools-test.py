@@ -81,8 +81,19 @@ exit 99
 """)
         (self.workspace / "packaging").mkdir()
         shutil.copyfile(HELPER, self.workspace / "packaging/android-tools.sh")
+        # Keep the memory policy deterministic while exercising the real awk
+        # program in the CI run block; only redirect its /proc/meminfo input.
+        self.meminfo = base / "meminfo"
+        self.meminfo.write_text("MemTotal: 8388608 kB\nMemAvailable: 7340032 kB\n")
+        executable(base / "bin/awk", """#!/bin/sh
+if [ "$#" = 2 ] && [ "$2" = /proc/meminfo ]; then
+    exec /usr/bin/awk "$1" "$MOCK_MEMINFO"
+fi
+exec /usr/bin/awk "$@"
+""")
         self.env = {
-            "PATH": os.defpath,
+            "PATH": str(base / "bin") + os.pathsep + os.defpath,
+            "MOCK_MEMINFO": str(self.meminfo),
             "ANDROID_HOME": str(self.sdk) + "/",
             "NDK_VERSION": NDK,
             "GITHUB_ENV": str(self.receipt),
@@ -121,7 +132,7 @@ exit 99
             assert self.receipt.read_text() == "EXISTING=unchanged\n"
         return result
 
-    def check_assembly(self, want, *, ci=False):
+    def check_assembly(self, want, *, ci=False, heaps=(1536, 4096)):
         block = CI_BUILD if ci else RELEASE_BUILD
         self.assembly_marker.unlink(missing_ok=True)
         result = subprocess.run(["bash", "-e", "-c", block], cwd=self.workdir,
@@ -131,7 +142,11 @@ exit 99
             assert result.returncode == 99 and self.assembly_marker.is_file(), result.stderr
             args = self.assembly_marker.read_text().splitlines()
             if ci:
-                assert args == ["--no-daemon", ":app:lintFullRelease", ":app:lintMiniRelease",
+                gradle_heap, kotlin_heap = heaps
+                assert args == ["--no-daemon", "--max-workers=1", "--no-parallel", "--no-configuration-cache",
+                                f"-Dorg.gradle.jvmargs=-Xmx{gradle_heap}m -Dfile.encoding=UTF-8",
+                                f"-Pkotlin.daemon.jvmargs=-Xmx{kotlin_heap}m",
+                                ":app:lintFullRelease", ":app:lintMiniRelease",
                                 ":app:testFullDebugUnitTest", "--rerun", ":app:testMiniDebugUnitTest", "--rerun",
                                 ":mini-ui:testDebugUnitTest", "--rerun",
                                 "-Pprocraft.abis=x86_64", "-Pprocraft.mini=true"], args
@@ -301,6 +316,25 @@ def main():
         assert not f.sdkmanager_marker.exists()
         f.check_assembly(want=True, ci=True)
         f.check_assembly(want=False)  # cannot reuse a CI receipt for release
+
+        # Both exact memory cutoffs select the large heap; either one KiB
+        # short selects the conservative heap. Missing meminfo fields also
+        # take the conservative branch instead of assuming a large runner.
+        for label, total, available, heaps in (
+                ("public", 16 * 1024**2, 14 * 1024**2, (3072, 6144)),
+                ("cutoff", 12 * 1024**2, 11 * 1024**2, (3072, 6144)),
+                ("total-below", 12 * 1024**2 - 1, 11 * 1024**2, (1536, 4096)),
+                ("available-below", 16 * 1024**2, 11 * 1024**2 - 1, (1536, 4096)),
+                ("missing-fields", 16 * 1024**2, None, (1536, 4096))):
+            f = fixture("ci-memory-" + label)
+            f.meminfo.write_text(f"MemTotal: {total} kB\n" +
+                                 (f"MemAvailable: {available} kB\n" if available is not None else ""))
+            f.prepare(ci=True)
+            f.check_assembly(want=True, ci=True, heaps=heaps)
+        f = fixture("ci-memory-unreadable")
+        f.prepare(ci=True)
+        f.meminfo.unlink()
+        f.check_assembly(want=False, ci=True)
 
         for mode in ("none", "missing", "stale", "new-full-method", "new-mini-method",
                      "new-library-method", "new-library-wrong-root", "full-camera-method",

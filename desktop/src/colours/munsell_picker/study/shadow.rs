@@ -1,7 +1,9 @@
 //! Shadow planning: two explicit reference calculations, never a brush or
 //! palette edit. Inputs are actual selected atlas references; the preview is
 //! a hypothetical signal, not a newly admitted Munsell chip.
-use egui::{Color32, Rect, Sense, Ui, vec2};
+#[cfg(test)]
+use egui::Rect;
+use egui::{Color32, Sense, Ui, vec2};
 
 use super::notation_edit;
 use menrva_core::{
@@ -118,7 +120,7 @@ fn hvc_match(ui: &mut Ui, label: &str, m: shadow::HeuristicMatch) {
     ui.small(label);
     chip(ui, m.index, format!("V error {:+.2} · C error {:+.2}", m.value_error, m.chroma_error));
 }
-fn tsv(plan: &Plan) -> String {
+fn tsv(plan: &Plan) -> Option<String> {
     let mut out = String::from(
         "Shadow reference study — neutral scalar stimulus (not paint, measured light or calibrated display)\n",
     );
@@ -144,7 +146,7 @@ fn tsv(plan: &Plan) -> String {
             || ("n/a".to_owned(), "outside sRGB; no preview"), // i18n: literal — canonical scientific TSV value.
             |rgb| (format!("#{rgb:06X}"), "displayable synthetic signal; not an atlas chip"), // i18n: literal — canonical scientific TSV value.
         );
-        let closest_status = if chips()[r.closest.index].in_gamut {
+        let closest_status = if chips().get(r.closest.index)?.in_gamut {
             "displayable atlas source" // i18n: literal — canonical scientific TSV value.
         } else {
             "outside sRGB atlas source" // i18n: literal — canonical scientific TSV value.
@@ -177,7 +179,7 @@ fn tsv(plan: &Plan) -> String {
         h.closest_in_gamut.value_error,
         h.closest_in_gamut.chroma_error
     ));
-    out
+    Some(out)
 }
 impl ShadowState {
     fn key(&self, first: usize) -> Result<Key, String> {
@@ -355,7 +357,11 @@ impl ShadowState {
             self.copy = Some(copy.rect);
         }
         if copy.clicked() {
-            ui.ctx().copy_text(tsv(plan));
+            if let Some(text) = tsv(plan) {
+                ui.ctx().copy_text(text);
+            } else {
+                ui.label(tr("Target unavailable"));
+            }
         }
         ui.small(tr("Read-only. Brush, candidate, stored palettes and artwork remain unchanged."));
     }
@@ -487,7 +493,7 @@ mod tests {
         assert!(visible(&out, "Ideal signal preview (not a chip) #48FEC6"));
         assert!(has_fill(&out, 0x48fec6));
         assert!(!has_fill(&out, 0x49ffc7));
-        let below_copy = tsv(p);
+        let below_copy = tsv(p).unwrap();
         assert_eq!(copied(hit!(copy)).unwrap(), below_copy);
         let rows = receipt_rows(&below_copy);
         assert_eq!(&rows[0][17..19], &["#48FEC6", "displayable synthetic signal; not an atlas chip"]);
@@ -512,7 +518,7 @@ mod tests {
         }
         assert_eq!(p.ratio[0].ideal_srgb, None);
         let at_unity = p.ratio[0];
-        let expected = tsv(p);
+        let expected = tsv(p).unwrap();
         let unity_copy = copied(hit!(copy)).unwrap();
         assert_eq!(unity_copy, expected);
         let rows = receipt_rows(&unity_copy);
@@ -586,7 +592,7 @@ mod tests {
         let _ = click!(calculate);
         let expected = |p: &Plan| {
             assert_eq!(p.ratio.iter().map(|r| r.light).collect::<Vec<_>>(), [first, second]);
-            let text = tsv(p);
+            let text = tsv(p).unwrap();
             let mut rows = text.lines().skip_while(|l| !l.starts_with("lit\tratio\t"));
             let header: Vec<_> = rows.next().unwrap().split('\t').collect();
             assert_eq!(header.len(), 20);
@@ -664,7 +670,7 @@ mod tests {
         // Real default neutral pair: independent exact polynomial
         // N8=57.61962752%, N5=19.27184375%. Old nine-place
         // copy reconstituted a different factor and different Y.
-        assert!((r.ratio - 0.33446664929082832).abs() < 1e-14);
+        assert!((r.ratio - 0.334_466_649_290_828_3).abs() < 1e-14);
         let old = format!("{:.9}", r.ratio).parse::<f64>().unwrap();
         assert_ne!(old.to_bits(), r.ratio.to_bits());
         assert!((r.light_normalized_y_percent * old - r.shadow_normalized_y_percent).abs() > 1e-8);
@@ -755,7 +761,7 @@ mod tests {
         assert_eq!(p.ratio.len(), 2);
         assert_eq!(p.heuristic.light, first);
         assert_eq!(p.heuristic.target_chroma, 7.5);
-        let expected_text = tsv(p);
+        let expected_text = tsv(p).unwrap();
         run(&mut state, vec![]);
         let at = state.copy.unwrap().center();
         let output = click(&mut run, &mut state, at);
@@ -832,7 +838,7 @@ mod tests {
         let _ = frame(&mut state, vec![]);
         let _ = click!(calculate);
         let initial = state.plan.as_ref().unwrap().key;
-        let initial_report = tsv(state.plan.as_ref().unwrap());
+        let initial_report = tsv(state.plan.as_ref().unwrap()).unwrap();
         assert_eq!(initial.second, Some(old_second));
         let _ = click!(second_rect);
         let _ = frame(&mut state, select_all());
@@ -856,7 +862,7 @@ mod tests {
         assert!(state.copy.is_none());
         let _ = click!(calculate);
         assert_eq!(state.plan.as_ref().unwrap().key, initial);
-        assert_eq!(tsv(state.plan.as_ref().unwrap()), initial_report);
+        assert_eq!(tsv(state.plan.as_ref().unwrap()).unwrap(), initial_report);
         assert!(state.copy.is_none());
         let _ = click!(second_rect);
         let _ = frame(&mut state, select_all());
@@ -868,7 +874,7 @@ mod tests {
         let p = state.plan.as_ref().unwrap();
         assert_eq!(p.key.second, Some(next_second));
         assert_eq!(p.ratio.iter().map(|r| r.light).collect::<Vec<_>>(), [first, next_second]);
-        let receipt = tsv(p);
+        let receipt = tsv(p).unwrap();
         assert!(receipt.contains("5R 5/2"));
         let out = click!(copy);
         assert!(

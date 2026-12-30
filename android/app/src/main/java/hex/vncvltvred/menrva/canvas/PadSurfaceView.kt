@@ -48,6 +48,7 @@ internal fun <T : Any> padToDetach(attachedTo: T?, current: T?, holder: Any?, vi
 class PadSurfaceView(context: Context, private val vm: CanvasViewModel) : SurfaceView(context), SurfaceHolder.Callback {
     /** The pad this view gave its surface to, while it has it; [token] stands for this view in [CanvasViewModel.padHolder]. */
     private var attachedTo: CanvasSession? = null
+    private var attachedDensity = 0f
     private val token = Any()
 
     /** The pointer drawing the pad's stroke (-1: none), and whether it is a pen. */
@@ -67,6 +68,15 @@ class PadSurfaceView(context: Context, private val vm: CanvasViewModel) : Surfac
         holder.addCallback(this)
     }
 
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val pad = attachedTo ?: return
+        val density = resources.displayMetrics.density
+        if (vm.pad !== pad || vm.padHolder !== token || density == attachedDensity) return
+        pad.setDisplayScale(density * vm.interfaceShown)
+        attachedDensity = density
+    }
+
     override fun surfaceCreated(holder: SurfaceHolder) = Unit
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
@@ -79,7 +89,8 @@ class PadSurfaceView(context: Context, private val vm: CanvasViewModel) : Surfac
         if (id == 0L) return
         try {
             pad.attachWindow(id.toULong(), width.toUInt(), height.toUInt())
-            pad.setDisplayScale(resources.displayMetrics.density * vm.interfaceShown)
+            attachedDensity = resources.displayMetrics.density
+            pad.setDisplayScale(attachedDensity * vm.interfaceShown)
             attachedTo = pad
             vm.padHolder = token
             // uncovered once it has drawn a frame of its own

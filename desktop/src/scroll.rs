@@ -85,6 +85,17 @@ struct AreaState {
     suppress_system_momentum: bool,
 }
 
+impl AreaState {
+    // A replacement position must also discard the launch velocity of a gesture still in progress.
+    fn replace_position(&mut self, position: f32) {
+        self.scroll.stop();
+        self.scroll.position = position;
+        if self.trackpad.take().is_some() {
+            self.suppress_system_momentum = true;
+        }
+    }
+}
+
 impl ScrollArea {
     pub fn horizontal() -> Self {
         Self::new(true, egui::ScrollArea::horizontal())
@@ -167,9 +178,8 @@ impl ScrollArea {
         let on_trackpad = wheel_source == Some(MouseWheelSource::Trackpad);
         let viewport = rect.map_or(1.0, |rect| along(rect.size()));
         let mut repaint = false;
-        if on_trackpad {
-            state.suppress_system_momentum = false;
-        } else if let Some((speed, last_move)) = state.trackpad.take()
+        if !on_trackpad
+            && let Some((speed, last_move)) = state.trackpad.take()
             && source.mouse_wheel
             && scrollable
         {
@@ -180,8 +190,7 @@ impl ScrollArea {
             state.suppress_system_momentum = true;
         }
         if let Some(offset) = initial {
-            state.scroll.stop();
-            state.scroll.position = offset;
+            state.replace_position(offset);
         } else if !scrollable || (!enabled && !source.mouse_wheel) {
             state.held = false;
             state.redirected = false;
@@ -270,8 +279,7 @@ impl ScrollArea {
         let actual = along(result.state.clamped_offset());
         if (actual - state.scroll.position.clamp(0.0, max)).abs() > 0.1 || (state.max - max).abs() > 0.1 {
             // A scrollbar, scroll-to request or content size change superseded the gesture.
-            state.scroll.stop();
-            state.scroll.position = actual;
+            state.replace_position(actual);
         }
         state.max = max;
         // Inner scroll areas and child widgets get the first opportunity to take wheel input.
@@ -296,6 +304,7 @@ impl ScrollArea {
                     }
                 });
                 if on_trackpad {
+                    state.suppress_system_momentum = false;
                     let (speed, elapsed) = if let Some((previous, last_move)) = state.trackpad {
                         (previous, (now - last_move) as f32)
                     } else {
@@ -453,5 +462,63 @@ mod tests {
         for _ in 0..30 {
             assert_eq!(show(vec![]), settled);
         }
+    }
+
+    #[test]
+    fn an_explicit_scroll_offset_cancels_the_previous_trackpad_fling() {
+        let ctx = Context::default();
+        let mut time = 0.0;
+        let height = std::cell::Cell::new(1000.0);
+        let mut frame = |events, target: Option<f32>| {
+            time += 1.0 / 60.0;
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(240., 200.))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut offset = 0.0;
+            let mut output = ctx.run_ui(raw, |ui| {
+                let mut area = ScrollArea::vertical();
+                if let Some(y) = target {
+                    area = area.vertical_scroll_offset(y);
+                }
+                offset = area.show(ui, |ui| ui.set_min_height(height.get())).state.clamped_offset().y;
+            });
+            output.textures_delta.clear();
+            offset
+        };
+        let wheel = |phase, source, y| Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta: vec2(0., y),
+            phase,
+            source,
+            modifiers: Modifiers::NONE,
+        };
+        let pad = |phase, y| vec![wheel(phase, MouseWheelSource::Trackpad, y)];
+        frame(vec![Event::PointerMoved(pos2(80., 80.))], None);
+        frame(pad(TouchPhase::Start, 0.), None);
+        for _ in 0..3 {
+            frame(pad(TouchPhase::Move, -14.), None);
+        }
+        assert!(frame(vec![], None) > 20.);
+        assert_eq!(frame(vec![], Some(120.)), 120.);
+        assert_eq!(frame(vec![], None), 120.);
+        frame(pad(TouchPhase::End, 0.), None);
+        for _ in 0..5 {
+            assert_eq!(frame(vec![], None), 120.);
+        }
+        assert_eq!(frame(vec![wheel(TouchPhase::Move, MouseWheelSource::Momentum, -20.)], None), 120.);
+        assert_eq!(frame(vec![], None), 120.);
+        assert_eq!(frame(vec![wheel(TouchPhase::End, MouseWheelSource::Momentum, 0.)], None), 120.);
+        // A fresh trackpad gesture still moves this list.
+        frame(pad(TouchPhase::Start, 0.), None);
+        frame(pad(TouchPhase::Move, -20.), None);
+        height.set(900.);
+        let moved = frame(vec![], None);
+        assert!(moved > 120.);
+        // A content replacement also supersedes the old launch velocity.
+        frame(pad(TouchPhase::End, 0.), None);
+        assert_eq!(frame(vec![], None), moved);
     }
 }

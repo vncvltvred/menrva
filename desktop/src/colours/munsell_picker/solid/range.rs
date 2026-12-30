@@ -311,10 +311,9 @@ impl RangeState {
         if control(ui, copy, base.with("copy ray"), tr("Copy"), false, true)
             .on_hover_text(tr("Copy actual discrete ray, with source and key/gamut status."))
             .clicked()
+            && let Some(text) = ray_tsv(self.hue, self.value, self.accepted)
         {
-            if let Some(text) = ray_tsv(self.hue, self.value, self.accepted) {
-                ui.ctx().copy_text(text);
-            }
+            ui.ctx().copy_text(text);
         }
         let summary = if ray.source.source_count == 0 {
             tr("Neutral tier only; no chromatic source samples.").to_owned()
@@ -426,16 +425,15 @@ impl RangeState {
                     None
                 }
             });
-            if let Some(up) = dir {
-                if let Some(next) = entries
+            if let Some(up) = dir
+                && let Some(next) = entries
                     .iter()
                     .filter(|e| if up { e.chroma > old } else { e.chroma < old })
                     .filter_map(|e| e.selectable(self.filter).map(|id| (e.chroma.abs_diff(old), e.chroma, id)))
                     .min()
-                {
-                    ui.memory_mut(|m| m.request_focus(base.with(("range strip", next.1))));
-                    action = Action::Pick(next.2);
-                }
+            {
+                ui.memory_mut(|m| m.request_focus(base.with(("range strip", next.1))));
+                action = Action::Pick(next.2);
             }
             if matches!(action, Action::None)
                 && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Keyboard::Enter))
@@ -580,10 +578,9 @@ impl RangeState {
         }
         if control(ui, pin, base.with("pin sample"), tr("Pin staged"), false, eligible).clicked()
             && let Some(i) = candidate
+            && self.pin_sample(i)
         {
-            if self.pin_sample(i) {
-                self.status = Some(tr("Pinned actual reference").into());
-            }
+            self.status = Some(tr("Pinned actual reference").into());
         }
         let grid = Rect::from_min_size(pos2(body.left(), top.bottom() + 2.), vec2(body.width(), 62.));
         let tile_w = grid.width() / 6.;

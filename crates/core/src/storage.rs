@@ -776,7 +776,7 @@ mod tests {
         FLUSHED.take();
         let receipt = write_new_export_bytes(&file, b"complete exported bytes").unwrap();
         assert!(receipt.verify().is_ok());
-        assert_eq!(FLUSHED.take(), [file.clone()]);
+        assert_eq!(FLUSHED.take(), std::slice::from_ref(&file));
         assert_eq!(std::fs::read(&file).unwrap(), b"complete exported bytes");
         drop(receipt);
 

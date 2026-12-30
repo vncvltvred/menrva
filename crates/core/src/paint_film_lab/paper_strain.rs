@@ -250,8 +250,8 @@ fn matrix(a: Frame, b: Frame) -> Result<Affine, Error> {
     let [u, v] = a.vectors;
     let [s, t] = b.vectors;
     // F=[s,t][u,v]^-1, computed directly from the independent gauge vectors.
-    let row = |i: usize| [s[i].mul_add(v[1], -(t[i] * u[1])) / a.det, t[i].mul_add(u[0], -(s[i] * v[0])) / a.det];
-    let f = [row(0), row(1)];
+    let row = |s: f64, t: f64| [s.mul_add(v[1], -(t * u[1])) / a.det, t.mul_add(u[0], -(s * v[0])) / a.det];
+    let f = [row(s[0], t[0]), row(s[1], t[1])];
     let fcol = [[f[0][0], f[1][0]], [f[0][1], f[1][1]]];
     // The exact geometric area ratio of the entered triangles gives the
     // product of singular stretches; avoid a canceling small eigenvalue.
@@ -458,7 +458,7 @@ mod tests {
             Err(Error::Coordinate(State::After, 1))
         );
         assert_eq!(evaluate(coords(before, [[0., 0.], [100_001., 0.], [0., 100_001.]], None)), Err(Error::Stretch));
-        let remote = [[999_999., 999_999.], [999_999.00015, 999_999.], [999_999., 999_999.00015]];
+        let remote = [[999_999., 999_999.], [999_999.000_15, 999_999.], [999_999., 999_999.000_15]];
         assert_eq!(evaluate(coords(remote, after, None)), Err(Error::Length(State::Before, 0)));
     }
     #[test]

@@ -52,6 +52,7 @@ class InterfaceSwitchTest {
         val brand = if (mini) "Menrva Mini" else "Menrva"
         val label = brand + if (installed.endsWith(".debug")) " Debug" else ""
         assertEquals(label, context.getString(R.string.app_name))
+        assertEquals("$label Graphics Recovery", context.getString(R.string.graphics_recovery_name))
         for (suffix in listOf(".files", ".drag", ".minishare")) {
             val provider = requireNotNull(context.packageManager.resolveContentProvider(installed + suffix, 0))
             assertEquals(installed + suffix, provider.authority)

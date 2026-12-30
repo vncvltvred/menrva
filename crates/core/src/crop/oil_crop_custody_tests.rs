@@ -134,7 +134,7 @@ fn actual_crop_refusal(p: Option<Arc<crate::spectral_palette::Palette>>) {
         assert!(owner.store.material.as_ref().unwrap().cohorts().is_some());
         assert!(owner.visible.iter().all(|&v| v == 0), "ideal transparent binder still owns stock");
     } else {
-        assert!(owner.visible.chunks_exact(4).any(|q| q[3] > 0));
+        assert!(owner.visible.as_chunks::<4>().0.iter().any(|q| q[3] > 0));
     }
     let settings = s.wet_material_settings();
     let cure = s.wet_cure_settings();
@@ -304,7 +304,7 @@ fn actual_aged_hidden_noncurrent_store_refuses_resize_with_ordinary_redo_retaine
     s.set_color(0., 0., 1.);
     assert!(s.fill_layer(other.0));
     let original_other = s.copy_layer_contents(other.0).unwrap();
-    assert!(original_other.rgba.chunks_exact(4).all(|p| p == [0, 0, 255, 255]));
+    assert!(original_other.rgba.as_chunks::<4>().0.iter().all(|p| *p == [0, 0, 255, 255]));
     let owner = LayerId(s.add_layer());
     assert!(s.select_layer(owner.0));
     let recipe = WetSettings {
@@ -333,7 +333,7 @@ fn actual_aged_hidden_noncurrent_store_refuses_resize_with_ordinary_redo_retaine
     ));
     paint(&s);
     let material = snapshot(&s, owner).actual;
-    assert!(material.visible.chunks_exact(4).any(|q| q[3] > 0));
+    assert!(material.visible.as_chunks::<4>().0.iter().any(|q| q[3] > 0));
     let book = |a: &Actual| {
         let b = a.store.material.as_ref().unwrap();
         let extent = planes::Extent::new(64, 64).unwrap();
@@ -366,7 +366,7 @@ fn actual_aged_hidden_noncurrent_store_refuses_resize_with_ordinary_redo_retaine
     s.set_color(0., 1., 0.);
     assert!(s.fill_layer(other.0));
     let green = s.copy_layer_contents(other.0).unwrap();
-    assert!(green.rgba.chunks_exact(4).all(|p| p == [0, 255, 0, 255]));
+    assert!(green.rgba.as_chunks::<4>().0.iter().all(|p| *p == [0, 255, 0, 255]));
     assert!(s.undo().is_some());
     assert_eq!(s.copy_layer_contents(other.0).unwrap(), original_other);
     let before = snapshot(&s, owner);

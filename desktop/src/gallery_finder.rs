@@ -29,6 +29,11 @@ struct Owner {
     ticket: u64,
 }
 
+type SearchFilters = (Option<(u32, u32)>, Option<FinderPrintSize>);
+
+#[cfg(test)]
+type SearchCheckpoint = Mutex<Option<Arc<dyn Fn(Owner) + Send + Sync>>>;
+
 enum Request {
     Query(String, Option<(u32, u32)>, Option<FinderPrintSize>, FinderSort),
     Verify(FinderSelection),
@@ -60,9 +65,9 @@ struct Shared {
     slots: Mutex<Slots>,
     ready: Condvar,
     #[cfg(test)]
-    query_checkpoint: Mutex<Option<Arc<dyn Fn(Owner) + Send + Sync>>>,
+    query_checkpoint: SearchCheckpoint,
     #[cfg(test)]
-    preview_checkpoint: Mutex<Option<Arc<dyn Fn(Owner) + Send + Sync>>>,
+    preview_checkpoint: SearchCheckpoint,
 }
 
 /// One running job, one replaceable pending job and one completion. Index
@@ -83,7 +88,8 @@ impl SearchWorker {
                     if slots.stopped {
                         break;
                     }
-                    slots.pending.take().expect("pending search request") // i18n: literal
+                    let Some(job) = slots.pending.take() else { continue };
+                    job
                 };
                 let answer = match job.request {
                     Request::Query(text, size, minimum_print, sort) => {
@@ -359,15 +365,16 @@ fn row_detail_layout(
     };
     let mut starts = [0; MAX_PARENT_TAIL_GRAPHEMES];
     let mut count = 0;
-    for (index, _) in tail.grapheme_indices(true).rev().take(MAX_PARENT_TAIL_GRAPHEMES) {
+    for (slot, (index, _)) in starts.iter_mut().zip(tail.grapheme_indices(true).rev()) {
         if index == 0 {
             break;
         }
-        starts[count] = index;
+        *slot = index;
         count += 1;
     }
     let candidate = |keep: usize| {
-        let caption = format!("{dimensions}   ·   …{}", &tail[starts[keep - 1]..]);
+        let start = *starts.get(keep.checked_sub(1)?)?;
+        let caption = format!("{dimensions}   ·   …{}", tail.get(start..)?);
         let words = layout(&caption, f32::INFINITY);
         fits(&words).then_some(words)
     };
@@ -868,7 +875,7 @@ impl FinderSearch {
         .ok_or(())
     }
 
-    fn filters(&self) -> Result<(Option<(u32, u32)>, Option<FinderPrintSize>), Status> {
+    fn filters(&self) -> Result<SearchFilters, Status> {
         Ok((
             self.filter_dimensions().map_err(|_| Status::InvalidDimensions)?,
             self.filter_print_size().map_err(|_| Status::InvalidPrintSize)?,
@@ -1171,19 +1178,18 @@ impl FinderSearch {
         // The exact pinned TextEdit trace must agree with the IME plan.
         // An unaccounted insertion (e.g. unexpected mixed pointer paste)
         // may never turn a provisional substring into a published query.
-        if buffer.insertions != plan.insertions || (plan.end.start().is_some() && snapshot.is_none()) {
-            self.restore_query_ime(ui.ctx(), fallback.clone(), true);
-            if query_owns_ime(ui.ctx()) {
-                ui.ctx().memory_mut(|memory| memory.interrupt_ime());
+        match (buffer.insertions == plan.insertions, plan.end, snapshot) {
+            (true, ImeEnd::Stable, _) => {}
+            (true, ImeEnd::Composing(_), Some(snapshot)) => self.query_composition = Some(snapshot),
+            (true, ImeEnd::Cancelled(_), Some(snapshot)) => {
+                // egui ignores a deprecated Disabled event, so reset its
+                // composition purpose at either kind of cancellation.
+                self.restore_query_ime(ui.ctx(), snapshot, true);
             }
-        } else {
-            match plan.end {
-                ImeEnd::Stable => {}
-                ImeEnd::Composing(_) => self.query_composition = snapshot,
-                ImeEnd::Cancelled(_) => {
-                    // egui ignores a deprecated Disabled event, so reset its
-                    // composition purpose at either kind of cancellation.
-                    self.restore_query_ime(ui.ctx(), snapshot.unwrap(), true);
+            _ => {
+                self.restore_query_ime(ui.ctx(), fallback.clone(), true);
+                if query_owns_ime(ui.ctx()) {
+                    ui.ctx().memory_mut(|memory| memory.interrupt_ime());
                 }
             }
         }
@@ -1337,9 +1343,11 @@ impl FinderSearch {
                         });
                         if self.print_enabled {
                             ui.horizontal_wrapped(|ui| {
-                                for (field, name) in [tr("Width (mm)"), tr("Height (mm)"), tr("Pixels per inch (PPI)")].into_iter().enumerate() {
+                                let names = [tr("Width (mm)"), tr("Height (mm)"), tr("Pixels per inch (PPI)")];
+                                let fields = self.print_fields.iter_mut().zip(&mut self.print_refused);
+                                for (field, (name, (value, refused))) in names.into_iter().zip(fields).enumerate() {
                                     ui.label(name);
-                                    changed |= dimension_edit(ui, print_id(field), &mut self.print_fields[field], &mut self.print_refused[field]);
+                                    changed |= dimension_edit(ui, print_id(field), value, refused);
                                 }
                             });
                             if let Ok(Some(minimum)) = self.filter_print_size() {
@@ -1459,7 +1467,10 @@ impl FinderSearch {
                                 let shown = scroll.show_rows(ui, ROW_HEIGHT, self.rows.len(), |ui, range| {
                                     self.visible_rows = range.clone();
                                     for at in range {
-                                        let row = &index.rows()[self.rows[at]];
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(ui.available_width(), ROW_HEIGHT), egui::Sense::hover());
+                                        let Some(&row_index) = self.rows.get(at) else { continue };
+                                        let Some(row) = index.rows().get(row_index) else { continue };
                                         let (width, height) = if self.print_enabled { row.saved_dimensions() } else { (row.width, row.height) };
                                         let mut detail = format!("{width} × {height}");
                                         let dimensions_end = detail.len();
@@ -1468,9 +1479,7 @@ impl FinderSearch {
                                             detail.push_str("   ·   ");
                                             detail.push_str(name);
                                         }
-                                        let (rect, _) = ui.allocate_exact_size(
-                                            egui::vec2(ui.available_width(), ROW_HEIGHT), egui::Sense::hover());
-                                        let response = ui.interact(rect, row_id(self.generation, self.revision, self.rows[at]), egui::Sense::click());
+                                        let response = ui.interact(rect, row_id(self.generation, self.revision, row_index), egui::Sense::click());
                                         if self.selected == Some(at) {
                                             ui.painter().rect_filled(rect, 4.0, ui.visuals().selection.bg_fill);
                                         } else if response.hovered() {
@@ -1479,7 +1488,7 @@ impl FinderSearch {
                                         let ink = ui.visuals().text_color();
                                         let left = rect.left() + 8.0;
                                         let width = (rect.width() - 16.0).max(1.0);
-                                        let saved_note = self.saved_name_matches.as_ref().and_then(|matches| matches.terms(index, self.rows[at])).map(|terms| {
+                                        let saved_note = self.saved_name_matches.as_ref().and_then(|matches| matches.terms(index, row_index)).map(|terms| {
                                             let mut words = String::new();
                                             for word in terms.iter() {
                                                 if !words.is_empty() { words.push(' '); }
@@ -2792,13 +2801,8 @@ mod tests {
             };
             let refresh = search.refresh;
             let mut output = ctx.clone().run_ui(raw, |ui| search.show(ui.ctx(), root.root(), refresh));
-            let textures = output
-                .textures_delta
-                .set
-                .iter()
-                .flat_map(|(_, deltas)| deltas.iter())
-                .filter(|delta| delta.image.size() == [2, 1])
-                .count();
+            let textures =
+                output.textures_delta.set.values().flatten().filter(|delta| delta.image.size() == [2, 1]).count();
             output.textures_delta.clear();
             textures
         };
@@ -3171,7 +3175,7 @@ mod tests {
         let id = |s: &FinderSearch, at| row_id(s.generation, s.revision, rows[at]);
         // Read the actual characters in the painted galley's visible row,
         // not its original LayoutJob string (which includes elided text).
-        fn detail_galley<'a>(shape: &'a egui::Shape, at: egui::Pos2) -> Option<&'a egui::Galley> {
+        fn detail_galley(shape: &egui::Shape, at: egui::Pos2) -> Option<&egui::Galley> {
             match shape {
                 egui::Shape::Text(text) if text.pos == at => Some(&text.galley),
                 egui::Shape::Vec(all) => all.iter().find_map(|shape| detail_galley(shape, at)),

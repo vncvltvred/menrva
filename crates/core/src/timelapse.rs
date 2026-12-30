@@ -548,13 +548,27 @@ impl TimeLapse {
     /// Once this owner observed a failed recovery, reopen to obtain a new
     /// reconciled frame count, even if another object later fixes it.
     fn can_mutate_locked(&self) -> bool {
-        let blocked = self.state.lock().recovery_blocked;
-        if blocked || renumber::journal_pending(&self.dir) {
-            self.block_recovery();
-            false
-        } else {
-            true
+        self.mutation_admitted_locked(false)
+    }
+
+    fn mutation_admitted_locked(&self, recording_frame: bool) -> bool {
+        if self.state.lock().recovery_blocked {
+            return false;
         }
+        if !renumber::journal_pending(&self.dir) {
+            return true;
+        }
+        // A plain file at the recording directory cannot contain a journal.
+        // Report this obstruction as an ordinary failed frame, without writing
+        // anything or irreversibly blocking the active recorder. All other
+        // uncertainty (including inaccessible directories and symlinks) and
+        // all non-recording mutations retain the strict recovery guard.
+        if recording_frame && fs::symlink_metadata(&self.dir).is_ok_and(|m| m.is_file()) {
+            self.failed();
+        } else {
+            self.block_recovery();
+        }
+        false
     }
 }
 
@@ -565,7 +579,7 @@ fn compact_owned_rgba<const WHITE: bool>(mut rgba: Vec<u8>) -> Vec<u8> {
     let pixels = rgba.len() / 4;
     for i in 0..pixels {
         let from = i * 4;
-        let [r, g, b, a] = [rgba[from], rgba[from + 1], rgba[from + 2], rgba[from + 3]];
+        let Some(&[r, g, b, a]) = rgba.get(from..from + 4) else { break };
         let rgb = if WHITE {
             let under = 255 - u16::from(a);
             [r, g, b].map(|c| (u16::from(c) + under).min(255) as u8)
@@ -573,7 +587,8 @@ fn compact_owned_rgba<const WHITE: bool>(mut rgba: Vec<u8>) -> Vec<u8> {
             [r, g, b]
         };
         let to = i * 3;
-        rgba[to..to + 3].copy_from_slice(&rgb);
+        let Some(dst) = rgba.get_mut(to..to + 3) else { break };
+        dst.copy_from_slice(&rgb);
     }
     rgba.truncate(pixels * 3);
     rgba
@@ -637,18 +652,22 @@ impl TimeLapse {
         rgba.hash(&mut hasher);
         let hash = hasher.finish();
         let _noting = self.noting.lock();
-        if !self.can_mutate_locked() {
+        if !self.mutation_admitted_locked(true) {
             return false;
         }
         let mut st = self.state.lock();
         if st.last == Some(hash) {
             return false;
         }
-        st.last = Some(hash);
         // Hash the unmodified readback above, then reuse its allocation for premultiplied over white.
         let rgb = compact_owned_rgba::<true>(rgba);
         let Some(picture) = image::RgbImage::from_raw(width, height, rgb) else { return false };
-        self.keep(&mut st, picture)
+        if self.keep(&mut st, picture) {
+            st.last = Some(hash);
+            true
+        } else {
+            false
+        }
     }
 
     /// Takes a package's time-lapse `t` in: its settings and whether it records; then the app
@@ -1692,41 +1711,41 @@ pub(crate) fn mp4_frames(path: &Path) -> Option<Mp4> {
     mp4_frames_from(&mut file)
 }
 /// Same legacy header parser using a caller's already admitted opened file.
-fn mp4_frames_from(mut file: &mut fs::File) -> Option<Mp4> {
+fn mp4_frames_from(file: &mut fs::File) -> Option<Mp4> {
     let len = file.metadata().ok()?.len();
-    let moov = mp4_box(&mut file, 0, len, b"moov")?;
+    let moov = mp4_box(file, 0, len, b"moov")?;
     // the video track: the one whose handler is 'vide'
     let mut at = moov.0;
-    while let Some((start, end, kind)) = mp4_next(&mut file, at, moov.1) {
+    while let Some((start, end, kind)) = mp4_next(file, at, moov.1) {
         at = end;
         if &kind != b"trak" {
             continue;
         }
-        let mdia = mp4_box(&mut file, start, end, b"mdia")?;
-        let hdlr = mp4_box(&mut file, mdia.0, mdia.1, b"hdlr")?;
+        let mdia = mp4_box(file, start, end, b"mdia")?;
+        let hdlr = mp4_box(file, mdia.0, mdia.1, b"hdlr")?;
         let mut handler = [0u8; 4];
         file.seek(SeekFrom::Start(hdlr.0 + 8)).ok()?;
         file.read_exact(&mut handler).ok()?;
         if &handler != b"vide" {
             continue;
         }
-        let minf = mp4_box(&mut file, mdia.0, mdia.1, b"minf")?;
-        let stbl = mp4_box(&mut file, minf.0, minf.1, b"stbl")?;
-        let stsz = mp4_box(&mut file, stbl.0, stbl.1, b"stsz")?;
-        let frames = mp4_u32(&mut file, stsz.0 + 8)?;
+        let minf = mp4_box(file, mdia.0, mdia.1, b"minf")?;
+        let stbl = mp4_box(file, minf.0, minf.1, b"stbl")?;
+        let stsz = mp4_box(file, stbl.0, stbl.1, b"stsz")?;
+        let frames = mp4_u32(file, stsz.0 + 8)?;
         // the first sample description's name: hvc1 or hev1 for HEVC
-        let stsd = mp4_box(&mut file, stbl.0, stbl.1, b"stsd")?;
+        let stsd = mp4_box(file, stbl.0, stbl.1, b"stsd")?;
         let mut entry = [0u8; 4];
         file.seek(SeekFrom::Start(stsd.0 + 12)).ok()?;
         file.read_exact(&mut entry).ok()?;
         let hevc = &entry == b"hvc1" || &entry == b"hev1";
         // the track header's size, 16.16 fixed point, at its end
-        let tkhd = mp4_box(&mut file, start, end, b"tkhd")?;
+        let tkhd = mp4_box(file, start, end, b"tkhd")?;
         let mut version = [0u8; 1];
         file.seek(SeekFrom::Start(tkhd.0)).ok()?;
         file.read_exact(&mut version).ok()?;
         let size_at = tkhd.0 + if version[0] == 1 { 88 } else { 76 };
-        let (w, h) = (mp4_u32(&mut file, size_at)? >> 16, mp4_u32(&mut file, size_at + 4)? >> 16);
+        let (w, h) = (mp4_u32(file, size_at)? >> 16, mp4_u32(file, size_at + 4)? >> 16);
         return Some(Mp4 { frames, width: w, height: h, hevc });
     }
     None
@@ -2181,17 +2200,58 @@ pub(crate) mod tests {
         let blue = [0u8, 0, 255, 255].repeat(16);
         assert!(!t.record(red.clone(), 4, 4));
         assert!(t.take_problem().is_some(), "told");
+        assert!(t.recording(), "ordinary write failure is not unresolved recovery");
+        assert_eq!(t.count(), 0);
         assert!(!t.record(blue.clone(), 4, 4));
+        assert!(!t.record(red.clone(), 4, 4));
         assert_eq!(t.take_problem(), None, "once");
-        // room again: kept, and a later failure is told again
+        assert_eq!(fs::read(&dir).unwrap(), b"in the way");
+        // room again: the last attempted picture must be eligible to be kept,
+        // and a later failure is told again
         fs::remove_file(&dir).unwrap();
-        assert!(t.record(red, 4, 4));
+        assert!(t.record(red.clone(), 4, 4));
+        assert_eq!(t.count(), 1);
+        assert!(!t.record(red, 4, 4), "now the picture is actually kept");
         assert_eq!(t.take_problem(), None);
         fs::remove_dir_all(&dir).unwrap();
         fs::write(&dir, b"in the way").unwrap();
         assert!(!t.record(blue, 4, 4));
         assert!(t.take_problem().is_some(), "told again");
         let _ = fs::remove_file(&dir);
+        let _ = fs::remove_dir_all(&artwork);
+    }
+
+    #[test]
+    fn a_failed_frame_write_can_retry_the_same_picture_but_a_journal_blocks_recording() {
+        let artwork = std::env::temp_dir().join(format!("procraft-frame-retry-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&artwork);
+        let t = TimeLapse::new(artwork.to_string_lossy().into_owned());
+        let dir = artwork.join("timelapse");
+        fs::create_dir_all(&dir).unwrap();
+        let frame = t.frame_path(0);
+        // Refuse atomic publication after the JPEG was encoded; the output
+        // name is an actual directory, not a permissible replacement file.
+        fs::create_dir(&frame).unwrap();
+        let red = [255u8, 0, 0, 255].repeat(16);
+        assert!(!t.record(red.clone(), 4, 4));
+        assert_eq!(t.count(), 0);
+        assert!(t.take_problem().is_some());
+        assert!(frame.is_dir());
+        fs::remove_dir(&frame).unwrap();
+        assert!(t.record(red.clone(), 4, 4));
+        assert!(!t.record(red, 4, 4));
+        let saved = fs::read(&frame).unwrap();
+        let journal = dir.join(RENUMBERING);
+        fs::write(&journal, b"unfinished").unwrap();
+        assert!(!t.record([0u8, 0, 255, 255].repeat(16), 4, 4));
+        assert!(!t.recording());
+        assert_eq!(fs::read(&journal).unwrap(), b"unfinished");
+        assert_eq!(fs::read(&frame).unwrap(), saved);
+        // Even if someone externally removes the journal, the unreconciled
+        // owner must not resume on a stale frame count.
+        fs::remove_file(&journal).unwrap();
+        assert!(!t.record([0u8, 0, 255, 255].repeat(16), 4, 4));
+        assert_eq!(fs::read(&frame).unwrap(), saved);
         let _ = fs::remove_dir_all(&artwork);
     }
 
@@ -2621,7 +2681,7 @@ pub(crate) mod tests {
             made += 1;
             plan = t.segment_made(p, pw, ph, true);
         }
-        cleanup::header_fixture_cleanup(&t);
+        cleanup::header_fixture_cleanup(t);
         made
     }
 

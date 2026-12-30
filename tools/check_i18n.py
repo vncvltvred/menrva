@@ -43,6 +43,8 @@ APP_CATALOGS = {
 }
 CODE = {
     "android/app/src/main/": {".kt", ".xml"},
+    "android/app/src/full/": {".kt", ".xml"},
+    "android/app/src/mini/": {".kt", ".xml"},
     "mini/android/app/src/main/": {".kt", ".xml"},
     "mini/android/ui/src/main/": {".kt", ".xml"},
     "desktop/src/": {".rs"},

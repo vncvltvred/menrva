@@ -17,51 +17,54 @@ struct Hits {
 }
 pub(super) struct ChannelEnergyPanel {
     draft: Input,
-    evaluated: Comparison,
+    evaluated: Option<Comparison>,
     notice: Option<lab::Error>,
     #[cfg(test)]
     hits: Hits,
 }
 impl Default for ChannelEnergyPanel {
     fn default() -> Self {
-        let draft = Input::default();
-        Self {
-            draft,
-            evaluated: lab::compare(draft).expect("bounded channel-energy example"), // i18n: literal — invariant.
+        let mut panel = Self {
+            draft: Input::default(),
+            evaluated: None,
             notice: None,
             #[cfg(test)]
             hits: Hits::default(),
-        }
+        };
+        panel.evaluate();
+        panel
     }
 }
 impl ChannelEnergyPanel {
     #[cfg(test)]
-    pub(super) fn evidence(&self) -> Comparison {
+    pub(super) fn evidence(&self) -> Option<Comparison> {
         self.evaluated
     }
     fn evaluate(&mut self) {
         match lab::compare(self.draft) {
             Ok(result) => {
-                self.evaluated = result;
+                self.evaluated = Some(result);
                 self.notice = None;
             }
             Err(err) => self.notice = Some(err),
         }
     }
-    fn receipt(&self) -> String {
-        let c = self.evaluated;
+    fn receipt(c: Comparison) -> Result<String, std::fmt::Error> {
         let i = c.input;
         let mut s = String::new();
         // Stable unlocalized exact schema with source units and assumptions.
-        writeln!(&mut s, "menrva_virtual_matched_channel_opening_v1").unwrap();
-        writeln!(&mut s, "scope\talready_long_isolated_channel_elastic_match_perfect_bond").unwrap();
-        writeln!(&mut s, "geometry_coefficient_approximation\t{}/{}", lab::Z_NUM, lab::Z_DEN).unwrap();
-        writeln!(&mut s, "modulus_q1024\t{}", i.modulus).unwrap();
-        writeln!(&mut s, "signed_stress_over_modulus_bp10000\t{}", i.stress_ratio).unwrap();
-        writeln!(&mut s, "resistance_per_million\t{}", i.resistance).unwrap();
+        writeln!(&mut s, "menrva_virtual_matched_channel_opening_v1")?;
+        writeln!(&mut s, "scope\talready_long_isolated_channel_elastic_match_perfect_bond")?;
+        writeln!(&mut s, "geometry_coefficient_approximation\t{}/{}", lab::Z_NUM, lab::Z_DEN)?;
+        writeln!(&mut s, "modulus_q1024\t{}", i.modulus)?;
+        writeln!(&mut s, "signed_stress_over_modulus_bp10000\t{}", i.stress_ratio)?;
+        writeln!(&mut s, "resistance_per_million\t{}", i.resistance)?;
         let critical_h = c.critical_thickness.map_or_else(|| "none".to_owned(), |h| h.to_string());
-        writeln!(&mut s, "critical_thickness_normalized\t{critical_h}").unwrap();
-        writeln!(&mut s, "row\tthickness_q1024\tdriving_energy_normalized\tdriving_over_resistance\tcriterion\tcritical_tensile_stress_over_modulus_squared").unwrap();
+        writeln!(&mut s, "critical_thickness_normalized\t{critical_h}")?;
+        writeln!(
+            &mut s,
+            "row\tthickness_q1024\tdriving_energy_normalized\tdriving_over_resistance\tcriterion\tcritical_tensile_stress_over_modulus_squared"
+        )?;
         for (index, row) in c.rows.into_iter().enumerate() {
             let (g, relative, criterion) = row.opening.map_or_else(
                 || ("none".into(), "none".into(), "compression_outside_opening_model"),
@@ -83,10 +86,9 @@ impl ChannelEnergyPanel {
                 index + 1,
                 row.thickness,
                 row.critical_tension_squared
-            )
-            .unwrap();
+            )?;
         }
-        s
+        Ok(s)
     }
     pub(super) fn show(&mut self, ui: &mut Ui) {
         ui.strong(tr("Existing channel crack · elastic driving energy"));
@@ -117,16 +119,18 @@ impl ChannelEnergyPanel {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            for (i, label) in
-                [tr("Film A thickness (per 1024 reference length)"), tr("Film B thickness (per 1024 reference length)")]
-                    .into_iter()
-                    .enumerate()
+            for ((_slot, label), thickness) in [
+                (3, tr("Film A thickness (per 1024 reference length)")),
+                (4, tr("Film B thickness (per 1024 reference length)")),
+            ]
+            .into_iter()
+            .zip(&mut self.draft.thickness)
             {
                 ui.label(label);
-                let _h = ui.add(egui::DragValue::new(&mut self.draft.thickness[i]).range(0..=lab::MAX_THICKNESS));
+                let _h = ui.add(egui::DragValue::new(thickness).range(0..=lab::MAX_THICKNESS));
                 #[cfg(test)]
                 {
-                    self.hits.fields[3 + i] = Some(_h.id);
+                    self.hits.fields[_slot] = Some(_h.id);
                 }
             }
         });
@@ -156,12 +160,12 @@ impl ChannelEnergyPanel {
                 format!("{}: {reason}", tr("Evaluated channel comparison unchanged")),
             );
         }
-        if self.draft != self.evaluated.input {
+        let Some(c) = self.evaluated else { return };
+        if self.draft != c.input {
             ui.small(tr("Draft changed; the following comparison and Copy retain the last admitted inputs until Evaluate succeeds."));
         }
         ui.separator();
         ui.strong(tr("Evaluated virtual inputs (frozen)"));
-        let c = self.evaluated;
         let i = c.input;
         ui.monospace(format!(
             "{} {}/1024 · {} {}/10000 · {} {}/1000000",
@@ -185,9 +189,9 @@ impl ChannelEnergyPanel {
         } else {
             ui.small(tr("Compression is outside this opening-mode comparison. A positive fracture driving energy is not inferred by squaring the negative stress."));
         }
-        for (index, row) in c.rows.into_iter().enumerate() {
+        for (label, row) in [tr("Film A"), tr("Film B")].into_iter().zip(c.rows) {
             ui.separator();
-            ui.strong([tr("Film A"), tr("Film B")][index]);
+            ui.strong(label);
             ui.monospace(format!("{} {}/1024", tr("Evaluated thickness"), row.thickness));
             if let Some(o) = row.opening {
                 ui.monospace(format!(
@@ -234,7 +238,12 @@ impl ChannelEnergyPanel {
             self.hits.copy = Some(copy.rect);
         }
         if copy.clicked() {
-            ui.ctx().copy_text(self.receipt());
+            match Self::receipt(c) {
+                Ok(text) => ui.ctx().copy_text(text),
+                Err(error) => {
+                    ui.colored_label(ui.visuals().error_fg_color, error.to_string());
+                }
+            }
         }
         ui.small(tr("Neither threshold predicts the first flaw, crack spacing, path, speed, branching, delamination, buckling or actual failure. No result is connected to the painting, preferred free strain, curing chemistry, material time, brush, pigment or transport."));
         ui.hyperlink_to(
@@ -335,7 +344,7 @@ mod tests {
         assert_eq!(p.evaluated, old);
         assert_eq!(copy(&mut p, &mut frame), initial);
         evaluate(&mut p, &mut frame);
-        assert_eq!(p.evaluated.rows[1].opening.unwrap().criterion, Criterion::Equal);
+        assert_eq!(p.evaluated.and_then(|c| c.rows[1].opening).map(|o| o.criterion), Some(Criterion::Equal));
         let at = copy(&mut p, &mut frame);
         assert!(at.contains("2\t2048\t247/12500\t1/1\tequal\t1/1600\n"));
         let same = p.evaluated;
@@ -347,8 +356,8 @@ mod tests {
         set(&mut p, 2, 19760, &mut frame);
         set(&mut p, 1, -250, &mut frame);
         evaluate(&mut p, &mut frame);
-        assert_eq!(p.evaluated.input.stress_ratio, -250);
-        assert!(p.evaluated.rows.iter().all(|r| r.opening.is_none()));
+        assert_eq!(p.evaluated.map(|c| c.input.stress_ratio), Some(-250));
+        assert!(p.evaluated.is_some_and(|c| c.rows.iter().all(|r| r.opening.is_none())));
         let compression = copy(&mut p, &mut frame);
         assert!(compression.contains("critical_thickness_normalized\tnone\n"));
         assert!(compression.contains("2\t2048\tnone\tnone\tcompression_outside_opening_model\t1/1600\n"));

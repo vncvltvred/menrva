@@ -1035,7 +1035,9 @@ fn write_mp4_whole(
 /// raw RGBA, and read back from it the same way.
 #[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 mod ffmpeg {
-    use std::io::{ErrorKind, Read, Write};
+    #[cfg(not(target_os = "linux"))]
+    use std::io::Write;
+    use std::io::{ErrorKind, Read};
     use std::path::{Path, PathBuf};
     use std::process::{Child, ChildStdout, Command, Stdio};
 
@@ -1297,10 +1299,10 @@ mod ffmpeg {
                     if !killed && deadline.is_some_and(|t| Instant::now() >= t) {
                         // A process which exits between try_wait and kill
                         // still has its real status collected on the loop.
-                        if let Err(e) = self.child.kill() {
-                            if self.child.try_wait().map_err(|e| e.to_string())?.is_none() {
-                                return Err(format!("ffmpeg termination: {e}"));
-                            }
+                        if let Err(e) = self.child.kill()
+                            && self.child.try_wait().map_err(|e| e.to_string())?.is_none()
+                        {
+                            return Err(format!("ffmpeg termination: {e}"));
                         }
                         killed = true;
                     }
@@ -1600,8 +1602,8 @@ mod ffmpeg {
             return Err("ffmpeg: empty raw frame size".into());
         }
         let mut read = 0usize;
-        while read < rgba.len() {
-            match input.read(&mut rgba[read..]) {
+        while let Some(remaining) = rgba.get_mut(read..).filter(|bytes| !bytes.is_empty()) {
+            match input.read(remaining) {
                 Ok(0) if read == 0 => return Ok(false),
                 Ok(0) => return Err(format!("ffmpeg: incomplete raw frame ({read} of {} bytes)", rgba.len())),
                 Ok(n) => read += n,
@@ -1887,7 +1889,7 @@ mod ffmpeg {
                 panic!("no first video frame");
             };
             assert_eq!((w, h, rgba.len()), (2, 2, 16));
-            for pixel in rgba.chunks_exact(4) {
+            for pixel in rgba.as_chunks::<4>().0 {
                 assert!(pixel[0] > 245 && pixel[1] < 10 && pixel[2] < 10 && pixel[3] == 255, "{pixel:?}");
             }
             assert!(reader.frame(|_| true).unwrap().is_none());
@@ -2265,14 +2267,14 @@ mod ffmpeg {
                     _ => panic!("unknown track header version"),
                 };
             let values = |b: &[u8]| {
-                b[matrix..matrix + 36]
-                    .chunks_exact(4)
-                    .map(|v| i32::from_be_bytes(v.try_into().unwrap()))
-                    .collect::<Vec<_>>()
+                b[matrix..matrix + 36].as_chunks::<4>().0.iter().map(|v| i32::from_be_bytes(*v)).collect::<Vec<_>>()
             };
             assert_eq!(values(&bytes), [65536, 0, 0, 0, 65536, 0, 0, 0, 1073741824]);
-            for (out, v) in
-                bytes[matrix..matrix + 36].chunks_exact_mut(4).zip([0i32, -65536, 0, 65536, 0, 0, 0, 0, 1073741824])
+            for (out, v) in bytes[matrix..matrix + 36]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip([0i32, -65536, 0, 65536, 0, 0, 0, 0, 1073741824])
             {
                 out.copy_from_slice(&v.to_be_bytes());
             }

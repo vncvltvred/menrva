@@ -890,7 +890,10 @@ impl Input {
                 true
             }
             WindowEvent::PinchGesture { delta, phase, .. } => {
-                let Some(p) = self.cursor.filter(|p| !over(*p)) else { return false };
+                if !(*delta as f32).is_finite() {
+                    return false;
+                }
+                let Some(p) = self.cursor.filter(|p| !consumed && !over(*p)) else { return false };
                 session.view_gesture(p.0, p.1, 0.0, 0.0, (1.0 + *delta as f32).max(0.01), 0.0);
                 // let go near a right angle, the canvas turns onto it, as after fingers (unless a
                 // plugin keeps gestures from turning it)
@@ -900,7 +903,10 @@ impl Input {
                 true
             }
             WindowEvent::RotationGesture { delta, phase, .. } => {
-                let Some(p) = self.cursor.filter(|p| !over(*p)) else { return false };
+                if !delta.is_finite() {
+                    return false;
+                }
+                let Some(p) = self.cursor.filter(|p| !consumed && !over(*p)) else { return false };
                 // a plugin may keep gestures from turning the canvas
                 if session.gesture_turn_locked() {
                     return true;
@@ -2579,5 +2585,47 @@ mod tests {
             }
         }
         session.export_png(format!("{dir}/whole-pixels.png")).unwrap();
+    }
+
+    #[test]
+    fn trackpad_view_gestures_respect_interface_capture_even_over_the_canvas() {
+        let session = shown();
+        let mut input = Input::default();
+        mouse_to(&mut input, &session, 200., 150.);
+        let device_id = DeviceId::dummy();
+        let phase = TouchPhase::Moved;
+        for event in [
+            WindowEvent::PinchGesture { device_id, delta: 0.25, phase },
+            WindowEvent::RotationGesture { device_id, delta: 15., phase },
+        ] {
+            let before = session.view_matrix();
+            assert!(!input.on_event(&session, &event, true, |_| false));
+            assert!(!input.on_event(&session, &event, false, |_| true));
+            assert_eq!(session.view_matrix(), before);
+            assert!(input.on_event(&session, &event, false, |_| false));
+            assert_ne!(session.view_matrix(), before);
+        }
+    }
+
+    #[test]
+    fn invalid_trackpad_deltas_do_not_cancel_a_pending_turn_or_zoom_the_canvas() {
+        let session = shown();
+        let mut input = Input::default();
+        mouse_to(&mut input, &session, 200., 150.);
+        let device_id = DeviceId::dummy();
+        let phase = TouchPhase::Moved;
+        session.turn_view_to(0.5);
+        let before = session.view_matrix();
+        for event in [
+            WindowEvent::PinchGesture { device_id, delta: f64::NAN, phase },
+            WindowEvent::PinchGesture { device_id, delta: f64::INFINITY, phase },
+            WindowEvent::PinchGesture { device_id, delta: f64::MAX, phase },
+            WindowEvent::RotationGesture { device_id, delta: f32::NAN, phase },
+        ] {
+            let changed = input.on_event(&session, &event, false, |_| false);
+            assert_eq!(session.view_matrix(), before);
+            assert!((session.view_turn() - 0.5).abs() < 1e-5);
+            assert!(!changed);
+        }
     }
 }

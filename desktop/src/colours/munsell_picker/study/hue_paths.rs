@@ -218,8 +218,7 @@ mod tests {
         let ctx = Context::default();
         crate::look::install_fonts(&ctx);
         let session = CanvasSession::new(32, 32);
-        let mut colours = Colours::default();
-        colours.mode = Mode::Munsell;
+        let mut colours = Colours { mode: Mode::Munsell, ..Default::default() };
         let current = 0x35547B;
         colours.set_rgb(&session, current);
         session.set_brush_opacity(0.37);
@@ -241,7 +240,14 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    colours.munsell.ramp(ui, 300., Id::new("equal-Y chroma path"), index, Reference::Chroma, &palettes)
+                    colours.munsell.ramp(
+                        ui,
+                        300.,
+                        Id::unique("equal-Y chroma path"),
+                        index,
+                        Reference::Chroma,
+                        &palettes,
+                    )
                 },
             )
         };

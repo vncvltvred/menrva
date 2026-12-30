@@ -16,8 +16,7 @@ struct RowGround {
 
     /// The ground of the row at `row` on the window (`scale`: how much bigger than laid out it shows).
     @MainActor init?(_ row: CGRect, scale: CGFloat) {
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        guard let window = scenes.compactMap(\.keyWindow).first else { return nil }
+        guard let window = menrvaApplicationScene()?.keyWindow else { return nil }
         let (wide, inset) = (1 * scale, 2 * scale)
         let size = CGSize(width: wide, height: row.height - inset * 2)
         guard size.height > 0, window.bounds.contains(row) else { return nil }

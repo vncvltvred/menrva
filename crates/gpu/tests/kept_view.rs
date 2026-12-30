@@ -689,6 +689,33 @@ fn copies_there_is_no_room_for_are_done_without_and_a_trim_lets_them_go() {
     assert_eq!(apart(&from_copies, &read(&gpu, &target)), (0, 0));
 }
 
+#[test]
+fn trimming_a_resting_view_releases_and_rebuilds_its_picture() {
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    let (size, screen_size) = ((512, 384), (197, 143));
+    let target = screen(&gpu, screen_size, wgpu::TextureFormat::Rgba8Unorm);
+    let shown = about((256.0, 192.0), 0.4, 0.1, screen_size);
+    let (mut canvas, mut doc) = canvas_shown(&gpu, size, &drawing(size), From::Composite);
+    canvas.keep_shown(true);
+    frame(&gpu, &mut canvas, &mut doc, &target, shown);
+    let exact = read(&gpu, &target);
+    for _ in 0..2 {
+        for _ in 0..3 {
+            frame(&gpu, &mut canvas, &mut doc, &target, shown);
+        }
+        assert!(canvas.last_shown_cost().kept > 0);
+        assert_eq!(apart(&exact, &read(&gpu, &target)), (0, 0));
+        let before = canvas.texture_bytes();
+        canvas.let_go_of_spares();
+        let bytes = u64::from(screen_size.0) * u64::from(screen_size.1) * 4;
+        assert!(before >= canvas.texture_bytes() + bytes);
+        frame(&gpu, &mut canvas, &mut doc, &target, shown);
+        assert_eq!(canvas.last_shown_cost().kept, 0);
+        assert_eq!(apart(&exact, &read(&gpu, &target)), (0, 0));
+    }
+}
+
 /// What a pinch's frame costs on a big tablet's screen (3200 by 2136) over a canvas of 4096 by 4096,
 /// a panel's frosted glass and the sliders' over it, from the composite itself, from finer copies and
 /// from the 4 taps': 60 frames of a pinch from 100% to 15% sent and waited for ten at a time, in turns,

@@ -1,5 +1,6 @@
 package hex.vncvltvred.menrva.gallery
 
+import hex.vncvltvred.menrva.canvas.FullImportOwner
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -133,7 +134,18 @@ class GalleryPaletteInputTest {
         val mini = File("../../mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniViewModel.kt").readText()
         val shared = File("$root/gallery/InstallationPalettes.kt").readText()
         val capture = File("$root/gallery/GalleryPaletteInput.kt").readText()
-        assertTrue(full.contains("importPaletteAdmission?.cancel()"))
+        val owner = FullImportOwner<Unit>()
+        val ticket = requireNotNull(owner.claim())
+        val previousCard = ticket.startCard()
+        val card = ticket.startCard()
+        assertFalse(owner.cancel(ticket.identity, previousCard))
+        assertFalse(owner.cancel(Any(), card))
+        assertTrue(ticket.paletteAdmission.active())
+        assertTrue(owner.cancel(ticket.identity, card))
+        assertFalse(ticket.paletteAdmission.active())
+        assertFalse(owner.cancel(ticket.identity, card))
+        assertTrue(full.contains("if (importOwner.cancel(shown.owner, shown.card)) importShown = null"))
+        assertTrue(full.contains("val admission = operation.paletteAdmission"))
         assertTrue(full.contains("paletteStore.importStagedSwatches(stage, name, first = false, admit = admission::active)"))
         assertTrue(mini.contains("palettes.importStagedFile(stage, result.name).await()"))
         assertTrue(mini.contains("ZipKind.Swatches -> return selected?.takeStage()"))

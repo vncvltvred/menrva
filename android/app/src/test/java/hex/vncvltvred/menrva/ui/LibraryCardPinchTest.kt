@@ -75,18 +75,18 @@ class LibraryCardPinchTest {
 
     private fun begin(x: Float = .5f) {
         compose.onNodeWithTag("cards").performTouchInput {
-            val at = Offset(size.width * x, size.height * .5f)
-            down(0, at - Offset(0f, size.height * .1f))
-            down(1, at + Offset(0f, size.height * .1f))
+            val at = Offset(this.width * x, this.height * .5f)
+            down(0, at - Offset(0f, this.height * .1f))
+            down(1, at + Offset(0f, this.height * .1f))
         }
         compose.waitForIdle()
     }
 
     private fun spread(x: Float = .5f) {
         compose.onNodeWithTag("cards").performTouchInput {
-            val at = Offset(size.width * x, size.height * .5f)
-            updatePointerTo(0, at - Offset(0f, size.height * .3f))
-            updatePointerTo(1, at + Offset(0f, size.height * .3f))
+            val at = Offset(this.width * x, this.height * .5f)
+            updatePointerTo(0, at - Offset(0f, this.height * .3f))
+            updatePointerTo(1, at + Offset(0f, this.height * .3f))
             move()
         }
         compose.waitForIdle()

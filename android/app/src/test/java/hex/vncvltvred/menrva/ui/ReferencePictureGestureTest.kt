@@ -131,10 +131,10 @@ class ReferencePictureGestureTest {
                 // These native historical positions crossed slop even though the latest is back.
                 moveWithHistory(
                     relativeHistoricalTimes = listOf(-10L, -5L),
-                    historicalCoordinates = listOf(center + Offset(size.width * 0.25f, 0f), center),
+                    historicalCoordinates = listOf(center + Offset(this.width * 0.25f, 0f), center),
                     delayMillis = 30L,
                 )
-                moveTo(center + Offset(size.width * 0.20f, 0f))
+                moveTo(center + Offset(this.width * 0.20f, 0f))
                 up()
             }
             compose.runOnIdle {
@@ -149,9 +149,9 @@ class ReferencePictureGestureTest {
                 up()
                 advanceEventTime(100L)
                 down(0, center)
-                down(1, center + Offset(size.width * 0.15f, 0f))
-                updatePointerTo(0, center - Offset(size.width * 0.15f, 0f))
-                updatePointerTo(1, center + Offset(size.width * 0.30f, 0f))
+                down(1, center + Offset(this.width * 0.15f, 0f))
+                updatePointerTo(0, center - Offset(this.width * 0.15f, 0f))
+                updatePointerTo(1, center + Offset(this.width * 0.30f, 0f))
                 move()
                 up(1)
                 up(0)

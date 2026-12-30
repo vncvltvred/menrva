@@ -24,7 +24,7 @@ struct Hits {
 pub(super) struct LifetimePanel {
     enabled: bool,
     draft: Input,
-    admitted: Report,
+    admitted: Option<Report>,
     notice: Option<Error>,
     #[cfg(test)]
     hits: Hits,
@@ -33,11 +33,20 @@ pub(super) struct LifetimePanel {
 impl Default for LifetimePanel {
     fn default() -> Self {
         let draft = Input::default();
+        Self::with_initial(draft, lab::evaluate(draft))
+    }
+}
+impl LifetimePanel {
+    fn with_initial(draft: Input, result: Result<Report, Error>) -> Self {
+        let (admitted, notice) = match result {
+            Ok(report) => (Some(report), None),
+            Err(error) => (None, Some(error)),
+        };
         Self {
             enabled: false,
             draft,
-            admitted: lab::evaluate(draft).expect("bounded authored decay example"), // i18n: literal — invariant.
-            notice: None,
+            admitted,
+            notice,
             #[cfg(test)]
             hits: Hits::default(),
         }
@@ -48,7 +57,7 @@ impl LifetimePanel {
     fn evaluate(&mut self) {
         match lab::evaluate(self.draft) {
             Ok(report) => {
-                self.admitted = report;
+                self.admitted = Some(report);
                 self.notice = None;
             }
             Err(error) => self.notice = Some(error),
@@ -61,68 +70,68 @@ impl LifetimePanel {
     }
     #[cfg(test)]
     pub(super) fn fixture_report(&self) -> Report {
-        self.admitted
+        self.admitted.expect("admitted test report") // i18n: literal — test diagnostic.
     }
 
-    fn receipt(&self) -> String {
-        let r = self.admitted;
+    fn receipt(&self) -> Result<String, std::fmt::Error> {
+        let r = self.admitted.ok_or(std::fmt::Error)?;
         let p = r.input;
         let [a, b, c] = r.corrected;
         let n = super::receipt_number;
         let mut s = String::new();
-        writeln!(&mut s, "menrva_authored_fluorescence_gate_study_v1").unwrap();
-        writeln!(&mut s, "scope\tauthored_ideal_integrated_decay_counts_not_measured_FLIM").unwrap();
-        writeln!(&mut s,"excitation_assumption\tideal_impulse_no_overlapping_pulses\ninstrument_response\tnot_measured_or_modeled\nuncertainty\tnot_provided_or_inferred").unwrap();
+        writeln!(&mut s, "menrva_authored_fluorescence_gate_study_v1")?;
+        writeln!(&mut s, "scope\tauthored_ideal_integrated_decay_counts_not_measured_FLIM")?;
+        writeln!(
+            &mut s,
+            "excitation_assumption\tideal_impulse_no_overlapping_pulses\ninstrument_response\tnot_measured_or_modeled\nuncertainty\tnot_provided_or_inferred"
+        )?;
         writeln!(
             &mut s,
             "software_gate_width_ps_bounds\t1\t{}\nsoftware_count_bounds\t0\t{}",
             lab::MAX_GATE_PS,
             lab::MAX_COUNT
-        )
-        .unwrap();
+        )?;
         writeln!(
             &mut s,
             "common_gate_width_ps\t{}\nstart_separation_ps\t{}\nbackground_count_each_gate\t{}",
             p.gate_ps, p.gate_ps, p.background
-        )
-        .unwrap();
-        writeln!(&mut s, "gate\tstart_ps\tend_ps\tauthored_observed_count\tbackground_corrected_count").unwrap();
-        for j in 0..3 {
+        )?;
+        writeln!(&mut s, "gate\tstart_ps\tend_ps\tauthored_observed_count\tbackground_corrected_count")?;
+        for (j, (observed, corrected)) in p.observed.into_iter().zip(r.corrected).enumerate() {
             writeln!(
                 &mut s,
                 "{}\t{}\t{}\t{}\t{}",
                 j + 1,
                 j as u32 * p.gate_ps,
                 (j + 1) as u32 * p.gate_ps,
-                p.observed[j],
-                r.corrected[j]
-            )
-            .unwrap();
+                observed,
+                corrected
+            )?;
         }
-        writeln!(&mut s, "pair\texact_integrated_ratio\tratio_f64\tapparent_lifetime_ns").unwrap();
-        for (j, (hi, lo)) in [(a, b), (b, c)].into_iter().enumerate() {
-            writeln!(&mut s, "{}-{}\t{lo}/{hi}\t{}\t{}", j + 1, j + 2, n(r.ratios[j]), n(r.apparent_ns[j])).unwrap();
+        writeln!(&mut s, "pair\texact_integrated_ratio\tratio_f64\tapparent_lifetime_ns")?;
+        for (j, (((hi, lo), ratio), apparent)) in
+            [(a, b), (b, c)].into_iter().zip(r.ratios).zip(r.apparent_ns).enumerate()
+        {
+            writeln!(&mut s, "{}-{}\t{lo}/{hi}\t{}\t{}", j + 1, j + 2, n(ratio), n(apparent))?;
         }
         writeln!(
             &mut s,
             "predicted_third_corrected_exact\t{}/{a}\npredicted_third_corrected_f64\t{}",
             r.expected_third_numerator,
             n(r.expected_third)
-        )
-        .unwrap();
+        )?;
         writeln!(
             &mut s,
             "observed_minus_predicted_third_corrected_exact\t{}/{a}\nobserved_minus_predicted_third_corrected_f64\t{}",
             r.residual_numerator,
             n(r.residual)
-        )
-        .unwrap();
-        writeln!(&mut s, "exact_geometric_progression\t{}", r.common_ns.is_some()).unwrap();
+        )?;
+        writeln!(&mut s, "exact_geometric_progression\t{}", r.common_ns.is_some())?;
         match r.common_ns {
-            Some(t) => writeln!(&mut s, "common_ideal_lifetime_ns\t{}", n(t)).unwrap(),
-            None => writeln!(&mut s, "common_ideal_lifetime_ns\tundefined_exact_model_mismatch").unwrap(),
+            Some(t) => writeln!(&mut s, "common_ideal_lifetime_ns\t{}", n(t))?,
+            None => writeln!(&mut s, "common_ideal_lifetime_ns\tundefined_exact_model_mismatch")?,
         }
-        s
+        Ok(s)
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui) {
@@ -151,15 +160,16 @@ impl LifetimePanel {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            for (j, label) in [tr("Gate 1 observed count"), tr("Gate 2 observed count"), tr("Gate 3 observed count")]
-                .into_iter()
-                .enumerate()
+            for ((_j, label), observed) in
+                [(0, tr("Gate 1 observed count")), (1, tr("Gate 2 observed count")), (2, tr("Gate 3 observed count"))]
+                    .into_iter()
+                    .zip(&mut self.draft.observed)
             {
                 ui.label(label);
-                let _field = ui.add(egui::DragValue::new(&mut self.draft.observed[j]).range(0..=lab::MAX_COUNT));
+                let _field = ui.add(egui::DragValue::new(observed).range(0..=lab::MAX_COUNT));
                 #[cfg(test)]
                 {
-                    self.hits.fields[j + 2] = Some(_field.id);
+                    self.hits.fields[_j + 2] = Some(_field.id);
                 }
             }
         });
@@ -192,17 +202,21 @@ impl LifetimePanel {
             };
             ui.colored_label(
                 ui.visuals().warn_fg_color,
-                format!("{}: {why}", tr("Evaluated fluorescence gates unchanged")),
+                if self.admitted.is_some() {
+                    format!("{}: {why}", tr("Evaluated fluorescence gates unchanged"))
+                } else {
+                    why.to_owned()
+                },
             );
         }
-        if self.draft != self.admitted.input {
+        let Some(r) = self.admitted else { return };
+        if self.draft != r.input {
             ui.small(tr(
                 "Draft changed; this chart, lifetime and Copy retain the last admitted counts until Evaluate succeeds.",
             ));
         }
         ui.separator();
         ui.strong(tr("Evaluated authored gates (frozen)"));
-        let r = self.admitted;
         let p = r.input;
         ui.monospace(format!(
             "{} {} ps · {} {}",
@@ -228,31 +242,34 @@ impl LifetimePanel {
                 ui.label(label);
             }
         });
-        for (j, label) in
-            [tr("Evaluated gate 1"), tr("Evaluated gate 2"), tr("Evaluated gate 3")].into_iter().enumerate()
+        for (j, ((label, observed), corrected)) in
+            [tr("Evaluated gate 1"), tr("Evaluated gate 2"), tr("Evaluated gate 3")]
+                .into_iter()
+                .zip(p.observed)
+                .zip(r.corrected)
+                .enumerate()
         {
             ui.monospace(format!(
                 "{label} · {}–{} ps · {} {} · {} {}",
                 j as u32 * p.gate_ps,
                 (j + 1) as u32 * p.gate_ps,
                 tr("Observed"),
-                p.observed[j],
+                observed,
                 tr("Corrected"),
-                r.corrected[j]
+                corrected
             ));
         }
         ui.separator();
-        for (j, label) in
-            [tr("Apparent lifetime, gates 1–2"), tr("Apparent lifetime, gates 2–3")].into_iter().enumerate()
+        let [a, b, c] = r.corrected;
+        for (((label, (hi, lo)), ratio), apparent) in
+            [tr("Apparent lifetime, gates 1–2"), tr("Apparent lifetime, gates 2–3")]
+                .into_iter()
+                .zip([(a, b), (b, c)])
+                .zip(r.ratios)
+                .zip(r.apparent_ns)
         {
-            ui.monospace(format!("{label} · {:.9e} ns", r.apparent_ns[j]));
-            ui.monospace(format!(
-                "{} {}/{} ≈ {:.9e}",
-                tr("Exact integrated ratio"),
-                r.corrected[j + 1],
-                r.corrected[j],
-                r.ratios[j]
-            ));
+            ui.monospace(format!("{label} · {:.9e} ns", apparent));
+            ui.monospace(format!("{} {}/{} ≈ {:.9e}", tr("Exact integrated ratio"), lo, hi, ratio));
         }
         ui.monospace(format!(
             "{} {}/{} ≈ {:.9e}",
@@ -290,7 +307,12 @@ impl LifetimePanel {
             self.hits.copy = Some(copy.rect);
         }
         if copy.clicked() {
-            ui.ctx().copy_text(self.receipt());
+            match self.receipt() {
+                Ok(text) => ui.ctx().copy_text(text),
+                Err(error) => {
+                    ui.colored_label(ui.visuals().warn_fg_color, error.to_string());
+                }
+            }
         }
         ui.small(tr("No actual instrument response, repeated excitation, detector timing/gain, shot noise, uncertain background, multiexponential fit, filters or specimen effects are modeled. Lifetime and count precision are not uncertainty estimates; uncertainty is unknown. Real material identification requires calibrated timing and response, acquisition metadata, experiment-specific error estimates and independent evidence. This is not FLIM acquisition, varnish identification, pigment chemistry, colorimetry or a paint operation."));
         ui.hyperlink_to(
@@ -451,7 +473,7 @@ mod tests {
                 .unwrap()
         };
         close(prediction(&out), signal[2].top());
-        let initial = panel.admitted;
+        let initial = panel.admitted.unwrap();
         let first = copy(&mut panel, &mut frame);
         assert!(first.contains("1\t0\t2000\t105\t100\n"));
         assert!(first.contains("3\t4000\t6000\t30\t25\n"));
@@ -467,8 +489,8 @@ mod tests {
         set(&mut panel, 4, 40, &mut frame);
         assert_eq!(copy(&mut panel, &mut frame), first);
         let _ = run(&mut panel, &mut frame);
-        assert_eq!(panel.admitted.residual, 10.);
-        assert!(panel.admitted.common_ns.is_none());
+        assert_eq!(panel.admitted.unwrap().residual, 10.);
+        assert!(panel.admitted.unwrap().common_ns.is_none());
         let out = frame(&mut panel, vec![]);
         let signal = bars(&out, SIGNAL, panel.hits.chart.unwrap());
         assert_eq!(signal.len(), 3);
@@ -496,7 +518,36 @@ mod tests {
         set(&mut panel, 0, 2000, &mut frame);
         let _ = run(&mut panel, &mut frame);
         assert_eq!(panel.notice, None);
-        assert_eq!(panel.admitted, initial);
+        assert_eq!(panel.admitted, Some(initial));
         assert_eq!(copy(&mut panel, &mut frame), first);
+    }
+
+    #[test]
+    fn default_failure_recovery_retention() {
+        let i = Input::default();
+        let p = LifetimePanel::default();
+        let expected = lab::evaluate(i).unwrap();
+        assert_eq!(p.admitted, Some(expected));
+        assert!(p.notice.is_none());
+        let text = p.receipt().unwrap();
+        let mut q = LifetimePanel::with_initial(i, Err(Error::GateWidth));
+        assert!(q.admitted.is_none());
+        assert_eq!(q.notice, Some(Error::GateWidth));
+        assert!(q.receipt().is_err());
+        q.enabled = true;
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| q.show(ui));
+        assert!(q.hits.evaluate.is_some() && q.hits.copy.is_none() && q.hits.chart.is_none());
+        q.draft.gate_ps = 0;
+        q.evaluate();
+        assert!(q.admitted.is_none());
+        q.draft = i;
+        q.evaluate();
+        assert_eq!(q.receipt().unwrap(), text);
+        assert!(q.notice.is_none());
+        q.draft.observed[2] = 0;
+        q.evaluate();
+        assert!(q.notice.is_some());
+        assert_eq!(q.receipt().unwrap(), text);
     }
 }

@@ -133,10 +133,11 @@ impl Draft {
         if self.provenance.chars().count() > MAX_PROVENANCE || self.provenance.chars().any(char::is_control) {
             return Err(Problem::Provenance);
         }
-        let mut values = [0.; 6];
-        for i in self.active() {
-            let field = Field::ALL[i];
-            let raw = &self.values[i];
+        let mut quantities = self.units.map(|unit| Quantity { value: 0., unit });
+        for (i, ((field, raw), quantity)) in Field::ALL.into_iter().zip(&self.values).zip(&mut quantities).enumerate() {
+            if !self.active().contains(&i) {
+                continue;
+            }
             if raw.len() > MAX_NUMBER || raw.chars().any(char::is_control) {
                 return Err(Problem::Number(field));
             }
@@ -148,12 +149,14 @@ impl Draft {
             if val == 0. && token.bytes().take_while(|&b| b != b'e' && b != b'E').any(|b| matches!(b, b'1'..=b'9')) {
                 return Err(Problem::Underflow(field));
             }
-            values[i] = val;
+            quantity.value = val;
         }
-        let q = |i: usize| Quantity { value: values[i], unit: self.units[i] };
-        let strip = Strip { width: q(0), thickness: q(1), modulus: q(2), angle: q(3) };
-        let mode =
-            if self.choice == Choice::Forward { Mode::EnergyFromForce(q(4)) } else { Mode::ForceForEnergy(q(5)) };
+        let [width, thickness, modulus, angle, force, energy] = quantities;
+        let strip = Strip { width, thickness, modulus, angle };
+        let mode = match self.choice {
+            Choice::Forward => Mode::EnergyFromForce(force),
+            Choice::Inverse => Mode::ForceForEnergy(energy),
+        };
         Ok(Input { strip, mode })
     }
 }
@@ -201,13 +204,12 @@ impl Report {
             DOI,
             tr("Source values and entered units")
         ); // i18n: literal
-        for i in self.draft.active() {
-            out.push_str(&format!(
-                "\n{}: {} {}",
-                field_label(Field::ALL[i]),
-                self.draft.values[i].trim(),
-                self.draft.units[i].symbol()
-            ));
+        for (i, ((field, raw), unit)) in
+            Field::ALL.into_iter().zip(&self.draft.values).zip(self.draft.units).enumerate()
+        {
+            if self.draft.active().contains(&i) {
+                out.push_str(&format!("\n{}: {} {}", field_label(field), raw.trim(), unit.symbol()));
+            }
         } // i18n: literal
         out.push_str(&format!(
             "\n{}: {}",
@@ -337,7 +339,7 @@ impl KendallPeelPanel {
         });
         let prior = self.draft.clone();
         ui.horizontal_wrapped(|ui| {
-            for (_i, m) in [Choice::Forward, Choice::Inverse].into_iter().enumerate() {
+            for (_i, m) in [(0, Choice::Forward), (1, Choice::Inverse)] {
                 let _r = ui.selectable_value(&mut self.draft.choice, m, m.label());
                 #[cfg(test)]
                 {
@@ -351,13 +353,18 @@ impl KendallPeelPanel {
                 "Every edit remains synthetic-derived until the explicit clear action starts a new user-entered strip.",
             ));
         }
-        for i in self.draft.active() {
-            let field = Field::ALL[i];
+        let active = self.draft.active();
+        for (i, ((field, value), u)) in
+            Field::ALL.into_iter().zip(&mut self.draft.values).zip(&mut self.draft.units).enumerate()
+        {
+            if !active.contains(&i) {
+                continue;
+            }
             ui.push_id(("kendall_input", i), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(field_label(field));
                     let _r = ui.add(
-                        TextEdit::singleline(&mut self.draft.values[i])
+                        TextEdit::singleline(value)
                             .hint_text(tr("Required"))
                             .desired_width(114.)
                             .char_limit(MAX_NUMBER),
@@ -367,9 +374,8 @@ impl KendallPeelPanel {
                         self.fields[i] = Some(_r.rect);
                         self.unit_choices[i] = [None; 5];
                     }
-                    let u = &mut self.draft.units[i];
                     let _menu = ComboBox::from_id_salt("unit").selected_text(u.symbol()).show_ui(ui, |ui| {
-                        for (_j, &v) in Unit::for_dimension(field.dimension()).iter().enumerate() {
+                        for (_j, &v) in (0..).zip(Unit::for_dimension(field.dimension())) {
                             let _r = ui.selectable_value(u, v, v.symbol());
                             #[cfg(test)]
                             {

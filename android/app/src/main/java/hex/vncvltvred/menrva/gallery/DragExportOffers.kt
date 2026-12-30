@@ -101,6 +101,7 @@ internal class DragExportFile private constructor(
     private val file: File,
     private val directory: DragDirectoryStamp,
     private val original: DragFileStamp,
+    private val retirement: GalleryFileRetirement?,
 ) {
     private fun owned(): Boolean {
         val parent = file.parentFile ?: return false
@@ -120,11 +121,7 @@ internal class DragExportFile private constructor(
 
     fun abandon() {
         val parent = file.parentFile ?: return
-        if (owned()) {
-            runCatching { Os.unlink(file.path) }.onSuccess {
-                if (dragDirectoryStamp(parent) == directory) parent.delete()
-            }
-        }
+        if (retirement?.delete(::owned) == true && dragDirectoryStamp(parent) == directory) parent.delete()
     }
 
     companion object {
@@ -132,7 +129,8 @@ internal class DragExportFile private constructor(
             val parent = file.parentFile ?: return null
             val directory = dragDirectoryStamp(parent) ?: return null
             val stamp = dragFileStamp(file) ?: return null
-            return DragExportFile(file, directory, stamp)
+            val retirement = GalleryFileRetirement.capture(file)
+            return DragExportFile(file, directory, stamp, retirement).takeIf { it.owned() }
         }
     }
 }

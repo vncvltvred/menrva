@@ -46,14 +46,17 @@ impl<'a> StrictZipReader<'a> {
         let bytes = source.get(at, dir_len)?;
         let central = central_entries(&bytes, count, max_entry.min(MAX_ENTRY))?;
         let mut order: Vec<usize> = (0..central.len()).collect();
-        order.sort_unstable_by_key(|&i| central[i].entry.local);
-        if order.first().map_or(at, |&i| central[i].entry.local) != 0 {
+        let local = |&i: &usize| central.get(i).map(|c| c.entry.local);
+        order.sort_unstable_by_key(local);
+        // Only the end of the physical inventory falls back to the directory.
+        // An invalid central index must fail admission instead.
+        let boundary = |pos| order.get(pos).map_or(Some(at), local);
+        if boundary(0)? != 0 {
             return None;
         }
         let mut data = vec![0; central.len()];
         for (k, &i) in order.iter().enumerate() {
-            let boundary = order.get(k + 1).map_or(at, |&next| central[next].entry.local);
-            data[i] = local_record(&source, &central[i], boundary)?;
+            *data.get_mut(i)? = local_record(&source, central.get(i)?, boundary(k + 1)?)?;
         }
         let entries: Vec<Entry> = central.into_iter().map(|c| c.entry).collect();
         let mut by_name = HashMap::with_capacity(entries.len());
@@ -230,10 +233,10 @@ fn directory_layout(source: &Source<'_>, max_entries: usize) -> Option<(u64, usi
     let wide_layout = (|| {
         let locator = locator.as_ref()?;
         let locator_at = locator_at?;
-        if u32le(&locator, 4)? != 0 || u32le(&locator, 16)? != 1 {
+        if u32le(locator, 4)? != 0 || u32le(locator, 16)? != 1 {
             return None;
         }
-        let record_at = u64le(&locator, 8)?;
+        let record_at = u64le(locator, 8)?;
         let record = source.get(record_at, 56)?;
         if u32le(&record, 0)? != 0x0606_4B50 {
             return None;
@@ -486,4 +489,20 @@ fn local_record(source: &Source<'_>, central: &Central, boundary: u64) -> Option
         (u64::from(u32le(tail, 4)?), u64::from(u32le(tail, 8)?))
     };
     (compressed == e.compressed && size == e.size).then_some(start)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StrictZipReader;
+
+    #[test]
+    fn empty_inventory_starts_at_zero_and_cannot_hide_a_prefix() {
+        let mut end = [0u8; 22];
+        end[..4].copy_from_slice(&0x0605_4B50u32.to_le_bytes());
+        let empty = StrictZipReader::new(&end, 0, 0).unwrap();
+        assert_eq!(empty.names().count(), 0);
+        end[16..20].copy_from_slice(&1u32.to_le_bytes());
+        let prefixed = [b"x".as_slice(), &end].concat();
+        assert!(StrictZipReader::new(&prefixed, 0, 0).is_none());
+    }
 }

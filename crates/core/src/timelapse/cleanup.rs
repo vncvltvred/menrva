@@ -159,7 +159,7 @@ impl ExactFile {
             if read > self.stamp.len {
                 return Err(changed());
             }
-            hash.update(&block[..n]);
+            hash.update(block.get(..n).ok_or_else(changed)?);
         }
         if read != self.stamp.len {
             return Err(changed());
@@ -352,7 +352,7 @@ pub struct TimeLapseCleanup {
 /// Common 16x16 cells with 6x6 samples each, identical to Android's
 /// existing comparison. This is a conservative lossy visual plausibility
 /// check, not a proof of identical lossless pixels.
-fn cells(width: u32, height: u32, mut at: impl FnMut(usize, usize) -> [u8; 3]) -> Option<Vec<u8>> {
+fn cells(width: u32, height: u32, mut at: impl FnMut(usize, usize) -> Option<[u8; 3]>) -> Option<Vec<u8>> {
     if width == 0 || height == 0 || width > MAX_EDGE || height > MAX_EDGE {
         return None;
     }
@@ -362,7 +362,7 @@ fn cells(width: u32, height: u32, mut at: impl FnMut(usize, usize) -> [u8; 3]) -
         let y = point(j, height);
         for i in 0..GRID {
             let cell = (j / POINTS * CELLS + i / POINTS) * 3;
-            for (sum, c) in sums[cell..cell + 3].iter_mut().zip(at(point(i, width), y)) {
+            for (sum, c) in sums.get_mut(cell..cell + 3)?.iter_mut().zip(at(point(i, width), y)?) {
                 *sum += u32::from(c);
             }
         }
@@ -375,7 +375,7 @@ pub fn time_lapse_verification_cells(rgba: &[u8], width: u32, height: u32) -> Op
     }
     cells(width, height, |x, y| {
         let at = (y * width as usize + x) * 4;
-        [rgba[at], rgba[at + 1], rgba[at + 2]]
+        rgba.get(at..at + 3)?.try_into().ok()
     })
 }
 fn still_cells(bytes: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
@@ -398,11 +398,11 @@ fn still_cells(bytes: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
     let fitted = image::imageops::resize(&pic, dw, dh, image::imageops::FilterType::Triangle);
     let (x0, y0) = (((w - dw) / 2) as usize, ((h - dh) / 2) as usize);
     cells(w, h, |x, y| {
-        if x >= x0 && x - x0 < dw as usize && y >= y0 && y - y0 < dh as usize {
+        Some(if x >= x0 && x - x0 < dw as usize && y >= y0 && y - y0 < dh as usize {
             fitted.get_pixel((x - x0) as u32, (y - y0) as u32).0
         } else {
             [255; 3]
-        }
+        })
     })
 }
 fn apart(a: &[u8], b: &[u8]) -> bool {
@@ -410,7 +410,7 @@ fn apart(a: &[u8], b: &[u8]) -> bool {
         return true;
     }
     let (mut sum, mut off) = (0usize, 0usize);
-    for (a, b) in a.chunks_exact(3).zip(b.chunks_exact(3)) {
+    for (a, b) in a.as_chunks::<3>().0.iter().zip(b.as_chunks::<3>().0) {
         let mut most = 0u8;
         for (&a, &b) in a.iter().zip(b) {
             let d = a.abs_diff(b);

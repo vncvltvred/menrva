@@ -562,7 +562,7 @@ impl Canvas {
                         || id.0 <= super::store::PLANE_IDS
                         || id.0 - super::store::PLANE_IDS > history.next_plane
                 })
-                || s.planes.iter().enumerate().any(|(i, id)| s.planes[..i].contains(id))
+                || s.planes.iter().enumerate().any(|(i, id)| s.planes.iter().take(i).any(|other| other == id))
             {
                 return Err(invalid());
             }
@@ -579,7 +579,7 @@ impl Canvas {
             if groups
                 .iter()
                 .enumerate()
-                .any(|(i, (_, ids))| groups[..i].iter().any(|(_, old)| old.iter().any(|id| ids.contains(id))))
+                .any(|(i, (_, ids))| groups.iter().take(i).any(|(_, old)| old.iter().any(|id| ids.contains(id))))
             {
                 return Err(invalid());
             }
@@ -630,7 +630,7 @@ impl Canvas {
                         if !pixels.as_it_is.is_empty() {
                             return Err(invalid());
                         }
-                        copies[role].push(pixels.rows);
+                        copies.get_mut(role).ok_or_else(invalid)?.push(pixels.rows);
                     }
                     let count = copies.first().map_or(0, Vec::len);
                     if copies.iter().any(|v| v.len() != count) {
@@ -645,7 +645,8 @@ impl Canvas {
                         return Err(invalid());
                     }
                     for n in 0..count {
-                        let set: Vec<Vec<u8>> = copies.iter().map(|v| v[n].clone()).collect();
+                        let set: Vec<Vec<u8>> =
+                            copies.iter().map(|v| v.get(n).cloned().ok_or_else(invalid)).collect::<Result<_, _>>()?;
                         if !super::valid_oil_material_planes(&set, area) {
                             return Err(invalid());
                         }
@@ -680,12 +681,8 @@ impl Canvas {
                 return Err(invalid());
             }
             let scalar = |p: &[u8]| {
-                p.chunks_exact(4).all(|q| {
-                    let [r, g, b, a] = q else {
-                        return false;
-                    };
-                    r == a && g == a && b == a
-                })
+                let (pixels, _) = p.as_chunks::<4>();
+                pixels.iter().all(|[r, g, b, a]| r == a && g == a && b == a)
             };
             let mut checked_bytes = 0_u64;
             let mut check_room = |pixels: u64| {

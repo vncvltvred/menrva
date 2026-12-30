@@ -60,11 +60,11 @@ pub struct Solid {
     chromatic: [u16; SIZE],
 }
 fn value_slot(v: u8) -> Option<usize> {
-    (v <= 100 && v % 10 == 0).then_some(usize::from(v / 10))
+    (v <= 100 && v.is_multiple_of(10)).then_some(usize::from(v / 10))
 }
 fn radial_slot(h: u8, v: u8, c: u8) -> Option<usize> {
     let vs = value_slot(v)?;
-    if h >= HUE_COUNT || c == 0 || c > MAX_CHROMA || c % 2 != 0 {
+    if h >= HUE_COUNT || c == 0 || c > MAX_CHROMA || !c.is_multiple_of(2) {
         return None;
     }
     Some((usize::from(h) * usize::from(VALUE_COUNT) + vs) * RADIAL_COUNT + usize::from(c / 2 - 1))
@@ -118,9 +118,9 @@ impl Solid {
                 if chroma != 0 {
                     return None;
                 }
-                self.neutral[value_slot(value_tenths)?]
+                *self.neutral.get(value_slot(value_tenths)?)?
             }
-            Some(h) => self.chromatic[radial_slot(h, value_tenths, chroma)?],
+            Some(h) => *self.chromatic.get(radial_slot(h, value_tenths, chroma)?)?,
         };
         if encoded == 0 {
             return Some(Cell::Missing);
@@ -135,10 +135,8 @@ impl Solid {
         }
         let mut out = Vec::new();
         let mut add = |cell: Option<Cell>| {
-            if let Some(c) = cell.filter(|c| c.matches(filter)) {
-                if let Some(i) = c.index() {
-                    out.push(i)
-                }
+            if let Some(i) = cell.filter(|c| c.matches(filter)).and_then(Cell::index) {
+                out.push(i)
             }
         };
         add(self.cell(None, value_tenths, 0));
@@ -156,10 +154,8 @@ impl Solid {
         }
         let mut out = Vec::new();
         let mut add = |cell: Option<Cell>| {
-            if let Some(c) = cell.filter(|c| c.matches(filter)) {
-                if let Some(i) = c.index() {
-                    out.push(i)
-                }
+            if let Some(i) = cell.filter(|c| c.matches(filter)).and_then(Cell::index) {
+                out.push(i)
             }
         };
         for v in (0..=100).step_by(10) {
@@ -180,7 +176,7 @@ impl Solid {
         }
         let other = (hue + 20) % HUE_COUNT;
         let mut out = self.leaf(hue, filter);
-        out.extend(self.leaf(other, filter).into_iter().filter(|&i| chips()[i].hue.is_some()));
+        out.extend(self.leaf(other, filter).into_iter().filter(|&i| chips().get(i).is_some_and(|c| c.hue.is_some())));
         out
     }
     /// Unwrapped H×V sampled maximum-C field. Hue-major, value-minor.

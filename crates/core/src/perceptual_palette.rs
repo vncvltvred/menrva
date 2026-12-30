@@ -116,12 +116,9 @@ fn select_bin_representatives<const FIXED_MEANS: bool>(pixels: &[u32], bins: &mu
     for rgb in pixels.iter().copied().filter_map(admitted) {
         let i = bin(rgb);
         if let Some(b) = bins.get_mut(i) {
-            let mean = match &means {
-                Some(means) => means[i],
-                // Test-only earlier repeated division of the same weight
-                // and sums. The real source and candidate scan are shared.
-                None => b.mean(),
-            };
+            // The optional cache follows the same order as bins. Without
+            // a cached mean the original division is always available.
+            let mean = means.as_ref().and_then(|m| m.get(i)).copied().unwrap_or_else(|| b.mean());
             b.consider(rgb, mean);
         }
     }
@@ -160,42 +157,46 @@ fn full_rgb(parent: usize, low: usize) -> u32 {
     ((r << 16) | (g << 8) | b) as u32
 }
 impl SparseColours {
-    fn collect(pixels: &[u32], bins: &[Bin], count: usize) -> Self {
+    fn collect(pixels: &[u32], bins: &[Bin], count: usize) -> Option<Self> {
         let parents: Vec<usize> = bins.iter().enumerate().filter_map(|(i, b)| (b.weight != 0).then_some(i)).collect();
-        assert!(parents.len() < count && count <= palette::SLOTS);
+        if parents.len() >= count || count > palette::SLOTS {
+            return None;
+        }
         let mut lookup = [u8::MAX; BINS];
         for (slot, &parent) in parents.iter().enumerate() {
-            lookup[parent] = slot as u8;
+            *lookup.get_mut(parent)? = u8::try_from(slot).ok()?;
         }
         let mut counts = vec![0u64; parents.len() * BINS];
         let mut occupied = vec![0u64; parents.len() * LOW_WORDS];
         let mut unique = [0u16; palette::SLOTS];
         for rgb in pixels.iter().copied().filter_map(admitted) {
             // The complete first pass supplied the occupied parent list.
-            let parent = usize::from(lookup[bin(rgb)]);
+            let parent = usize::from(*lookup.get(bin(rgb))?);
             let low = low_bin(rgb);
-            let weight = &mut counts[parent * BINS + low];
+            let weight = counts.get_mut(parent * BINS + low)?;
             if *weight == 0 {
-                occupied[parent * LOW_WORDS + low / LOW_WORD_BITS] |= 1u64 << (low % LOW_WORD_BITS);
-                unique[parent] += 1; // at most 4096 distinct low codes
+                *occupied.get_mut(parent * LOW_WORDS + low / LOW_WORD_BITS)? |= 1u64 << (low % LOW_WORD_BITS);
+                *unique.get_mut(parent)? += 1; // at most 4096 distinct low codes
             }
             *weight = weight.saturating_add(1);
         }
-        Self { parents, counts, occupied, unique }
+        Some(Self { parents, counts, occupied, unique })
     }
 
-    fn entries(&self) -> impl Iterator<Item = (u32, u64)> + '_ {
+    fn entries(&self) -> impl Iterator<Item = Option<(u32, u64)>> + '_ {
         self.counts
-            .chunks_exact(BINS)
+            .as_chunks::<BINS>()
+            .0
+            .iter()
             .zip(self.parents.iter().copied())
-            .zip(self.occupied.chunks_exact(LOW_WORDS))
+            .zip(self.occupied.as_chunks::<LOW_WORDS>().0.iter())
             .zip(self.unique.iter().copied())
             .flat_map(|(((counts, parent), occupied), unique)| {
                 // Only one path visits storage for this parent. Both use
                 // the previous ascending low-bin order, and parents are
                 // still in ascending coarse-bin order.
-                let (words, dense) =
-                    if usize::from(unique) <= BITMAP_DENSE_AT { (occupied, &[][..]) } else { (&[][..], counts) };
+                let (words, dense): (&[u64], &[u64]) =
+                    if usize::from(unique) <= BITMAP_DENSE_AT { (occupied, &[]) } else { (&[], counts) };
                 let bitmap = words
                     .iter()
                     .copied()
@@ -215,13 +216,18 @@ impl SparseColours {
                     .map(move |low| {
                         #[cfg(test)]
                         note_sparse_entry_work(1);
-                        (full_rgb(parent, low), counts[low])
+                        counts.get(low).map(|&weight| (full_rgb(parent, low), weight))
                     });
-                let linear = dense.iter().copied().enumerate().filter_map(move |(low, weight)| {
-                    #[cfg(test)]
-                    note_sparse_entry_work(2);
-                    (weight != 0).then(|| (full_rgb(parent, low), weight))
-                });
+                let linear = dense
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .filter(|&(_, weight)| {
+                        #[cfg(test)]
+                        note_sparse_entry_work(2);
+                        weight != 0
+                    })
+                    .map(move |(low, weight)| Some((full_rgb(parent, low), weight)));
                 bitmap.chain(linear)
             })
     }
@@ -235,10 +241,11 @@ fn refined_key(rgb: u32, shift: u32) -> u32 {
     rgb & (mask << 16 | mask << 8 | mask)
 }
 fn sparse_refined_points(pixels: &[u32], bins: &[Bin], count: usize) -> Vec<Point> {
-    let exact = SparseColours::collect(pixels, bins, count);
+    let Some(exact) = SparseColours::collect(pixels, bins, count) else { return Vec::new() };
     for shift in (0..=3).rev() {
         let mut groups = BTreeMap::<u32, (Bin, [f64; 3])>::new();
-        for (rgb, weight) in exact.entries() {
+        for entry in exact.entries() {
+            let Some((rgb, weight)) = entry else { return Vec::new() };
             groups.entry(refined_key(rgb, shift)).or_default().0.add_weighted(rgb, weight);
         }
         debug_assert!(groups.len() <= 8 * (count - 1));
@@ -248,8 +255,9 @@ fn sparse_refined_points(pixels: &[u32], bins: &[Bin], count: usize) -> Vec<Poin
         for (bin, mean) in groups.values_mut() {
             *mean = bin.mean();
         }
-        for (rgb, _) in exact.entries() {
-            let (b, mean) = groups.get_mut(&refined_key(rgb, shift)).expect("refined source box"); // i18n: literal — internal invariant.
+        for entry in exact.entries() {
+            let Some((rgb, _)) = entry else { return Vec::new() };
+            let Some((b, mean)) = groups.get_mut(&refined_key(rgb, shift)) else { return Vec::new() };
             b.consider(rgb, *mean);
         }
         // At the exact final resolution, the actual overflow histogram
@@ -261,7 +269,7 @@ fn sparse_refined_points(pixels: &[u32], bins: &[Bin], count: usize) -> Vec<Poin
             .filter_map(|(b, _)| b.representative.map(|(_, rgb)| Point::new(rgb, b.weight)))
             .collect();
     }
-    unreachable!("bounded RGB refinement") // i18n: literal — internal invariant.
+    Vec::new()
 }
 
 /// Actual admitted, interpreted sRGB pixel representatives. Small sets
@@ -475,7 +483,7 @@ mod tests {
     fn legacy_sparse_entries(exact: &SparseColours) -> (Vec<(u32, u64)>, usize) {
         let mut visits = 0;
         let mut entries = Vec::new();
-        for (counts, &parent) in exact.counts.chunks_exact(BINS).zip(&exact.parents) {
+        for (counts, &parent) in exact.counts.as_chunks::<BINS>().0.iter().zip(&exact.parents) {
             for (low, &weight) in counts.iter().enumerate() {
                 visits += 1;
                 if weight != 0 {
@@ -509,7 +517,18 @@ mod tests {
                 .filter_map(|(b, _)| b.representative.map(|(_, rgb)| Point::new(rgb, b.weight)))
                 .collect();
         }
-        unreachable!()
+        panic!("legacy refinement exhausted the RGB levels")
+    }
+
+    #[test]
+    fn sparse_histogram_refuses_mismatched_parents_without_a_partial_palette() {
+        let pixels = [0xff000000, 0xffffffff];
+        let partial = coarse_bins(&[pixels[0]]);
+        assert!(SparseColours::collect(&pixels, &partial, 2).is_none());
+        assert!(sparse_refined_points(&pixels, &partial, 2).is_empty());
+        let bins = coarse_bins(&pixels);
+        assert!(SparseColours::collect(&pixels, &bins, 2).is_none());
+        assert!(SparseColours::collect(&pixels, &bins, palette::SLOTS + 1).is_none());
     }
 
     #[test]
@@ -540,7 +559,7 @@ mod tests {
             pixels.extend([0x80_ffffff, 0x00_abcdef]);
             let original = pixels.clone();
             let bins = coarse_bins(&pixels);
-            let hist = SparseColours::collect(&pixels, &bins, count);
+            let hist = SparseColours::collect(&pixels, &bins, count).unwrap();
             let mut direct = BTreeMap::<u32, u64>::new();
             for rgb in pixels.iter().copied().filter_map(admitted) {
                 *direct.entry(rgb).or_default() += 1;
@@ -549,7 +568,7 @@ mod tests {
             let mut independent = direct.iter().map(|(&rgb, &w)| (rgb, w)).collect::<Vec<_>>();
             independent.sort_unstable_by_key(|&(rgb, _)| (bin(rgb), low_bin(rgb)));
             let (former, probes) = legacy_sparse_entries(&hist);
-            let (entries, work) = counted_sparse_entries(|| hist.entries().collect::<Vec<_>>());
+            let (entries, work) = counted_sparse_entries(|| hist.entries().collect::<Option<Vec<_>>>().unwrap());
             assert_eq!(entries, former, "{case}");
             assert_eq!(entries, independent, "{case}");
             assert_eq!(probes, parents.len() * BINS);
@@ -600,8 +619,8 @@ mod tests {
             assert!(expected.iter().all(|rgb| direct.contains_key(rgb)));
             assert_eq!(pixels, original);
             pixels.reverse();
-            let reversed = SparseColours::collect(&pixels, &coarse_bins(&pixels), count);
-            assert_eq!(reversed.entries().collect::<Vec<_>>(), independent);
+            let reversed = SparseColours::collect(&pixels, &coarse_bins(&pixels), count).unwrap();
+            assert_eq!(reversed.entries().collect::<Option<Vec<_>>>().unwrap(), independent);
             assert_eq!(extract(&pixels, count), expected);
             pixels.rotate_left(137);
             assert_eq!(extract(&pixels, count), expected);
@@ -638,9 +657,9 @@ mod tests {
         let old =
             old.iter().filter_map(|b| b.representative.map(|(_, rgb)| Point::new(rgb, b.weight))).collect::<Vec<_>>();
         assert_eq!(representatives(&old, 30).len(), 2);
-        let exact = SparseColours::collect(&pixels, &bins, 30);
+        let exact = SparseColours::collect(&pixels, &bins, 30).unwrap();
         assert_eq!(exact.counts.len(), 2 * BINS);
-        let recovered: BTreeMap<u32, u64> = exact.entries().collect();
+        let recovered: BTreeMap<u32, u64> = exact.entries().collect::<Option<_>>().unwrap();
         let mut direct = BTreeMap::<u32, u64>::new();
         for &rgb in &input {
             *direct.entry(rgb).or_default() += 1;
@@ -738,7 +757,7 @@ mod tests {
         for r in 0..17 {
             for g in 0..17 {
                 for b in 0..17 {
-                    pixels.push(0xFF000000 | (r * 15) << 16 | (g * 15) << 8 | b * 15);
+                    pixels.push(0xFF000000 | (r * 15) << 16 | (g * 15) << 8 | (b * 15));
                 }
             }
         }

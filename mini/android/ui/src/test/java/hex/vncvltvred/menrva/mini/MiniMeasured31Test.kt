@@ -116,8 +116,9 @@ class MiniMeasured31Test {
         val palettes = File("$dir/MiniPalettes.kt").readText()
         // The visible Rename row opens the same full-height name editor after resolving the actual palette.
         val menu = palettes.substringAfter("private fun paletteMenu(").substringBefore("\n}\n")
-        assertTrue(menu.contains("""MenuItem(tr("Rename"), PcIcons.MenuRename)"""))
-        assertTrue(menu.contains("store.onPalette(i, was) { store.renaming = it }"))
+        assertTrue(menu.contains("""MenuItem(tr("Rename"), PcIcons.MenuRename) { store.beginRename(i, was) }"""))
+        assertTrue(palettes.contains("nameAt.clickable { store.beginRename(i, p) }"))
+        assertTrue(palettes.contains("fun beginRename(i: Int, was: Palette) = renameOwner.begin(i, was)"))
         assertTrue(palettes.contains("KeyboardCapitalization.Sentences"))
         assertEquals(argb(0xFF353536), PaletteDark.Placeholder.toArgb())
     }

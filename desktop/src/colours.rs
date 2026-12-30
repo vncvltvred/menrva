@@ -498,7 +498,10 @@ impl Colours {
         let coords = self.model_coords();
         let tracks = classic_tracks(model, coords);
         let Some((place, colours)) = tracks.get(channel) else { return false };
-        let Some(to) = slider_row(ui, rect, id, *place, colours) else { return false };
+        let step = if channel == 0 { SliderStep::Hue(coords[0]) } else { SliderStep::Linear(0.01) };
+        let Some(to) = slider_row_stepped(ui, rect, id, *place, colours, self.steps.then_some(step)) else {
+            return false;
+        };
         let slid = model.slid(coords, channel, to);
         let changed = slid != coords;
         if changed {
@@ -1848,9 +1851,9 @@ impl Colours {
                     Rect::from_center_size(pos2(row.left() + 32.0 + 132.0, row.center().y), vec2(264.0, SLIDER_ROW));
                 // a plugin's steps: a degree of hue, a percent, a level of red, green or blue
                 let unit = match (k, i) {
-                    (0, 0) if model != ColourModel::Oklab => 1.0 / 360.0,
-                    (0, _) => 0.01,
-                    _ => 1.0 / 255.0,
+                    (0, 0) if model != ColourModel::Oklab => SliderStep::Hue(coords[0]),
+                    (0, _) => SliderStep::Linear(0.01),
+                    _ => SliderStep::Linear(1.0 / 255.0),
                 };
                 let Some(to) =
                     slider_row_stepped(ui, track, ("value", k, i), value, &colours, self.steps.then_some(unit))
@@ -2357,7 +2360,7 @@ impl Colours {
     }
     fn palette_note_dialog(&mut self, ctx: &egui::Context) {
         let Some(editor) = self.palette_note.as_mut() else { return };
-        let response = egui::Modal::new(egui::Id::new("palette notes")).show(ctx, |ui| {
+        let response = egui::Modal::new(egui::Id::unique("palette notes")).show(ctx, |ui| {
             ui.set_min_width(260.0);
             ui.set_max_width(420.0);
             ui.heading(tr("Palette notes"));
@@ -2524,16 +2527,31 @@ pub(crate) fn slider_row(
 /// How far in from either end of a slider a click steps it, while a plugin has them step.
 const STEP_END: f32 = 18.0;
 
-/// [`slider_row`], stepping `step` (a share of the track) at a click within [`STEP_END`] of either
+enum SliderStep {
+    Hue(f32),
+    Linear(f32),
+}
+
+impl SliderStep {
+    fn position(self, value: f32, side: f32) -> f32 {
+        match self {
+            // A degree is a hue interval. The displayed track is not linear in hue.
+            Self::Hue(h) => hue_position(HueControl::Slider, (h + side / 360.0).clamp(0.0, 1.0)),
+            Self::Linear(unit) => (value + side * unit).clamp(0.0, 1.0),
+        }
+    }
+}
+
+/// [`slider_row`], stepping by one channel unit at a click within [`STEP_END`] of either
 /// end, while a plugin has the sliders step: a drag from anywhere, or a click between, goes where it
 /// is.
-pub(crate) fn slider_row_stepped(
+fn slider_row_stepped(
     ui: &Ui,
     rect: Rect,
     id: impl std::hash::Hash + std::fmt::Debug,
     value: f32,
     colours: &[Color32],
-    step: Option<f32>,
+    step: Option<SliderStep>,
 ) -> Option<f32> {
     let response = ui.interact(rect, ui.scope_id().with(id), Sense::click_and_drag());
     let y = rect.center().y;
@@ -2558,7 +2576,7 @@ pub(crate) fn slider_row_stepped(
         };
         if side != 0.0 && !response.dragged() {
             // pressed at an end: a step as it is let go, nothing until then
-            return response.clicked().then(|| (value + side * unit).clamp(0.0, 1.0));
+            return response.clicked().then(|| unit.position(value, side));
         }
     }
     Some(((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0))
@@ -2680,11 +2698,7 @@ fn palette_card_filled(colors: &[Option<u32>], cards: bool) -> Vec<(usize, u32)>
 /// whole-row omission for any malformed short snapshot. Paint all cells in
 /// a row before registering their same ordered touch actions.
 fn compact_palette_grid(ui: &Ui, below: Rect, colors: &[Option<u32>], mut visit: impl FnMut(Rect, usize, Option<u32>)) {
-    let cells = &colors[..colors.len().min(30)];
-    for row in 0..3 {
-        let Some(part) = cells.get(row * 10..row * 10 + 10).and_then(|part| part.try_into().ok()) else {
-            continue;
-        };
+    for (row, part) in colors.as_chunks::<10>().0.iter().take(3).enumerate() {
         let line = Rect::from_min_size(pos2(below.left(), below.top() + 36.0 * row as f32), vec2(below.width(), 36.0));
         let corners = match row {
             0 => [8.0, 8.0, 0.0, 0.0],
@@ -2814,12 +2828,13 @@ pub(crate) fn paint_fixed_row<const N: usize>(
 ) -> [(Rect, Option<u32>); N] {
     let n = N.max(1);
     let w = rect.width() / n as f32;
-    std::array::from_fn(|i| {
-        let cell = swatch_cell(rect, w, i);
-        let rgb = cells[i];
+    let mut column = 0;
+    cells.map(|rgb| {
+        let cell = swatch_cell(rect, w, column);
         if paint {
-            paint_swatch_cell(ui, cell, i == 0, i + 1 == n, rgb, empty, corners);
+            paint_swatch_cell(ui, cell, column == 0, column + 1 == n, rgb, empty, corners);
         }
+        column += 1;
         (cell, rgb)
     })
 }
@@ -4072,6 +4087,53 @@ mod tests {
         assert!((h2 - h).abs() < 0.01 && (s2 - s).abs() < 0.02, "{h2} {s2} (was {h} {s})");
         // a colour set elsewhere is worked out afresh
         assert_eq!(pickers.harmony_hsv(0xFF0000, false), p3_hsv_of(0xFF0000, false));
+    }
+
+    #[test]
+    fn classic_end_taps_step_model_channels_and_keep_drag_mapping() {
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+        let rect = Rect::from_min_size(pos2(40., 40.), vec2(200., 36.));
+        let start = [0.92, 0.5, 0.75];
+        let tap = |steps: bool, channel, x, drag: Option<f32>| {
+            let mut c = Colours { hsv: start, steps, ..Colours::default() };
+            c.set_model(ColourModel::Hsb);
+            let ctx = egui::Context::default();
+            let mut run = |events| {
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400., 200.))),
+                    events,
+                    ..Default::default()
+                };
+                let mut output = ctx.clone().run_ui(input, |ui| {
+                    ui.allocate_rect(rect, Sense::hover());
+                    c.model_slider(ui, rect, "classic test", channel);
+                });
+                output.textures_delta.clear();
+                c.hsv
+            };
+            let at = |x| pos2(rect.left() + x, rect.center().y);
+            let button = |x, pressed| Event::PointerButton {
+                pos: at(x),
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            run(vec![Event::PointerMoved(at(x))]);
+            let down = run(vec![button(x, true)]);
+            if let Some(to) = drag {
+                run(vec![Event::PointerMoved(at(to))]);
+            }
+            let up = run(vec![button(drag.unwrap_or(x), false)]);
+            (down, up)
+        };
+        assert_eq!(tap(true, 1, 4., None), (start, [0.92, 0.49, 0.75]));
+        assert_eq!(tap(true, 2, 196., None), (start, [0.92, 0.5, 0.76]));
+        let (down, [h, s, v]) = tap(true, 0, 196., None);
+        assert_eq!((down, s, v), (start, 0.5, 0.75));
+        assert!(((h - start[0]) * 360.0 - 1.0).abs() < 0.001);
+        assert_eq!(tap(false, 1, 4., None).1, [0.92, 0.02, 0.75]);
+        assert_eq!(tap(true, 1, 4., Some(120.)).1, [0.92, 0.6, 0.75]);
+        assert_eq!(tap(true, 0, 100., None).1, [hue_at(HueControl::Slider, 0.5), 0.5, 0.75]);
     }
 
     #[test]

@@ -5,6 +5,21 @@ import XCTest
 
 /// Hosted on the real Mini target: check its actual generated plist and registered types.
 final class MiniDocumentIdentityTests: XCTestCase {
+    @MainActor
+    func testOnlyRecentLinksAndLocalFilesEnterTheOpenRoutes() throws {
+        for scheme in ["menrvamini", "menrvapocket"] {
+            XCTAssertEqual(RootView.incomingURL(try XCTUnwrap(URL(string: "\(scheme)://Recent"))), .recent)
+            for tail in ["unknown", "unknown/item.procraft", "unknown/item.procraft-plugin"] {
+                XCTAssertNil(RootView.incomingURL(try XCTUnwrap(URL(string: "\(scheme)://\(tail)"))))
+            }
+        }
+        XCTAssertNil(RootView.incomingURL(try XCTUnwrap(URL(string: "menrva://recent"))))
+        XCTAssertEqual(RootView.incomingURL(URL(fileURLWithPath: "/tmp/Sketch.procraft")), .document)
+        for suffix in [".craft-plugin", ".procraft-plugin", ".tooncraft-plugin", ".PROCRAFTPLUGIN"] {
+            XCTAssertEqual(RootView.incomingURL(URL(fileURLWithPath: "/tmp/Brush" + suffix)), .plugin)
+        }
+    }
+
     func testGroupPDFShareDestinationKeepsSameNamedRequestsAndCollisionSeparate() throws {
         let exports = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: exports) }

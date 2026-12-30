@@ -1092,10 +1092,7 @@ mod tests {
             for s in [0.0, 0.4, 1.0] {
                 for v in [0.0, 0.25, 0.5, 1.0] {
                     let [_, saturation, brightness] = ColourModel::Hsb.tracks([h, s, v]);
-                    assert_eq!(
-                        saturation.colours,
-                        vec![hex(hsv_to_rgb([h, 0.0, v])), hex(hsv_to_rgb([h, 1.0, v]))]
-                    );
+                    assert_eq!(saturation.colours, vec![hex(hsv_to_rgb([h, 0.0, v])), hex(hsv_to_rgb([h, 1.0, v]))]);
                     assert_eq!(brightness.colours, vec![0, hex(hsv_to_rgb([h, s, 1.0]))]);
                     let [_, _, lightness] = ColourModel::Hls.tracks([h, s, v]);
                     assert_eq!(lightness.colours.first(), Some(&0));

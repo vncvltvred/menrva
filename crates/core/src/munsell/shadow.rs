@@ -224,8 +224,10 @@ pub fn heuristic_row(light: usize, target_value: f64) -> Result<HeuristicRow, Er
         return Err(Error::InvalidValue);
     }
     let target_chroma = f64::from(lit.chroma) * (target_value + 1.) / (lv + 1.);
-    let mut any: Option<((f64, f64, u8, u8, usize), HeuristicMatch)> = None;
-    let mut gamut: Option<((f64, f64, u8, u8, usize), HeuristicMatch)> = None;
+    type HeuristicKey = (f64, f64, u8, u8, usize);
+    type RankedHeuristicMatch = (HeuristicKey, HeuristicMatch);
+    let mut any: Option<RankedHeuristicMatch> = None;
+    let mut gamut: Option<RankedHeuristicMatch> = None;
     for (i, c) in chips().iter().enumerate() {
         if (c.hue.is_some() && c.hue != lit.hue) || c.value_tenths > lit.value_tenths || c.chroma > lit.chroma {
             continue;
@@ -233,7 +235,7 @@ pub fn heuristic_row(light: usize, target_value: f64) -> Result<HeuristicRow, Er
         let value_error = f64::from(c.value_tenths) / 10. - target_value;
         let chroma_error = f64::from(c.chroma) - target_chroma;
         let key = (value_error.abs(), chroma_error.abs(), c.value_tenths, c.chroma, i);
-        let better = |old: &((f64, f64, u8, u8, usize), HeuristicMatch)| key < old.0;
+        let better = |old: &RankedHeuristicMatch| key < old.0;
         let item = (key, HeuristicMatch { index: i, value_error, chroma_error });
         if any.as_ref().is_none_or(better) {
             any = Some(item);

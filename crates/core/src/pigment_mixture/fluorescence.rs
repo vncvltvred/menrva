@@ -27,7 +27,7 @@ impl Band {
         self.first <= self.last
             && [self.first, self.last]
                 .into_iter()
-                .all(|v| (FIRST_NM..=LAST_NM).contains(&v) && (v - FIRST_NM) % STEP_NM == 0)
+                .all(|v| (FIRST_NM..=LAST_NM).contains(&v) && (v - FIRST_NM).is_multiple_of(STEP_NM))
     }
     fn contains(self, nm: u16) -> bool {
         (self.first..=self.last).contains(&nm)
@@ -169,32 +169,36 @@ fn response(incoming: Spectrum, base: &Spectrum, s: Settings) -> Result<Response
     let mut elastic = [0.; N];
     let mut excitation = [0.; N];
     let mut budget = Budget::default();
-    for (i, nm) in wavelengths().into_iter().enumerate() {
-        let e = incoming[i];
-        elastic[i] = e * base[i];
+    let inputs = incoming.iter().zip(base);
+    let outputs = elastic.iter_mut().zip(&mut excitation);
+    for ((nm, (&e, &r)), (returned, captured)) in wavelengths().into_iter().zip(inputs).zip(outputs) {
+        *returned = e * r;
         // The explicit co-located budget uses only power that the
         // independently declared base did not elastically return.
-        let left = e - elastic[i];
-        excitation[i] = if s.excitation.contains(nm) { left * s.capture } else { 0. };
+        let left = e - *returned;
+        *captured = if s.excitation.contains(nm) { left * s.capture } else { 0. };
         budget.incident += e;
-        budget.elastic += elastic[i];
-        budget.excitation += excitation[i];
-        budget.other_unreturned += left - excitation[i];
+        budget.elastic += *returned;
+        budget.excitation += *captured;
+        budget.other_unreturned += left - *captured;
         // Photon-count proxy is E * wavelength in nm; common hc
         // factor omitted. This is not radiant energy.
-        budget.excitation_photons += excitation[i] * f64::from(nm);
+        budget.excitation_photons += *captured * f64::from(nm);
     }
     let photons = budget.excitation_photons * s.yield_fraction;
     let per_emission_bin = photons / s.emission.count();
     let mut emitted = [0.; N];
-    for (i, nm) in wavelengths().into_iter().enumerate() {
+    for (nm, power) in wavelengths().into_iter().zip(&mut emitted) {
         if s.emission.contains(nm) {
-            emitted[i] = per_emission_bin / f64::from(nm);
-            budget.emitted += emitted[i];
-            budget.emitted_photons += emitted[i] * f64::from(nm);
+            *power = per_emission_bin / f64::from(nm);
+            budget.emitted += *power;
+            budget.emitted_photons += *power * f64::from(nm);
         }
     }
-    let outgoing = std::array::from_fn(|i| elastic[i] + emitted[i]);
+    let mut outgoing = elastic;
+    for (total, &extra) in outgoing.iter_mut().zip(&emitted) {
+        *total += extra;
+    }
     budget.returned = outgoing.iter().sum();
     budget.excitation_unreturned = budget.excitation - budget.emitted;
     // The strictly disjoint longer-wavelength rule makes positive
@@ -226,9 +230,9 @@ pub fn compare(base: &Spectrum, light: &Light, s: Settings) -> Result<Comparison
     validate(base, s)?;
     let a = response(light.normalized, base, s)?;
     let mut blocked = light.normalized;
-    for (i, nm) in wavelengths().into_iter().enumerate() {
+    for (nm, power) in wavelengths().into_iter().zip(&mut blocked) {
         if s.excitation.contains(nm) {
-            blocked[i] = 0.;
+            *power = 0.;
         }
     }
     let b = response(blocked, base, s)?;
@@ -288,8 +292,11 @@ pub fn preview(c: &Comparison, observer: &Observer) -> Result<RadiancePreview, E
         if xyz.iter().any(|v| !v.is_finite() || *v < 0.) {
             return Err(Error::Display);
         }
-        let cone_xyz = mul(BRADFORD, xyz.map(|v| v / 100.));
-        let adapted = mul(BRADFORD_INV, std::array::from_fn(|i| cone_xyz[i] * corrected[i] / cone[i]));
+        let mut cone_xyz = mul(BRADFORD, xyz.map(|v| v / 100.));
+        for ((value, target), source) in cone_xyz.iter_mut().zip(corrected).zip(cone) {
+            *value = *value * target / source;
+        }
+        let adapted = mul(BRADFORD_INV, cone_xyz);
         let linear_srgb = mul(XYZ_TO_RGB, adapted);
         if linear_srgb.iter().any(|v| !v.is_finite()) {
             return Err(Error::Display);

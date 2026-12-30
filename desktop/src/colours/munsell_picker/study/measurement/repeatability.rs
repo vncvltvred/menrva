@@ -138,15 +138,15 @@ impl State {
         let mut incomplete = false;
         for (i, row) in self.rows.iter().enumerate() {
             let mut pair = [0.; 2];
-            for (side, value) in pair.iter_mut().enumerate() {
+            for (side, ((value, text), refusal)) in pair.iter_mut().zip(&row.values).zip(&row.refusals).enumerate() {
                 let context = |error| AdmissionError::Row(i, side, error);
-                if row.refusals[side].is_some() {
+                if refusal.is_some() {
                     return Err(context(RowError::RejectedEdit));
                 }
-                if row.values[side].trim().is_empty() {
+                if text.trim().is_empty() {
                     incomplete = true;
                 } else {
-                    *value = number(&row.values[side], NumericError::Input).map_err(|e| match e {
+                    *value = number(text, NumericError::Input).map_err(|e| match e {
                         DraftError::Underflow => context(RowError::Underflow),
                         DraftError::Invalid(_) => context(RowError::InvalidScalar),
                     })?;
@@ -192,12 +192,11 @@ impl State {
         ui.label(tr("Enter repeated readings of one directly reported coordinate, paired by actual A/B measurement run. The original records are fixed references, not assumed to be repeat means. This estimates uncertainty of the mean of the entered differences only, not the uncertainty of those records."));
         let previous = self.coordinate;
         ui.horizontal_wrapped(|ui| {
-            for (_i, coordinate) in coordinates.into_iter().enumerate() {
-                let _r = ui.selectable_value(&mut self.coordinate, coordinate, coordinate.label());
-                #[cfg(test)]
-                {
-                    self.hits.coordinates[_i] = Some(_r.rect);
-                }
+            let _rects = coordinates
+                .map(|coordinate| ui.selectable_value(&mut self.coordinate, coordinate, coordinate.label()).rect);
+            #[cfg(test)]
+            {
+                self.hits.coordinates = _rects.map(Some);
             }
         });
         if self.coordinate != previous {
@@ -259,23 +258,23 @@ impl State {
         let mut visible_hits = Vec::new();
         // i18n: literal (native field owner id)
         ui.push_id(("paired repeat readings", self.generation), |ui| {
-            for i in start..end {
-                let row = &mut self.rows[i];
+            for (i, row) in self.rows.iter_mut().enumerate().take(end).skip(start) {
                 ui.push_id(row.id, |ui| {
                     ui.label(trf("Paired reading {0}", &[("0", &(i + 1))]));
                     #[cfg(test)]
                     let mut hits = [None; 2];
                     ui.columns(2, |columns| {
-                        for (side, column) in columns.iter_mut().enumerate() {
-                            let previous_value = row.values[side].clone();
-                            let previous_refusal = row.refusals[side];
+                        let edits = row.values.iter_mut().zip(&mut row.refusals);
+                        for (side, (column, (value, refusal))) in columns.iter_mut().zip(edits).enumerate() {
+                            let previous_value = value.clone();
+                            let previous_refusal = *refusal;
                             let _r = numeric_field(
                                 column,
                                 if side == 0 { tr("A reading") } else { tr("B reading") },
-                                &mut row.values[side],
-                                &mut row.refusals[side],
+                                value,
+                                refusal,
                             );
-                            changed |= row.values[side] != previous_value || row.refusals[side] != previous_refusal;
+                            changed |= *value != previous_value || *refusal != previous_refusal;
                             #[cfg(test)]
                             {
                                 hits[side] = Some(_r.rect);

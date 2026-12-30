@@ -96,21 +96,31 @@ impl PathState {
             ui.label("No valid path: choose a chromatic anchor, nonzero hue travel and V/C within the atlas bounds.");
             return;
         };
-        let can_save = steps.iter().all(|s| chips()[s.selected].in_gamut);
+        let atlas = chips();
+        let Some(last) = steps.len().checked_sub(1) else { return };
+        let resolve = |s: &Step| atlas.get(s.selected).zip(atlas.get(s.nearest));
+        let Some(can_save) = steps.iter().try_fold(true, |ok, s| {
+            let (chosen, _) = resolve(s)?;
+            Some(ok && chosen.in_gamut)
+        }) else {
+            ui.label(menrva_core::tr("Target unavailable"));
+            return;
+        };
         if ui.button("Copy path coordinates").clicked() {
             let mut report = study_receipt(*spec, steps);
             report.push_str("Requested H(0–100) | V | C\tchosen\tΔH | ΔV | ΔC\tnearest overall\n");
             for s in steps {
+                let Some((chosen, nearest)) = resolve(s) else { return };
                 report.push_str(&format!(
                     "{:?} | {:.3} | {:.3}\t{}\t{:?} | {:+.3} | {:+.3}\t{}\n",
                     s.requested.hue,
                     s.requested.value,
                     s.requested.chroma,
-                    notation(&chips()[s.selected]),
+                    notation(chosen),
                     s.hue_delta,
                     s.value_delta,
                     s.chroma_delta,
-                    notation(&chips()[s.nearest])
+                    notation(nearest)
                 ));
             }
             ui.ctx().copy_text(report);
@@ -139,13 +149,14 @@ impl PathState {
         }
         ui.checkbox(&mut self.area, "Area and accent composition study");
         if self.area {
-            self.a = self.a.min(steps.len() - 1);
-            self.b = self.b.min(steps.len() - 1);
-            ui.add(egui::Slider::new(&mut self.a, 0..=steps.len() - 1).text("A step (zero-based)"));
-            ui.add(egui::Slider::new(&mut self.b, 0..=steps.len() - 1).text("B step (zero-based)"));
-            let (a, b) = (steps[self.a].selected, steps[self.b].selected);
-            ui.label(format!("A {} · B {}", notation(&chips()[a]), notation(&chips()[b])));
-            if !chips()[a].in_gamut || !chips()[b].in_gamut {
+            self.a = self.a.min(last);
+            self.b = self.b.min(last);
+            ui.add(egui::Slider::new(&mut self.a, 0..=last).text("A step (zero-based)"));
+            ui.add(egui::Slider::new(&mut self.b, 0..=last).text("B step (zero-based)"));
+            let Some((a, b)) = steps.get(self.a).zip(steps.get(self.b)) else { return };
+            let Some((left, right)) = atlas.get(a.selected).zip(atlas.get(b.selected)) else { return };
+            ui.label(format!("A {} · B {}", notation(left), notation(right)));
+            if !left.in_gamut || !right.in_gamut {
                 ui.label("Area plate contains clipped display previews.");
             }
             ui.add(egui::Slider::new(&mut self.fraction, 0..=100).text("A %"));
@@ -155,14 +166,14 @@ impl PathState {
                 let x = r.left() + r.width() * p as f32 / 100.;
                 let l = egui::Rect::from_min_max(r.min, egui::pos2(x, r.bottom()));
                 let rr = egui::Rect::from_min_max(egui::pos2(x, r.top()), r.max);
-                ui.painter().rect_filled(l, 0, srgb(of_hex(chips()[a].rgb)));
-                ui.painter().rect_filled(rr, 0, srgb(of_hex(chips()[b].rgb)));
+                ui.painter().rect_filled(l, 0, srgb(of_hex(left.rgb)));
+                ui.painter().rect_filled(rr, 0, srgb(of_hex(right.rgb)));
             };
             ui.label("Equal areas");
             plate(ui, 50.);
             ui.label("Your proportions");
             plate(ui, f64::from(self.fraction));
-            if let Some(p) = inverse_area(a, b) {
+            if let Some(p) = inverse_area(a.selected, b.selected) {
                 ui.label(format!("Historical inverse V×C heuristic: A {p:.2}% · B {:.2}%", 100. - p));
                 plate(ui, p);
             } else {
@@ -171,7 +182,7 @@ impl PathState {
             ui.label("Compare emphasis, dominance and contrast. Historical composition exercise only: not a beauty criterion or optical law.");
         }
         for (n, s) in steps.iter().enumerate() {
-            let c = &chips()[s.selected];
+            let Some((c, nearest)) = resolve(s) else { return };
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(24., 24.), Sense::hover());
                 ui.painter().rect_filled(r, 2, srgb(of_hex(c.rgb)));
@@ -196,7 +207,7 @@ impl PathState {
                 s.requested.value, s.requested.chroma, s.value_delta, s.chroma_delta
             ));
             if s.selected != s.nearest {
-                ui.label(format!("Unconstrained nearest: {}", notation(&chips()[s.nearest])));
+                ui.label(format!("Unconstrained nearest: {}", notation(nearest)));
             }
         }
     }

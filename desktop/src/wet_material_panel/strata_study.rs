@@ -137,14 +137,9 @@ impl Panel {
             ui.small(p.protocol().units().label());
             ui.monospace(format!("{} {}", tr("Palette SHA-256"), p.id().hex()));
             ui.label(format!("{} {:.6}", tr("Assumed depth scale"), p.depth_scale()));
-            for (i, slot) in p.slots().iter().enumerate() {
-                ui.label(format!(
-                    "{} · {}  M {} / F {}",
-                    i + 1,
-                    slot.name(),
-                    cell.mobile().units()[i],
-                    cell.fixed().units()[i]
-                ));
+            let amounts = cell.mobile().units().into_iter().zip(cell.fixed().units());
+            for (i, (slot, (mobile, fixed))) in p.slots().iter().zip(amounts).enumerate() {
+                ui.label(format!("{} · {}  M {} / F {}", i + 1, slot.name(), mobile, fixed));
             }
             ui.label(format!(
                 "{}  M {} / F {} · {} {}",
@@ -158,8 +153,8 @@ impl Panel {
             ui.strong(tr("Declare separate hypothetical stratum"));
             ui.small(tr("Exact conserved-quantity scale, same immutable palette; no layer creation, stock debit or material change. Total hypothetical stock must not exceed 65,535. No inferred wet/dry coefficients."));
             let mut changed = false;
-            for (i, q) in self.stock.iter_mut().enumerate() {
-                let name = if i < 4 { p.slots()[i].name() } else { tr("Transparent model binder") };
+            let names = p.slots().iter().map(|slot| slot.name()).chain([tr("Transparent model binder")]);
+            for (q, name) in self.stock.iter_mut().zip(names) {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(name);
                     changed |= ui.add(egui::DragValue::new(q).range(0..=spectral_palette::CELL_VOLUME_CAP)).changed();
@@ -269,13 +264,20 @@ impl Panel {
                             ui.strong(tr(name));
                         }
                         ui.end_row();
-                        for (i, nm) in mix::wavelengths().into_iter().enumerate() {
+                        let captured = r.actual.reflection.iter().zip(&r.actual.transmission);
+                        let declared = r.added.reflection.iter().zip(&r.added.transmission);
+                        let orders = r.above.reflectance.iter().zip(&r.below.reflectance);
+                        let stacks = r.only.reflectance.iter().zip(orders);
+                        let bands = captured.zip(declared).zip(stacks);
+                        for (nm, ((actual, added), (only, (above, below)))) in mix::wavelengths().into_iter().zip(bands)
+                        {
                             ui.monospace(nm.to_string());
-                            ui.monospace(format!("{:.4}/{:.4}", r.actual.reflection[i], r.actual.transmission[i]));
-                            ui.monospace(format!("{:.4}/{:.4}", r.added.reflection[i], r.added.transmission[i]));
-                            ui.monospace(format!("{:.4}", r.only.reflectance[i]));
-                            ui.monospace(format!("{:.4}", r.above.reflectance[i]));
-                            ui.monospace(format!("{:.4}", r.below.reflectance[i]));
+                            for (reflection, transmission) in [actual, added] {
+                                ui.monospace(format!("{reflection:.4}/{transmission:.4}"));
+                            }
+                            for value in [only, above, below] {
+                                ui.monospace(format!("{value:.4}"));
+                            }
                             ui.end_row();
                         }
                     });
@@ -334,15 +336,14 @@ impl Panel {
                                                 ui.strong(name);
                                             }
                                             ui.end_row();
-                                            for (i, nm) in mix::wavelengths().into_iter().enumerate() {
+                                            let films = row.captured_absorption.iter().zip(&row.added_absorption);
+                                            let rear = row.backing_absorption.iter().zip(&row.transmission);
+                                            let bands = row.reflectance.iter().zip(films).zip(rear);
+                                            for (nm, ((front, (captured, added)), (backing, exit))) in
+                                                mix::wavelengths().into_iter().zip(bands)
+                                            {
                                                 ui.monospace(nm.to_string());
-                                                for v in [
-                                                    row.reflectance[i],
-                                                    row.captured_absorption[i],
-                                                    row.added_absorption[i],
-                                                    row.backing_absorption[i],
-                                                    row.transmission[i],
-                                                ] {
+                                                for v in [front, captured, added, backing, exit] {
                                                     ui.monospace(format!("{v:.8e}"));
                                                 }
                                                 ui.end_row();

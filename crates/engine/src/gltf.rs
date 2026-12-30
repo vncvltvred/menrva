@@ -157,14 +157,16 @@ pub fn write_glb(mesh: &Mesh, parts: &[GlbPart<'_>]) -> Vec<u8> {
         }
         materials.push(material);
         let mut primitive = |local_first: usize, count: usize| {
-            let mut indices = json!({
-                "bufferView": view, "componentType": UNSIGNED_INT, "count": count * 3, "type": "SCALAR"
-            });
+            let mut indices = serde_json::Map::new();
+            indices.insert("bufferView".into(), json!(view));
+            indices.insert("componentType".into(), json!(UNSIGNED_INT));
+            indices.insert("count".into(), json!(count * 3));
+            indices.insert("type".into(), json!("SCALAR"));
             if local_first != 0 {
                 // 3 u32 corner indices per triangle, tightly packed and 4-byte aligned.
-                indices["byteOffset"] = json!(local_first * 3 * std::mem::size_of::<u32>());
+                indices.insert("byteOffset".into(), json!(local_first * 3 * std::mem::size_of::<u32>()));
             }
-            accessors.push(indices);
+            accessors.push(Value::Object(indices));
             json!({
                 "attributes": { "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2 },
                 "indices": accessors.len() - 1,
@@ -319,7 +321,9 @@ f 4/4/2 5/5/2 6/6/2 7/7/2
         let normals = accessor_bytes(&doc, &bin, &accessors[1], 12);
         let uv = accessor_bytes(&doc, &bin, &accessors[2], 8);
         let floats = |bytes: &[u8]| {
-            bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap()).to_bits()).collect::<Vec<_>>()
+            let (words, tail) = bytes.as_chunks::<4>();
+            assert!(tail.is_empty());
+            words.iter().map(|&b| f32::from_le_bytes(b).to_bits()).collect::<Vec<_>>()
         };
         for (i, m) in mesh.submeshes.iter().enumerate() {
             assert_eq!(doc["nodes"][i], json!({ "mesh": i, "name": m.name }));
@@ -332,10 +336,10 @@ f 4/4/2 5/5/2 6/6/2 7/7/2
             assert_eq!(indices["bufferView"], accessors[3]["bufferView"]);
             assert_eq!(indices["count"].as_u64().unwrap() as usize, m.count * 3);
             assert_eq!(indices["byteOffset"].as_u64().unwrap_or(0) as usize, m.first * 12);
-            let corners: Vec<_> = accessor_bytes(&doc, &bin, indices, 4)
-                .chunks_exact(4)
-                .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-                .collect();
+            assert_eq!(indices.get("byteOffset").is_some(), m.first != 0);
+            let (words, tail) = accessor_bytes(&doc, &bin, indices, 4).as_chunks::<4>();
+            assert!(tail.is_empty());
+            let corners: Vec<_> = words.iter().copied().map(u32::from_le_bytes).collect();
             let expected: Vec<_> = mesh.triangles[m.first..m.first + m.count].iter().flatten().copied().collect();
             assert_eq!(corners, expected);
             for k in corners.into_iter().map(|k| k as usize) {

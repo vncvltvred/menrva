@@ -124,11 +124,11 @@ fn complete_staged_field<R: Copy>(
         if targeted && terminal == Some(StagedIme::Commit) {
             *composing = None;
             committed = true;
-        } else if (targeted && terminal == Some(StagedIme::Cancel)) || !response.has_focus() {
-            if let Some(composition) = composing.take() {
-                *refusal = composition.refusal;
-                composition.restore(ui.ctx(), id, value);
-            }
+        } else if ((targeted && terminal == Some(StagedIme::Cancel)) || !response.has_focus())
+            && let Some(composition) = composing.take()
+        {
+            *refusal = composition.refusal;
+            composition.restore(ui.ctx(), id, value);
         }
     } else {
         committed = response.changed();
@@ -642,16 +642,18 @@ impl PigmentPanel {
             return Err(tr("Apply the explicit protocol before importing.").into());
         }
         let p = self.protocol.clone().ok_or_else(|| tr("No admitted protocol").to_owned())?;
-        let was_empty = self.pigments.get(i).ok_or_else(|| tr("Unknown pigment slot").to_owned())?.is_none();
+        let slot = self.pigments.get_mut(i).ok_or_else(|| tr("Unknown pigment slot").to_owned())?;
+        let weight = self.weights.get_mut(i).ok_or_else(|| tr("Unknown pigment slot").to_owned())?;
+        let was_empty = slot.is_none();
         // A loaded constituent's amount belongs to the user's mixture,
         // not the next successfully admitted coefficient file. Capture
         // dormancy before replacement; failed admission changes neither
         // the study nor the independent four-slot preparation.
-        let dormant_replacement = !was_empty && self.weights[i] == 0.;
+        let dormant_replacement = !was_empty && *weight == 0.;
         let admitted = Slot::csv(&source_label(name), p, bytes).map_err(|e| e.to_string())?;
-        self.pigments[i] = Some(admitted);
-        if was_empty && self.weights[i] == 0. {
-            self.weights[i] = 1.;
+        *slot = Some(admitted);
+        if was_empty && *weight == 0. {
+            *weight = 1.;
         }
         self.palette_changed();
         if dormant_replacement {
@@ -1079,16 +1081,15 @@ impl PigmentPanel {
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
-                    if let Some(w) = self.weights.get_mut(i) {
-                        if ui
+                    if let Some(w) = self.weights.get_mut(i)
+                        && ui
                             .add_enabled(
                                 active,
                                 egui::DragValue::new(w).range(0.0..=10000.).speed(0.05).suffix(tr(" vol parts")),
                             )
                             .changed()
-                        {
-                            self.changed();
-                        }
+                    {
+                        self.changed();
                     }
                     let solo = ui.add_enabled(active, egui::Button::new(tr("Solo sample")));
                     #[cfg(test)]
@@ -3288,8 +3289,7 @@ mod tests {
     fn native_spectral_pigment_actual_official_table_gates_real_color_use() {
         let ctx = Context::default();
         crate::look::install_fonts(&ctx);
-        let mut p = PigmentPanel::default();
-        p.weights = [0., 0., 1., 0.]; // broad scatter original virtual endpoint
+        let mut p = PigmentPanel { weights: [0., 0., 1., 0.], ..PigmentPanel::default() }; // broad scatter original virtual endpoint
         let light = std::env::var_os("PROCRAFT_PIGMENT_D65_CSV").unwrap();
         let observer = std::env::var_os("PROCRAFT_PIGMENT_CMF_CSV").unwrap();
         p.import_light("CIE D65 original", &read_file(std::path::Path::new(&light)).unwrap()).unwrap();

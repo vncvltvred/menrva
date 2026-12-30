@@ -1613,7 +1613,7 @@ impl State {
     pub(crate) fn grains_held(&self) -> std::collections::HashSet<u64> {
         let library = self.library.iter().flat_map(|set| &set.brushes);
         let shipped = self.shipped.iter().flat_map(|set| &set.brushes);
-        let studio = self.studio.iter().map(|(_, brush)| brush);
+        let studio = self.studio.iter().map(|(_, brush)| brush.as_ref());
         let last = self.last_stroke.iter().map(|stroke| &stroke.brush);
         library.chain(shipped).chain(studio).chain(last).flat_map(Brush::full_grains).map(|g| g.id).collect()
     }

@@ -1226,7 +1226,9 @@ final class CanvasViewController: UIViewController, UIPencilInteractionDelegate 
     /// stay or leave without saving (the core's rule, as the other apps'); what was to follow
     /// leaving (a file brought in) waits for that.
     private func close() {
-        guard !leaving else { return }
+        // Another file may have joined afterLeaving while the save alert is up.
+        // The current decision still owns the entire queue.
+        guard !leaving, model.leaveUnsaved == nil else { return }
         let model = model
         let session = model.session
         let dir = model.dir
@@ -1264,6 +1266,7 @@ final class CanvasViewController: UIViewController, UIPencilInteractionDelegate 
 
     /// Leaves without saving, as asked: what wasn't saved is lost, its last save stays as it was.
     private func leaveUnsaved() {
+        guard !leaving, model.leaveUnsaved != nil else { return }
         model.leaveUnsaved = nil
         model.noteTime()
         leaveCanvas(saved: false)

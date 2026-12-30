@@ -118,8 +118,19 @@ class GalleryListingOwnerTest {
         assertEquals(1, Regex("store.listWithStatus\\(request.folder\\)").findAll(model).count())
         assertTrue(!model.contains("store.list("))
         assertTrue(model.contains("galleryListingOwner.finish(request, galleryDir, openStack != null, screen, session, listing)"))
-        assertTrue(model.contains("readGalleryListing(beginGalleryListing())"))
-        assertTrue(model.contains("it.dir.absolutePath == dir.absolutePath"))
+        val imported = model.substringAfter("private suspend fun openImported(review: GalleryMobileOpen) {", "")
+            .substringBefore("\n    }", "")
+        assertTrue(imported.contains("val entries = readGalleryListing(beginGalleryListing()) ?: return"))
+        // A replacement can have the same path. Require both membership and the reviewed publication.
+        val reviewedOpen = listOf(
+            "val a = store.reviewedArtwork(review)",
+            "if (entries.filterIsInstance<Artwork>().none { it == a }) return",
+            "if (!store.reviewedOpenCurrent(review)) return",
+            "transferred = true",
+            "openArtwork(a, reviewed = review)",
+        )
+        assertTrue(imported.lineSequence().map { it.trim() }.windowed(reviewedOpen.size).contains(reviewedOpen))
+        assertTrue(imported.contains("if (!transferred) review.destroy()"))
         assertTrue(model.contains("val earlyListing = if (saved) beginGalleryListing() else null"))
         assertTrue(model.contains("readGalleryListing(it)"))
         assertTrue(model.contains("publishGalleryEntries(s?.artworks.orEmpty())"))

@@ -1433,6 +1433,67 @@ impl CanvasSession {
         !self.touches().down.is_empty()
     }
 
+    /// Whether the pointer-input pipeline is settled after a cancellation.
+    ///
+    /// Call from the serialized host input owner after cancel, all returned
+    /// commands (including their effects), and all due ticks have been handled.
+    /// No new pointer input, setters, pen gestures, or direct stroke calls may
+    /// enter concurrently with this query or a subsequent session transition.
+    /// The session's own rendering thread may still run.
+    ///
+    /// This is a read-only, nonblocking observation, not cancellation, a GPU
+    /// completion fence, or proof that the host delivered returned commands.
+    /// A contended or poisoned lock returns false; retry on the host's bounded
+    /// schedule. An open editor, saved selection or ordinary pending redraw is
+    /// not itself a pending pointer operation.
+    pub fn touch_input_quiescent(&self) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+
+        // A frame may have removed queued samples into its local variables and
+        // cleared the flag before applying them. Observe under State, not just
+        // the atomics. All acquisitions are try-only: normal input can hold
+        // Touches or Mail before asking for State.
+        let Some(st) = self.shared.state.try_lock() else { return false };
+        let Ok(t) = self.shared.touches.try_lock() else { return false };
+        let Some(mail) = self.shared.touch_mail.try_lock() else { return false };
+        let Some(queued) = self.shared.queued.try_lock() else { return false };
+
+        t.down.is_empty()
+            && t.pen_pointer.is_none()
+            && t.pen_unpressed.is_none()
+            && t.pen_waiting.is_empty()
+            && t.palm_wait.is_none()
+            && t.palms.is_empty()
+            && !t.modify_held
+            && t.held_eraser.is_none()
+            && t.tool_before_eraser.is_none()
+            && t.due().is_none()
+            && t.lift_wait.is_none()
+            && t.airbrush_next.is_none()
+            && t.tool_before.is_none()
+            && t.tool_told.is_none()
+            && !mail.kept()
+            && queued.samples.is_empty()
+            && queued.predicted.is_none()
+            && queued.clone_at.is_none()
+            && queued.steps.is_empty()
+            && !self.shared.input_waiting()
+            && !self.shared.turn_queued.load(Acquire)
+            && !self.shared.stroke_open.load(Acquire)
+            && !self.shared.lift_untold()
+            && !self.shared.kept_to_tell.load(Acquire)
+            && self.shared.wet_kept_to_tell.load(Acquire) == 0
+            && st.stroke.is_none()
+            && st.second.is_none()
+            && st.wet_pending.is_none()
+            && st.airbrush.is_none()
+            && !st.pad_touching
+            && st.held_pen.is_empty()
+            && !st.held_wet_material_input()
+            && st.plugin_stepping == 0
+            && !st.wet_kept_dispatching
+    }
+
     /// What pointer `id` is doing as it lifts (or is taken back), as the log's ring of touches says
     /// it (see `touch_ring.rs`), and whether that is anything: the hand's touch left alone, a
     /// stroke, or what the touches are at.
@@ -4465,6 +4526,70 @@ mod tests {
 
     fn session() -> std::sync::Arc<CanvasSession> {
         CanvasSession::new(64, 64)
+    }
+
+    #[test]
+    fn touch_quiescence_is_false_for_contacts_and_deferred_receipts() {
+        use std::sync::atomic::Ordering::Release;
+
+        let s = session();
+        assert!(s.touch_input_quiescent());
+        s.touches().down.push(Down { id: 1, at: (0.0, 0.0), from: (0.0, 0.0) });
+        assert!(!s.touch_input_quiescent());
+        s.touches().down.clear();
+
+        s.touches().pen_unpressed = Some((2, PointerKind::Stylus));
+        assert!(!s.touch_input_quiescent());
+        s.touches().pen_unpressed = None;
+        s.touches().hold_due = Some(20.0);
+        assert!(!s.touch_input_quiescent());
+        s.touches().hold_due = None;
+
+        for pending in [crate::LIFT_WAITS, crate::LIFT_ENDED] {
+            s.shared.lift.store(pending, Release);
+            assert!(!s.touch_input_quiescent());
+        }
+        s.shared.lift.store(crate::LIFT_NONE, Release);
+        s.shared.wet_kept_to_tell.store(1, Release);
+        assert!(!s.touch_input_quiescent());
+        s.shared.wet_kept_to_tell.store(0, Release);
+        assert!(s.touch_input_quiescent());
+    }
+
+    #[test]
+    fn touch_quiescence_waits_for_mail_even_without_a_contact() {
+        let s = session();
+        s.shared.set_touch_mail_on(true);
+        let st = s.shared.state.lock();
+        s.tell_touches(true, |_| {});
+        drop(st);
+        assert!(s.shared.touch_input_kept());
+        assert!(!s.touch_input_quiescent());
+        let _ = s.touch_tick(100.0);
+        assert!(!s.shared.touch_input_kept());
+        assert!(s.touch_input_quiescent());
+    }
+
+    #[test]
+    fn touch_quiescence_does_not_wait_or_trust_a_cleared_queue_flag() {
+        let s = session();
+        let st = s.shared.state.lock();
+        assert!(!s.touch_input_quiescent());
+        drop(st);
+        let t = s.touches();
+        assert!(!s.touch_input_quiescent());
+        drop(t);
+        let mail = s.shared.touch_mail.lock();
+        assert!(!s.touch_input_quiescent());
+        drop(mail);
+        let mut queued = s.shared.queued.lock();
+        queued.samples = at(1.0, 1.0, 1.0);
+        assert!(!s.touch_input_quiescent());
+        drop(queued);
+        assert!(!s.shared.input_waiting());
+        assert!(!s.touch_input_quiescent());
+        s.shared.queued.lock().samples.clear();
+        assert!(s.touch_input_quiescent());
     }
 
     #[test]

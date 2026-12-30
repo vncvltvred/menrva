@@ -226,15 +226,15 @@ impl PreviewPlan {
             return Some(mesh);
         };
         let other = 1 - axis;
-        let dest = self.extent[axis] as u64;
-        let count = self.source[axis] as u64;
+        let dest = *self.extent.get(axis)? as u64;
+        let count = *self.source.get(axis)? as u64;
         // A downscaled run selects a distinct texel per output pixel; an
         // upscaled run reaches every source texel. Neither depends on the
         // screen's enlarged extent. Reserve only the actual strip count.
         let strips = dest.min(count) as usize;
         mesh.reserve_vertices(4 * strips);
         mesh.reserve_triangles(2 * strips);
-        let other_index = nearest_index(0, self.extent[other] as u64, self.source[other] as u64);
+        let other_index = nearest_index(0, *self.extent.get(other)? as u64, *self.source.get(other)? as u64);
         let mut i = 0;
         let mut low = self.strip_edge(p, axis, 0)?;
         while i < dest {
@@ -256,8 +256,8 @@ impl PreviewPlan {
                 r.max.y = high;
             }
             let mut texel = [0_u64; 2];
-            texel[axis] = source_index;
-            texel[other] = other_index;
+            *texel.get_mut(axis)? = source_index;
+            *texel.get_mut(other)? = other_index;
             let uv =
                 pos2((texel[0] as f32 + 0.5) / self.source[0] as f32, (texel[1] as f32 + 0.5) / self.source[1] as f32);
             mesh.add_rect_with_uv(r, Rect::from_min_max(uv, uv), Color32::WHITE);
@@ -275,10 +275,10 @@ impl PreviewPlan {
         if i == 0 {
             return Some(choose(p.rect.min));
         }
-        if i == self.extent[axis] {
+        if i == *self.extent.get(axis)? {
             return Some(choose(p.rect.max));
         }
-        let wanted = (p.origin[axis] + i) as f32;
+        let wanted = (*p.origin.get(axis)? + i) as f32;
         let offset = if axis == 0 { self.transform.translation.x } else { self.transform.translation.y };
         let scale = self.transform.scaling;
         let local = (wanted / self.ppp - offset) / scale;
@@ -306,7 +306,9 @@ impl PreviewPlan {
                     .layout(egui::Layout::centered_and_justified(egui::Direction::TopDown)),
             );
             child.set_clip_rect(clip);
-            child.add(egui::Label::new(items[i].1).truncate()).on_hover_text(items[i].1);
+            if let Some((_, text)) = items.get(i) {
+                child.add(egui::Label::new(*text).truncate()).on_hover_text(*text);
+            }
             Rect::from_min_size(pos2(x, label.bottom()), vec2(self.slot_width, self.image_height))
         });
         let note = |ui: &mut Ui, text: &str| {
@@ -328,11 +330,11 @@ impl PreviewPlan {
             return;
         }
         let meshes: [Option<Mesh>; N] = std::array::from_fn(|i| {
-            let p = self.placement(slots[i])?;
+            let p = self.placement(*slots.get(i)?)?;
             if !ui.clip_rect().contains_rect(p.rect) {
                 return None;
             }
-            self.mesh(items[i].0, p)
+            self.mesh(items.get(i)?.0, p)
         });
         if meshes.iter().any(Option::is_none) {
             note(ui, tr("Enlarge the panel to display the complete aligned preview."));
@@ -396,10 +398,9 @@ fn aligned_axis(min: f32, max: f32, extent: i32, scale: f32, offset: f32, ppp: f
         }
         if let (Some(a), Some(b)) =
             (local_edge(o as f32, scale, offset, ppp), local_edge((o + extent) as f32, scale, offset, ppp))
+            && a < b
         {
-            if a < b {
-                return Some((o, [a, b]));
-            }
+            return Some((o, [a, b]));
         }
     }
     None
@@ -709,7 +710,7 @@ mod tests {
             assert!(current.is_valid());
             assert_eq!(current.vertices.capacity(), 1024);
             assert_eq!(current.indices.capacity(), 1536);
-            for (i, q) in current.vertices.chunks_exact(4).enumerate() {
+            for (i, q) in current.vertices.as_chunks::<4>().0.iter().enumerate() {
                 let mut texel = [1., 1.];
                 texel[axis] = (2 * i + 1) as f32;
                 let uv = pos2((texel[0] + 0.5) / source[0] as f32, (texel[1] + 0.5) / source[1] as f32);
@@ -748,7 +749,7 @@ mod tests {
         assert_mesh_bits(&mesh, &former);
         assert_eq!((mesh.vertices.len(), mesh.vertices.capacity()), (28, 28));
         assert_eq!((mesh.indices.len(), mesh.indices.capacity()), (42, 42));
-        for (i, q) in mesh.vertices.chunks_exact(4).enumerate() {
+        for (i, q) in mesh.vertices.as_chunks::<4>().0.iter().enumerate() {
             assert!(q.iter().all(|v| v.uv == pos2((i as f32 + 0.5) / 7., 0.5)));
         }
 
@@ -870,11 +871,11 @@ mod tests {
         assert_eq!(restored_height, height);
         let recovered = texture_rects(&restored, ids);
         assert_eq!([recovered[0].unwrap(), recovered[1].unwrap()], bounds);
-        for i in 0..2 {
-            let actual = restored.shapes.iter().find_map(|s| find_mesh(&s.shape, ids[i])).unwrap();
-            let before = out.shapes.iter().find_map(|s| find_mesh(&s.shape, ids[i])).unwrap();
+        for &id in ids.iter().take(2) {
+            let actual = restored.shapes.iter().find_map(|s| find_mesh(&s.shape, id)).unwrap();
+            let before = out.shapes.iter().find_map(|s| find_mesh(&s.shape, id)).unwrap();
             assert_mesh_bits(actual, before);
-            assert!(restored.textures_delta.set.get(&ids[i]).is_none());
+            assert!(!restored.textures_delta.set.contains_key(&id));
         }
         restored.textures_delta.clear();
         eprintln!(
@@ -1007,7 +1008,9 @@ mod tests {
                     assert_eq!(m.vertices.len() % 4, 0);
                     assert!(
                         m.vertices
-                            .chunks_exact(4)
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
                             .all(|q| q.iter().all(|v| v.uv == q[0].uv && v.color == Color32::WHITE)),
                         "slim map uses the actual texture and same original texel center in each span"
                     );
@@ -1144,7 +1147,7 @@ mod tests {
             }
             let ready = state.ready.as_ref().expect("real native backing proof worker");
             let proof = ready.proof.clone();
-            assert_eq!(proof.alpha, bytes.chunks_exact(4).map(|p| p[3]).collect::<Vec<_>>());
+            assert_eq!(proof.alpha, bytes.as_chunks::<4>().0.iter().map(|p| p[3]).collect::<Vec<_>>());
             assert_eq!(proof.x.total, (dims[0] - 1) * dims[1]);
             assert_eq!(proof.y.total, (dims[1] - 1) * dims[0]);
             assert_eq!(proof.empty + proof.partial + proof.opaque, 512);

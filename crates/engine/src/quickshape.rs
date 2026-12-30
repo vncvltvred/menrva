@@ -149,6 +149,10 @@ impl Shape {
     /// An arc's end takes the whole arc with it, turned and sized about the other end; its middle
     /// bends it between its ends, which stay.
     fn move_arc_node(&mut self, index: usize, to: Vec2) {
+        // The remaining nodes describe the fitted ellipse, not additional end handles.
+        if index >= 3 {
+            return;
+        }
         let get = |i: usize| self.nodes.get(i).copied().unwrap_or(Vec2::ZERO);
         let (start, middle, end) = (get(0), get(1), get(2));
         if index != 1 {
@@ -1551,6 +1555,21 @@ mod tests {
         assert_eq!(shape.kind, ShapeKind::Ellipse);
         let stray = hook.iter().map(|&p| shape.edge_distance(p)).fold(0.0f32, f32::max);
         assert!(stray < 12.0, "strays {stray}");
+    }
+
+    #[test]
+    fn an_arc_only_moves_by_its_three_visible_handles() {
+        let arc = recognise(&flat_bow())[0].clone();
+        assert_eq!(arc.kind, ShapeKind::Arc);
+        assert_eq!(arc.handles().len(), 3);
+        let to = arc.nodes[2] + Vec2::new(30.0, 40.0);
+        let mut edit = arc.clone();
+        for index in [3, 4, 5, usize::MAX] {
+            edit.move_handle(index, to);
+            assert_eq!(edit, arc);
+        }
+        edit.move_handle(2, to);
+        assert!(edit.handles()[2].distance(to) < 0.01);
     }
 
     #[test]

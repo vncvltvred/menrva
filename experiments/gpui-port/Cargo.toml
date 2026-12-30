@@ -1,0 +1,50 @@
+[package]
+name = "menrva-gpui-experiment"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "Isolated native GPUI shell experiment for Menrva"
+
+# Deliberately independent of the shipping Menrva workspace and lockfile.
+[workspace]
+resolver = "3"
+
+[features]
+gpui-input = []
+native-window-handle = ["dep:raw-window-handle"]
+x11-tablet = ["native-window-handle", "dep:x11rb"]
+wayland-tablet = ["dep:wayland-protocols"]
+core-adapter = ["dep:menrva-core", "dep:png", "dep:rustix", "dep:image"]
+native-viewport = ["core-adapter", "dep:menrva-engine", "dep:menrva-gpu", "dep:image"]
+
+[dependencies]
+menrva-core = { path = "../../crates/core", optional = true }
+menrva-engine = { path = "../../crates/engine", optional = true }
+menrva-gpu = { path = "../../crates/gpu", optional = true }
+image = { version = "=0.25.10", default-features = false, optional = true }
+unicode-segmentation = "=1.13.3"
+raw-window-handle = { version = "=0.6.2", optional = true }
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
+
+[target.'cfg(unix)'.dependencies]
+png = { version = "=0.18.1", optional = true }
+rustix = { version = "=1.1.5", optional = true, default-features = false, features = ["std", "fs"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "=0.13.2", optional = true, features = ["xinput"] }
+wayland-protocols = { version = "=0.32.13", optional = true, features = ["client", "staging", "unstable"] }
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"

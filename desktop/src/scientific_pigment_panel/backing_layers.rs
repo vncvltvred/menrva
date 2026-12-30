@@ -856,7 +856,7 @@ mod tests {
         let at = p.evaluate_rect.unwrap();
         click(&ctx, &mut p, &slots, g.clone(), at);
         let report = p.report.as_ref().unwrap();
-        for chunk in report.result.bands.chunks_exact(4) {
+        for chunk in report.result.bands.as_chunks::<4>().0 {
             for (a, b) in [(&chunk[0], &chunk[1]), (&chunk[2], &chunk[3])] {
                 assert_eq!(a.lower_infinite, b.lower_infinite);
                 assert_eq!(a.infinite, b.infinite);
@@ -1021,7 +1021,7 @@ mod tests {
         let k = 2_f64.powi(-55);
         let mut csv = format!("{}\n", Units::VirtualInverseLength.csv_header());
         for (i, nm) in mix::wavelengths().into_iter().enumerate() {
-            let (k, s) = if i % 2 == 0 { (k, 0.) } else { (0., 0.1) };
+            let (k, s) = if i.is_multiple_of(2) { (k, 0.) } else { (0., 0.1) };
             let _ = writeln!(csv, "{nm},{k:.17e},{s:.17e}");
         }
         let slot = Slot::csv("Two identical finite films", protocol, csv.as_bytes()).unwrap();
@@ -1041,7 +1041,7 @@ mod tests {
             assert_eq!(row.upper_only.reflected, 1.);
             assert_eq!(row.finite, row.white);
             assert_eq!(row.finite.support_loss, 0.);
-            if i % 2 == 0 {
+            if i.is_multiple_of(2) {
                 assert_eq!(row.upper.transmittance, 1.);
                 assert_eq!(row.lower.transmittance, 1.);
                 assert_eq!(row.finite.reflected, expected_r);
@@ -1093,7 +1093,7 @@ mod tests {
         for (i, row) in copied.into_iter().enumerate() {
             assert_eq!(
                 row,
-                if i % 2 == 0 { [expected_r, 2_f64.powi(-54), 2_f64.powi(-54), 0.] } else { [1., 0., 0., 0.] }
+                if i.is_multiple_of(2) { [expected_r, 2_f64.powi(-54), 2_f64.powi(-54), 0.] } else { [1., 0., 0., 0.] }
             );
         }
         assert_eq!(slots, saved);

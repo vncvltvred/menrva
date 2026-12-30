@@ -1148,7 +1148,7 @@ mod tests {
                     super::floating_frame(ui, &mut look, "quiet panel regression", rect, 1.0, &mut backdrops);
                 },
             );
-            let color = out.textures_delta.set.iter().flat_map(|(_, v)| v.iter()).find_map(|d| {
+            let color = out.textures_delta.set.values().flatten().find_map(|d| {
                 let egui::ImageData::Color(im) = &d.image;
                 (im.size == [180, 120]).then(|| im.pixels[60 * 180 + 90])
             });

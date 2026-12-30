@@ -439,16 +439,16 @@ impl LightingStudio {
         if self.environment_open {
             self.environment_popover(ctx, look, session, screen);
         }
-        if let Some(mut owner) = self.light_open.take() {
-            if let Some((light, at)) = session.desktop_model_light_settings(&owner) {
-                let at = at.map(|v| v / ppp);
-                let (notice, keep) = self.light_settings(ctx, look, session, &mut owner, light, at, screen);
-                if let Some(s) = notice {
-                    said = Some(s);
-                }
-                if keep {
-                    self.light_open = Some(owner);
-                }
+        if let Some(mut owner) = self.light_open.take()
+            && let Some((light, at)) = session.desktop_model_light_settings(&owner)
+        {
+            let at = at.map(|v| v / ppp);
+            let (notice, keep) = self.light_settings(ctx, look, session, &mut owner, light, at, screen);
+            if let Some(s) = notice {
+                said = Some(s);
+            }
+            if keep {
+                self.light_open = Some(owner);
             }
         }
         if crate::ui::escape(ctx) {

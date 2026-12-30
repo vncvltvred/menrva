@@ -211,7 +211,7 @@ impl Map {
             return Err(Error::Dimensions);
         }
         let mut pixels = Vec::with_capacity(CELLS);
-        for rows in tile.chunks_exact(NATIVE_SIDE * 2) {
+        for rows in tile.as_chunks::<{ NATIVE_SIDE * 2 }>().0 {
             let (a, b) = rows.split_at(NATIVE_SIDE);
             for (&[x, y], &[z, w]) in a.as_chunks::<2>().0.iter().zip(b.as_chunks::<2>().0) {
                 let sum = u32::from(x) + u32::from(y) + u32::from(z) + u32::from(w);
@@ -269,12 +269,12 @@ fn synthetic_value(p: Preset, f: Field, x: usize, y: usize) -> u8 {
         }
         (Preset::Granular, Field::Fiber) => noise(x, y, 16, 0x996b_252d) as u8,
         (Preset::Woven, Field::Height) => {
-            let ridge = if ((x / 16) + (y / 16)) % 2 == 0 { tri(x) } else { tri(y) };
+            let ridge = if ((x / 16) + (y / 16)).is_multiple_of(2) { tri(x) } else { tri(y) };
             byte(40 + ridge as i32 * 26 + (noise(x, y, 4, 0xa6f2_1e34) as i32 - 128) / 7)
         }
         (Preset::Woven, Field::Absorption) => byte(50 + (noise(x, y, 32, 0x76c2_33de) * 170 / 255) as i32),
         (Preset::Woven, Field::Fiber) => {
-            if ((x / 16) + (y / 16)) % 2 == 0 {
+            if ((x / 16) + (y / 16)).is_multiple_of(2) {
                 128
             } else {
                 0

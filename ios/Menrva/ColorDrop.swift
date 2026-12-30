@@ -328,10 +328,7 @@ final class ColorDrop {
         let session = model.session
         guard !finishing, session.pourFinishing() else { return }
         finishing = true
-        let window = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .flatMap(\.windows)
-            .first(where: \.isKeyWindow)
+        let window = menrvaApplicationScene()?.keyWindow
         if let window {
             let cover = UIView(frame: window.bounds)
             cover.backgroundColor = .clear

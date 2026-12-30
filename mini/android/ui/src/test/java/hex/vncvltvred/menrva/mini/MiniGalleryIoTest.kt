@@ -24,6 +24,16 @@ class MiniGalleryIoTest {
     }
 
     @Test
+    fun optionalPackagePreviewUsesTheBoundedNativeWriterAfterSave() {
+        val source = java.io.File("src/main/java/hex/vncvltvred/menrva/mini/MiniGalleryIo.kt").readText()
+        val route = source.substringAfter("fun importPackage(").substringBefore("}.getOrDefault(false)")
+        assertTrue(route.contains("it.save(dir)"))
+        assertTrue(route.indexOf("runCatching { keepPackageThumbnail(source.path, dir) }") > route.indexOf("it.save(dir)"))
+        assertFalse(route.contains("ZipFile("))
+        assertFalse(route.contains("outputStream("))
+    }
+
+    @Test
     fun picturesAndPackagesAreToldApart() {
         assertTrue(isPictureFile("photo.JPG", null))
         assertTrue(isPictureFile(null, "image/png"))
@@ -43,6 +53,19 @@ class MiniGalleryIoTest {
         assertEquals(ImportKind.Picture, importKind("photo.png", "image/png", byteArrayOf(-119, 80, 78, 71)))
         assertEquals(ImportKind.Package, importKind("art.procraft", "application/zip", byteArrayOf(80, 75, 3, 4)))
         assertEquals(ImportKind.Package, importKind(null, null, byteArrayOf(56, 66)))
+    }
+
+    @Test
+    fun galleryDecodingPreservesSmallImagesAndSamplesLargePackagePreviews() {
+        assertEquals(1, galleryThumbnailSample(512, 384, 512))
+        assertEquals(1, galleryThumbnailSample(32, 1023, 512))
+        assertEquals(2, galleryThumbnailSample(1024, 12, 512))
+        assertEquals(16, galleryThumbnailSample(127, 8192, 512))
+        assertEquals(4, galleryThumbnailSample(8192, 4096, 1920))
+        assertEquals(1 shl 30, galleryThumbnailSample(Int.MAX_VALUE, 1, 1))
+        assertEquals(null, galleryThumbnailSample(-1, 100, 512))
+        assertEquals(null, galleryThumbnailSample(10, 0, 512))
+        assertEquals(null, galleryThumbnailSample(10, 10, 0))
     }
 
     @Test

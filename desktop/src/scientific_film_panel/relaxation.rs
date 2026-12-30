@@ -1,10 +1,11 @@
 //! Detached finite ramp and stress-relaxation comparison.
-use egui::{Color32, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
+#[cfg(test)]
+use egui::Rect;
+use egui::{Color32, Sense, Shape, Stroke, Ui, pos2, vec2};
 use menrva_core::{
     paint_film_lab::relaxation::{self as lab, Comparison, Error, Input},
     tr,
 };
-use std::fmt::Write;
 
 const CURVES: [Color32; 2] = [Color32::from_rgb(93, 166, 174), Color32::from_rgb(210, 144, 90)];
 #[cfg(test)]
@@ -16,7 +17,7 @@ struct Hits {
 }
 pub(super) struct RelaxationPanel {
     draft: Input,
-    evaluated: Comparison,
+    evaluated: Option<Comparison>,
     notice: Option<Error>,
     #[cfg(test)]
     hits: Hits,
@@ -24,10 +25,14 @@ pub(super) struct RelaxationPanel {
 impl Default for RelaxationPanel {
     fn default() -> Self {
         let draft = Input::default();
+        let (evaluated, notice) = match lab::compare(draft) {
+            Ok(c) => (Some(c), None),
+            Err(e) => (None, Some(e)),
+        };
         Self {
             draft,
-            evaluated: lab::compare(draft).expect("bounded finite-ramp relaxation example"), // i18n: literal — invariant.
-            notice: None,
+            evaluated,
+            notice,
             #[cfg(test)]
             hits: Hits::default(),
         }
@@ -36,44 +41,40 @@ impl Default for RelaxationPanel {
 impl RelaxationPanel {
     #[cfg(test)]
     pub(super) fn evidence(&self) -> Comparison {
-        self.evaluated
+        self.evaluated.expect("admitted initial comparison") // i18n: literal
     }
     fn evaluate(&mut self) {
         match lab::compare(self.draft) {
             Ok(c) => {
-                self.evaluated = c;
+                self.evaluated = Some(c);
                 self.notice = None;
             }
             Err(e) => self.notice = Some(e),
         }
     }
-    fn receipt(&self) -> String {
-        let c = &self.evaluated;
+    fn receipt(c: &Comparison) -> String {
         let i = c.input;
         let mut s = String::new();
-        writeln!(&mut s, "menrva_virtual_finite_ramp_relaxation_v1").unwrap();
-        writeln!(&mut s, "scope\tinitially_relaxed_fixed_condition_standard_linear_solid_not_real_time_or_specimen")
-            .unwrap();
-        writeln!(&mut s, "final_tensile_microstrain\t{}", i.strain).unwrap();
-        writeln!(&mut s, "equilibrium_transient_modulus_q1024\t{}\t{}", i.equilibrium, i.transient).unwrap();
-        writeln!(&mut s, "ramp_a_b_q1024_reference_time\t{}\t{}", i.ramp[0], i.ramp[1]).unwrap();
-        writeln!(&mut s, "common_hold_q1024_reference_time\t{}", i.hold).unwrap();
-        writeln!(&mut s, "transient_branch_active\t{}", i.transient != 0).unwrap();
-        writeln!(&mut s, "ideal_step_peak\t{}\nequilibrium_tensile_stress\t{}", c.instant_peak, c.equilibrium_stress)
-            .unwrap();
-        writeln!(&mut s,"history\tramp_end_stress\thold_end_stress\texternal_ramp_work\tstored_ramp\tloss_ramp\tstored_hold\tloss_hold").unwrap();
-        for (j, r) in c.histories.iter().enumerate() {
-            let name = ["A", "B"][j];
-            writeln!(
-                &mut s,
-                "{name}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        s.push_str("menrva_virtual_finite_ramp_relaxation_v1\n");
+        s.push_str("scope\tinitially_relaxed_fixed_condition_standard_linear_solid_not_real_time_or_specimen\n");
+        s.push_str(&format!("final_tensile_microstrain\t{}\n", i.strain));
+        s.push_str(&format!("equilibrium_transient_modulus_q1024\t{}\t{}\n", i.equilibrium, i.transient));
+        s.push_str(&format!("ramp_a_b_q1024_reference_time\t{}\t{}\n", i.ramp[0], i.ramp[1]));
+        s.push_str(&format!("common_hold_q1024_reference_time\t{}\n", i.hold));
+        s.push_str(&format!("transient_branch_active\t{}\n", i.transient != 0));
+        s.push_str(&format!(
+            "ideal_step_peak\t{}\nequilibrium_tensile_stress\t{}\n",
+            c.instant_peak, c.equilibrium_stress
+        ));
+        s.push_str("history\tramp_end_stress\thold_end_stress\texternal_ramp_work\tstored_ramp\tloss_ramp\tstored_hold\tloss_hold\n");
+        for (name, r) in ["A", "B"].into_iter().zip(&c.histories) {
+            s.push_str(&format!(
+                "{name}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 r.ramp_end.stress, r.hold_end.stress, r.work, r.stored_ramp, r.loss_ramp, r.stored_hold, r.loss_hold
-            )
-            .unwrap();
+            ));
         }
-        writeln!(&mut s, "history\tphase\ttime_in_reference_units\ttensile_strain\tnormalized_tensile_stress").unwrap();
-        for (j, r) in c.histories.iter().enumerate() {
-            let name = ["A", "B"][j];
+        s.push_str("history\tphase\ttime_in_reference_units\ttensile_strain\tnormalized_tensile_stress\n");
+        for (name, r) in ["A", "B"].into_iter().zip(&c.histories) {
             for (n, p) in r.samples.iter().enumerate() {
                 let phase = if n < lab::SEGMENTS {
                     "ramp"
@@ -82,7 +83,7 @@ impl RelaxationPanel {
                 } else {
                     "hold"
                 };
-                writeln!(&mut s, "{name}\t{phase}\t{}\t{}\t{}", p.time, p.strain, p.stress).unwrap();
+                s.push_str(&format!("{name}\t{phase}\t{}\t{}\t{}\n", p.time, p.strain, p.stress));
             }
         }
         s
@@ -101,32 +102,31 @@ impl RelaxationPanel {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            for (_n, (label, value)) in [
-                (tr("Equilibrium modulus (per 1024 reference)"), &mut self.draft.equilibrium),
-                (tr("Transient modulus (per 1024 reference)"), &mut self.draft.transient),
-            ]
-            .into_iter()
-            .enumerate()
-            {
+            for (_n, label, value) in [
+                (1, tr("Equilibrium modulus (per 1024 reference)"), &mut self.draft.equilibrium),
+                (2, tr("Transient modulus (per 1024 reference)"), &mut self.draft.transient),
+            ] {
                 ui.label(label);
                 let _v = ui.add(egui::DragValue::new(value).range(0..=lab::MAX_MODULUS));
                 #[cfg(test)]
                 {
-                    self.hits.fields[_n + 1] = Some(_v.id);
+                    self.hits.fields[_n] = Some(_v.id);
                 }
             }
         });
         ui.horizontal_wrapped(|ui| {
-            for (n, label) in
-                [tr("Ramp A duration (per 1024 reference times)"), tr("Ramp B duration (per 1024 reference times)")]
-                    .into_iter()
-                    .enumerate()
+            for ((_n, label), ramp) in [
+                (3, tr("Ramp A duration (per 1024 reference times)")),
+                (4, tr("Ramp B duration (per 1024 reference times)")),
+            ]
+            .into_iter()
+            .zip(&mut self.draft.ramp)
             {
                 ui.label(label);
-                let _v = ui.add(egui::DragValue::new(&mut self.draft.ramp[n]).range(0..=lab::MAX_DURATION));
+                let _v = ui.add(egui::DragValue::new(ramp).range(0..=lab::MAX_DURATION));
                 #[cfg(test)]
                 {
-                    self.hits.fields[n + 3] = Some(_v.id);
+                    self.hits.fields[_n] = Some(_v.id);
                 }
             }
         });
@@ -170,12 +170,12 @@ impl RelaxationPanel {
                 format!("{}: {why}", tr("Evaluated relaxation comparison unchanged")),
             );
         }
-        if self.draft != self.evaluated.input {
+        let Some(c) = self.evaluated.as_ref() else { return };
+        if self.draft != c.input {
             ui.small(tr("Draft changed; curves and Copy retain the last admitted history until Evaluate succeeds."));
         }
         ui.separator();
         ui.strong(tr("Evaluated source conditions (frozen)"));
-        let c = &self.evaluated;
         let i = c.input;
         ui.monospace(format!(
             "{} {} · {} {} / {} (Q10) · {} {} / {} (Q10) · {} {} (Q10)",
@@ -194,12 +194,13 @@ impl RelaxationPanel {
         number(ui, tr("Equilibrium tensile stress (infinite hold limit)"), c.equilibrium_stress);
         ui.small(tr("Shared linear stress and elapsed-time axes; each coloured point marks the beginning of its own hold. Curves contain 32 analytic intervals per phase and end at their actual admitted durations. The horizontal reference is the common equilibrium stress, not a claimed observed plateau."));
         diagram(ui, c);
-        for (j, name) in [tr("Evaluated finite ramp A"), tr("Evaluated finite ramp B")].into_iter().enumerate() {
-            let r = &c.histories[j];
+        for ((name, r), color) in
+            [tr("Evaluated finite ramp A"), tr("Evaluated finite ramp B")].into_iter().zip(&c.histories).zip(CURVES)
+        {
             ui.separator();
             ui.horizontal(|ui| {
                 let (rect, _) = ui.allocate_exact_size(vec2(17., 7.), Sense::hover());
-                ui.painter().rect_filled(rect, 1., CURVES[j]);
+                ui.painter().rect_filled(rect, 1., color);
                 ui.strong(name);
             });
             number(ui, tr("Ramp end · normalized tensile stress"), r.ramp_end.stress);
@@ -230,7 +231,7 @@ impl RelaxationPanel {
             self.hits.copy = Some(copy.rect);
         }
         if copy.clicked() {
-            ui.ctx().copy_text(self.receipt());
+            ui.ctx().copy_text(Self::receipt(c));
         }
         ui.small(tr("This is a fixed-condition one-mode linear model, not a measured paint response or relaxation spectrum. Stress and mechanical energy density share an unassigned reference modulus. No actual hours, curing chemistry, viscosity measurement, creep under fixed load, unloading, temperature, moisture, crack risk, treatment suitability, or painting operation is calculated."));
         ui.hyperlink_to(
@@ -265,10 +266,10 @@ fn diagram(ui: &mut Ui, c: &Comparison) {
         [point(0., c.equilibrium_stress), point(max_time, c.equilibrium_stress)],
         Stroke::new(1., ui.visuals().weak_text_color()),
     );
-    for (j, h) in c.histories.iter().enumerate() {
+    for (h, color) in c.histories.iter().zip(CURVES) {
         let points = h.samples.iter().map(|s| point(s.time, s.stress)).collect::<Vec<_>>();
-        p.add(Shape::line(points, Stroke::new(2., CURVES[j])));
-        p.circle_filled(point(h.ramp_end.time, h.ramp_end.stress), 3., CURVES[j]);
+        p.add(Shape::line(points, Stroke::new(2., color)));
+        p.circle_filled(point(h.ramp_end.time, h.ramp_end.stress), 3., color);
     }
     ui.monospace(format!(
         "{} 0 – {:.6} · {} 0 – {:.6e}",
@@ -371,7 +372,7 @@ mod tests {
         assert!(paths[0].points[lab::SEGMENTS].x < paths[1].points[lab::SEGMENTS].x);
         assert!(paths[0].points[lab::SEGMENTS].y < paths[1].points[lab::SEGMENTS].y);
         assert!(paths[0].points[lab::SEGMENTS].y < paths[0].points[2 * lab::SEGMENTS].y);
-        let initial = p.evaluated;
+        let initial = p.evidence();
         let receipt = copy(&mut p, &mut frame);
         assert!(receipt.contains("ramp_a_b_q1024_reference_time\t128\t4096\n"));
         assert!(receipt.contains("common_hold_q1024_reference_time\t2048\n"));
@@ -380,25 +381,25 @@ mod tests {
         let row = receipt.lines().find(|l| l.starts_with("A\t") && l.split('\t').count() == 8).unwrap();
         let actual: f64 = row.split('\t').nth(1).unwrap().parse().unwrap();
         assert_eq!(actual.to_bits(), initial.histories[0].ramp_end.stress.to_bits());
-        assert!((actual - 0.07640148675939421).abs() < 1e-15);
+        assert!((actual - 0.076_401_486_759_394_2).abs() < 1e-15);
         set(&mut p, 3, lab::MIN_RAMP - 1, &mut frame);
         assert_eq!(copy(&mut p, &mut frame), receipt);
         evaluate(&mut p, &mut frame);
         assert_eq!(p.notice, Some(Error::Time));
-        assert_eq!(p.evaluated, initial);
+        assert_eq!(p.evidence(), initial);
         assert_eq!(copy(&mut p, &mut frame), receipt);
         set(&mut p, 3, lab::MIN_RAMP, &mut frame);
         set(&mut p, 5, 0, &mut frame);
         evaluate(&mut p, &mut frame);
         assert!(p.notice.is_none());
         assert!(copy(&mut p, &mut frame).contains("ramp_a_b_q1024_reference_time\t64\t4096\n"));
-        assert_eq!(p.evaluated.histories[0].ramp_end, p.evaluated.histories[0].hold_end);
-        assert_eq!(p.evaluated.histories[0].loss_hold, 0.);
+        assert_eq!(p.evidence().histories[0].ramp_end, p.evidence().histories[0].hold_end);
+        assert_eq!(p.evidence().histories[0].loss_hold, 0.);
         set(&mut p, 2, 0, &mut frame);
         set(&mut p, 5, 2 * lab::Q, &mut frame);
         evaluate(&mut p, &mut frame);
         assert!(copy(&mut p, &mut frame).contains("transient_branch_active\tfalse\n"));
-        assert!(p.evaluated.histories.iter().all(|r| r.ramp_end.stress == p.evaluated.equilibrium_stress
+        assert!(p.evidence().histories.iter().all(|r| r.ramp_end.stress == p.evidence().equilibrium_stress
             && r.stored_hold == r.work
             && r.loss_ramp == 0.
             && r.loss_hold == 0.));

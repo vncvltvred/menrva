@@ -372,10 +372,14 @@ struct RootView: View {
     /// What a plugin file's name ends with: the format's every name, and ProCraft's old one.
     fileprivate static let pluginEndings = [".craft-plugin", ".procraft-plugin", ".tooncraft-plugin", ".procraftplugin"]
 
-    /// Whether `url` is a plugin file, by its name (the old ending still opens).
-    private static func isPluginFile(_ url: URL) -> Bool {
+    enum IncomingURL: Equatable { case recent, plugin, document }
+
+    /// Only the edition's Recent links have meaning outside the file importer.
+    static func incomingURL(_ url: URL) -> IncomingURL? {
+        if RecentArtwork.isOpenRecent(url) { return .recent }
+        guard url.isFileURL else { return nil }
         let name = url.lastPathComponent.lowercased()
-        return pluginEndings.contains { name.hasSuffix($0) }
+        return pluginEndings.contains { name.hasSuffix($0) } ? .plugin : .document
     }
 
     /// Asks about the plugin file at `url`: nothing in it runs, and nothing is kept until it is
@@ -441,14 +445,16 @@ struct RootView: View {
             // is saved and closed first. A plugin is asked about where the app stands: it needs no
             // artwork closed
             .onOpenURL { url in
-                // the home screen's widget: straight into the artwork worked on last
-                if RecentArtwork.isOpenRecent(url) {
+                guard let route = Self.incomingURL(url) else { return }
+                switch route {
+                case .recent:
                     RecentArtwork.openMostRecent(unlessOpen: open != nil)
                     return
-                }
-                if Self.isPluginFile(url) {
+                case .plugin:
                     offerPlugin(url)
                     return
+                case .document:
+                    break
                 }
                 // the artwork open is left (saved) first; one that can't be saved stays, and the file
                 // comes in only if it is left without saving

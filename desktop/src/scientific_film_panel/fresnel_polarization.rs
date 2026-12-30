@@ -50,11 +50,11 @@ impl AngularInterfacePanel {
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui, indices: [f64; 2]) {
-        let enable = ui.checkbox(&mut self.enabled, tr("Explore angular reflection and ideal polarization"));
+        let _enable = ui.checkbox(&mut self.enabled, tr("Explore angular reflection and ideal polarization"));
         #[cfg(test)]
         {
             self.buttons = [None; 10];
-            self.buttons[0] = Some(enable.rect);
+            self.buttons[0] = Some(_enable.rect);
             self.analyzer_id = None;
             self.copy_rect = None;
         }
@@ -206,10 +206,12 @@ impl AngularInterfacePanel {
             ui.label(tr("Reflected"));
             ui.label(tr("Transmitted"));
             ui.end_row();
-            for (i, (name, color)) in [(tr("s axis"), S), (tr("p axis"), P)].into_iter().enumerate() {
+            for ((name, color), (reflected, transmitted)) in
+                [(tr("s axis"), S), (tr("p axis"), P)].into_iter().zip(f.reflected.into_iter().zip(f.transmitted))
+            {
                 ui.colored_label(color, name);
-                ui.monospace(format!("{:.8}", f.reflected[i]));
-                ui.monospace(format!("{:.8}", f.transmitted[i]));
+                ui.monospace(format!("{reflected:.8}"));
+                ui.monospace(format!("{transmitted:.8}"));
                 ui.end_row();
             }
         });
@@ -328,9 +330,10 @@ fn chart(ui: &mut Ui, profile: &[[f64; 2]; PROFILE_SAMPLES], incidence: f64, cur
     let x = |angle: f64| r.left() + r.width() * (angle / MAX_INCIDENCE) as f32;
     let y = |v: f64| r.bottom() - r.height() * v as f32;
     let point = |i: usize, v: f64| pos2(x(i as f64 * MAX_INCIDENCE / (PROFILE_SAMPLES - 1) as f64), y(v));
-    for (axis, ink) in [(0, S), (1, P)] {
-        for (i, pair) in profile.windows(2).enumerate() {
-            painter.line_segment([point(i, pair[0][axis]), point(i + 1, pair[1][axis])], Stroke::new(1.5, ink));
+    for (polarized_p, ink) in [(false, S), (true, P)] {
+        for (i, [left, right]) in profile.array_windows().enumerate() {
+            let power = |[s, p]: &[f64; 2]| if polarized_p { *p } else { *s };
+            painter.line_segment([point(i, power(left)), point(i + 1, power(right))], Stroke::new(1.5, ink));
         }
     }
     for angle in [angles.brewster, angles.critical].into_iter().flatten().filter(|v| *v <= MAX_INCIDENCE) {
@@ -595,8 +598,11 @@ mod tests {
                         time: Some(plot_time),
                         ..Default::default()
                     };
-                    let a = former_ctx.clone().run_ui(raw(), |ui| chart(ui, &old_profile, incidence, observed, angles));
-                    let b = current_ctx.clone().run_ui(raw(), |ui| chart(ui, actual, incidence, observed, angles));
+                    let mut a =
+                        former_ctx.clone().run_ui(raw(), |ui| chart(ui, &old_profile, incidence, observed, angles));
+                    let mut b = current_ctx.clone().run_ui(raw(), |ui| chart(ui, actual, incidence, observed, angles));
+                    a.textures_delta.clear();
+                    b.textures_delta.clear();
                     assert_eq!(a.shapes, b.shapes, "actual native curve and exact current markers");
                     let mut rect = None;
                     let mut circles = Vec::new();

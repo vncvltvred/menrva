@@ -191,12 +191,14 @@ impl StudyState {
     }
 }
 
+type ManagedMatch = (Arc<NativeAtlasStudyReference>, Option<usize>);
+
 #[derive(Default)]
 struct CurrentReference {
     managed: bool,
     // Target/profile change resets this state through follow_target_turn.
     // The exact snapshot and input code own one detached CMS result.
-    cache: Option<(u32, Option<(Arc<NativeAtlasStudyReference>, Option<usize>)>)>,
+    cache: Option<(u32, Option<ManagedMatch>)>,
     #[cfg(test)]
     buttons: [Option<Rect>; 2],
     #[cfg(test)]
@@ -398,7 +400,7 @@ fn line(ui: &mut Ui, width: f32, height: f32, message: &str, size: f32, weight: 
     label(ui, r, message, size, weight);
 }
 fn value_text(value: u8) -> String {
-    if value % 10 == 0 { (value / 10).to_string() } else { format!("{}.{}", value / 10, value % 10) }
+    if value.is_multiple_of(10) { (value / 10).to_string() } else { format!("{}.{}", value / 10, value % 10) }
 }
 fn rgb_label(rgb: u32) -> String {
     let [r, g, b] = [16, 8, 0].map(|shift| (rgb >> shift) & 255);
@@ -820,10 +822,10 @@ impl MunsellPicker {
                 let pos = n * 4 + col;
                 let tile =
                     Rect::from_min_size(pos2(r.left() + col as f32 * w, r.top()), vec2(w - 2.0, r.height() - 1.0));
-                if self.study_tile(ui, tile, base.with(("reference", pos)), *item, kind, pos) {
-                    if let Some(i) = *item {
-                        self.study_jump(i);
-                    }
+                if self.study_tile(ui, tile, base.with(("reference", pos)), *item, kind, pos)
+                    && let Some(i) = *item
+                {
+                    self.study_jump(i);
                 }
             }
         }
@@ -998,7 +1000,10 @@ mod tests {
         assert!(chips()[lower].in_gamut && chips()[nearest.0].in_gamut);
         assert_eq!((chips()[lower].hue, chips()[lower].value_tenths), (chips()[bad].hue, chips()[bad].value_tenths));
         assert!(chips()[lower].chroma < chips()[bad].chroma);
-        assert_eq!(tsv(&[bad]).lines().last().unwrap().split('\t').last(), Some("outside sRGB; clipped preview"));
+        assert_eq!(
+            tsv(&[bad]).lines().next_back().unwrap().split('\t').next_back(),
+            Some("outside sRGB; clipped preview")
+        );
         p.study_jump(lower);
         assert_eq!(p.candidate, Some(lower));
         assert_eq!(p.current, Some(current));
@@ -1020,8 +1025,7 @@ mod tests {
         let session = CanvasSession::new(32, 32);
         assert!(session.set_new_profile(Profile::DisplayP3.name().to_owned()));
         let raw = 0xA06040;
-        let mut c = Colours::default();
-        c.mode = Mode::Munsell;
+        let mut c = Colours { mode: Mode::Munsell, ..Colours::default() };
         c.set_rgb(&session, raw);
         session.set_brush_opacity(0.37);
         let before = (session.color(), session.info().opacity, session.edits(), c.history.colours(), c.palettes.list());
@@ -1164,8 +1168,7 @@ mod tests {
         let ctx = Context::default();
         crate::look::install_fonts(&ctx);
         let session = CanvasSession::new(32, 32);
-        let mut colours = Colours::default();
-        colours.mode = Mode::Munsell;
+        let mut colours = Colours { mode: Mode::Munsell, ..Colours::default() };
         let current = 0x35547B;
         colours.set_rgb(&session, current);
         session.set_brush_opacity(0.37);
@@ -1295,9 +1298,7 @@ mod tests {
         let (ctx, mut look, mut drop) =
             (Context::default(), crate::look::Look::default(), crate::colour_drop::ColourDrop::default());
         crate::look::install_fonts(&ctx);
-        let mut colours = Colours::default();
-        colours.mode = Mode::Munsell;
-        colours.palettes = palettes.clone();
+        let mut colours = Colours { mode: Mode::Munsell, palettes: palettes.clone(), ..Colours::default() };
         let rgb = 0x35547B;
         colours.set_rgb(&session, rgb);
         colours.panel_shown(true);
@@ -1379,9 +1380,7 @@ mod tests {
             (Context::default(), crate::look::Look::default(), crate::colour_drop::ColourDrop::default());
         crate::look::install_fonts(&ctx);
         let session = CanvasSession::new(64, 64);
-        let mut colours = Colours::default();
-        colours.mode = Mode::Munsell;
-        colours.palettes = palettes.clone();
+        let mut colours = Colours { mode: Mode::Munsell, palettes: palettes.clone(), ..Colours::default() };
         let original = 0x35547B;
         colours.set_rgb(&session, original);
         session.set_brush_opacity(0.37);

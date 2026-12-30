@@ -103,7 +103,7 @@ fn held_indices_with(units: &[LayerId], mut length: impl FnMut(usize, LayerId) -
 /// the same ID both outside and inside the range, both occurrences play.
 fn held_played_places(doc: &Document, all: &[LayerId], plays: &[LayerId]) -> Vec<u32> {
     let playing: std::collections::HashSet<_> = plays.iter().copied().collect();
-    let mut place = 0usize;
+    let mut place = 0u64;
     let mut result = Vec::new();
     for &id in all {
         #[cfg(test)]
@@ -111,9 +111,10 @@ fn held_played_places(doc: &Document, all: &[LayerId], plays: &[LayerId]) -> Vec
             let (enumerations, indices, memberships) = work.get();
             work.set((enumerations, indices, memberships + 1));
         });
-        let end = place.checked_add(held_length(doc, id)).expect("held timeline length overflow"); // i18n: literal
+        let length = 1 + doc.animation.as_ref().map_or(0, |a| u64::from(a.hold(id)));
+        let Some(end) = place.checked_add(length) else { return Vec::new() };
         if playing.contains(&id) {
-            result.extend((place..end).filter_map(|at| u32::try_from(at).ok()));
+            result.extend((place..end.min(u64::from(u32::MAX) + 1)).filter_map(|at| u32::try_from(at).ok()));
         }
         place = end;
     }
@@ -273,7 +274,7 @@ impl DesktopAnimationPlayedSlots {
     pub fn get(&self, at: u64) -> Option<(u64, u32)> {
         let index = self.runs.partition_point(|r| r.end <= at);
         let run = self.runs.get(index)?;
-        let previous = index.checked_sub(1).map_or(0, |i| self.runs[i].end);
+        let previous = if index == 0 { 0 } else { self.runs.get(index - 1)?.end };
         Some((run.timeline_start + (at - previous), run.frame))
     }
 }

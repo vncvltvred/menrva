@@ -67,7 +67,11 @@ impl Draft {
                 // Two illustrative stocks, not measured colors or actual
                 // paint recipes. Every category is tracked independently.
                 let mut mobile = [0; lab::CHANNELS];
-                mobile[if raised { 0 } else { 2 }] = height / 3;
+                if raised {
+                    mobile[0] = height / 3;
+                } else {
+                    mobile[2] = height / 3;
+                }
                 mobile[4] = height - height / 3;
                 let mut fixed = [0; lab::CHANNELS];
                 fixed[1] = underlay / 2;
@@ -80,11 +84,15 @@ impl Draft {
     }
 }
 
-pub(super) struct CurvaturePanel {
+struct Loaded {
     draft: Draft,
-    loaded: Draft,
     initial: Grid,
     study: Study,
+}
+
+pub(super) struct CurvaturePanel {
+    draft: Draft,
+    loaded: Option<Loaded>,
     requested: u16,
     notice: Option<String>,
     #[cfg(test)]
@@ -98,14 +106,9 @@ pub(super) struct CurvaturePanel {
 }
 impl Default for CurvaturePanel {
     fn default() -> Self {
-        let draft = Draft::default();
-        let initial = draft.grid().expect("bounded built-in film example");
-        let study = initial.relax(draft.parameters, 0).expect("bounded initial curvature study");
-        Self {
-            draft,
-            loaded: draft,
-            initial,
-            study,
+        let mut panel = Self {
+            draft: Draft::default(),
+            loaded: None,
             requested: 0,
             notice: None,
             #[cfg(test)]
@@ -116,7 +119,9 @@ impl Default for CurvaturePanel {
             previous_rect: None,
             #[cfg(test)]
             reset_rect: None,
-        }
+        };
+        panel.load();
+        panel
     }
 }
 impl CurvaturePanel {
@@ -128,18 +133,17 @@ impl CurvaturePanel {
         })();
         match result {
             Ok((initial, study)) => {
-                self.initial = initial;
-                self.study = study;
-                self.loaded = self.draft;
+                self.loaded = Some(Loaded { draft: self.draft, initial, study });
                 self.notice = None;
             }
             Err(e) => self.notice = Some(format!("{}: {e}", tr("No virtual study changed"))),
         }
     }
     fn replay_loaded(&mut self, n: u16) {
-        match self.initial.relax(self.loaded.parameters, n) {
+        let Some(loaded) = &mut self.loaded else { return };
+        match loaded.initial.relax(loaded.draft.parameters, n) {
             Ok(study) => {
-                self.study = study;
+                loaded.study = study;
                 self.requested = n;
                 self.notice = None;
             }
@@ -147,8 +151,9 @@ impl CurvaturePanel {
         }
     }
     #[cfg(test)]
-    pub(super) fn evidence(&self) -> (Grid, Parameters, Study) {
-        (self.initial.clone(), self.loaded.parameters, self.study.clone())
+    pub(super) fn evidence(&self) -> Option<(Grid, Parameters, Study)> {
+        let loaded = self.loaded.as_ref()?;
+        Some((loaded.initial.clone(), loaded.draft.parameters, loaded.study.clone()))
     }
     pub(super) fn show(&mut self, ui: &mut Ui) {
         ui.strong(tr("Curvature-energy relaxation"));
@@ -197,12 +202,18 @@ impl CurvaturePanel {
                 self.load();
             }
         });
-        if self.draft != self.loaded {
+        let Some(loaded) = &self.loaded else {
+            if let Some(message) = &self.notice {
+                ui.label(message);
+            }
+            return;
+        };
+        if self.draft != loaded.draft {
             ui.small(tr(
                 "Draft changed; load explicitly. The current result and sweep controls still use the loaded sample.",
             ));
         }
-        let n = self.study.sweeps.len() as u16;
+        let n = loaded.study.sweeps.len() as u16;
         ui.separator();
         ui.horizontal_wrapped(|ui| {
             let previous = ui.add_enabled(n > 0, egui::Button::new(tr("Return one sweep")));
@@ -236,9 +247,10 @@ impl CurvaturePanel {
         if let Some(message) = &self.notice {
             ui.label(message);
         }
-        let n = self.study.sweeps.len();
-        ui.monospace(format!("{} {n}/{} · {}", tr("Loaded sweeps"), lab::MAX_SWEEPS, self.loaded.pattern.name()));
-        let p = self.loaded.parameters;
+        let Some(Loaded { draft: loaded, initial, study }) = &self.loaded else { return };
+        let n = study.sweeps.len();
+        ui.monospace(format!("{} {n}/{} · {}", tr("Loaded sweeps"), lab::MAX_SWEEPS, loaded.pattern.name()));
+        let p = loaded.parameters;
         ui.monospace(format!(
             "γ={} η={} R={} Y={} · {} {}",
             p.surface,
@@ -254,26 +266,25 @@ impl CurvaturePanel {
             ui.weak(tr("Crossed cells lie outside the closed domain"));
         });
         // Identical height scale for both grids. Color is only a legend key.
-        let scale =
-            self.initial.cells().iter().chain(self.study.after.cells()).map(|c| c.height()).max().unwrap_or(0).max(1);
+        let scale = initial.cells().iter().chain(study.after.cells()).map(|c| c.height()).max().unwrap_or(0).max(1);
         ui.horizontal_wrapped(|ui| {
-            map(ui, tr("Loaded seed"), &self.initial, scale);
-            map(ui, tr("Current replay"), &self.study.after, scale);
+            map(ui, tr("Loaded seed"), initial, scale);
+            map(ui, tr("Current replay"), &study.after, scale);
         });
         ui.small(format!(
             "{} 0–{scale} · {}",
             tr("Shared virtual height scale"),
             tr("Color is a stock-category key, not a rendered paint color")
         ));
-        let before = self.initial.inventory();
-        let after = self.study.after.inventory();
+        let before = initial.inventory();
+        let after = study.after.inventory();
         ui.monospace(format!("{} {:?} → {:?}", tr("Mobile category units"), before.mobile, after.mobile));
         ui.monospace(format!("{} {:?} → {:?}", tr("Fixed category units"), before.fixed, after.fixed));
         ui.small(tr("Four illustrative pigment categories and one carrier are conserved independently; masked stock is retained. Each accepted face uses current local stock. A later face may move an earlier arrival within this sweep."));
         ui.separator();
-        ui.label(format!("{} {} → {}", tr("Exact discrete energy"), self.study.initial_energy, self.study.energy()));
-        ui.label(format!("{} {}", tr("Total moved units (all accepted faces)"), self.study.moved()));
-        if let Some(last) = self.study.sweeps.last() {
+        ui.label(format!("{} {} → {}", tr("Exact discrete energy"), study.initial_energy, study.energy()));
+        ui.label(format!("{} {}", tr("Total moved units (all accepted faces)"), study.moved()));
+        if let Some(last) = study.sweeps.last() {
             ui.small(format!(
                 "{} {} → {} · {} {} · {} {}",
                 tr("Last sweep energy"),
@@ -285,7 +296,7 @@ impl CurvaturePanel {
                 last.faces
             ));
         }
-        energy_plot(ui, &self.study);
+        energy_plot(ui, study);
         ui.small(tr("Graph: energy relative to loaded value by model sweep. Alternating serial face order, not a continuous-time or isotropic flow prediction."));
     }
 }
@@ -293,15 +304,15 @@ fn map(ui: &mut Ui, label: &str, g: &Grid, scale: u32) {
     ui.vertical(|ui| {
         ui.strong(label);
         let (w, h) = g.size();
-        let side = (ui.available_width().min(180.).max(1.) / w as f32).max(0.1);
+        let side = (ui.available_width().clamp(1., 180.) / w as f32).max(0.1);
         let (r, response) = ui.allocate_exact_size(vec2(side * w as f32, side * h as f32), Sense::hover());
         let painter = ui.painter();
-        for (i, c) in g.cells().iter().enumerate() {
+        for (i, (c, &writable)) in g.cells().iter().zip(g.writable()).enumerate() {
             let x = r.left() + side * (i % w) as f32;
             let y = r.top() + side * (i / w) as f32;
             let b = Rect::from_min_size(pos2(x, y), vec2((side - 1.).max(0.1), (side - 1.).max(0.1)));
             painter.rect_filled(b, 0., ui.visuals().extreme_bg_color);
-            if !g.writable()[i] {
+            if !writable {
                 let stroke = Stroke::new(1., ui.visuals().weak_text_color());
                 painter.line_segment([b.left_top(), b.right_bottom()], stroke);
                 painter.line_segment([b.right_top(), b.left_bottom()], stroke);
@@ -330,7 +341,7 @@ fn map(ui: &mut Ui, label: &str, g: &Grid, scale: u32) {
             let y = ((p.y - r.top()) / side).floor().max(0.) as usize;
             if x < w && y < h {
                 let i = y * w + x;
-                let c = g.cells()[i];
+                let (Some(c), Some(&writable)) = (g.cells().get(i), g.writable().get(i)) else { return };
                 response.on_hover_text(format!(
                     "({}, {}) · {} {} · {} {}\n{} {:?}\n{} {:?}\n{}", // i18n: literal
                     x + 1,
@@ -343,7 +354,7 @@ fn map(ui: &mut Ui, label: &str, g: &Grid, scale: u32) {
                     c.mobile(),
                     tr("Fixed categories"),
                     c.fixed(),
-                    if g.writable()[i] { tr("Inside domain") } else { tr("Outside closed domain") }
+                    if writable { tr("Inside domain") } else { tr("Outside closed domain") }
                 ));
             }
         }
@@ -373,7 +384,7 @@ fn energy_plot(ui: &mut Ui, s: &Study) {
 mod tests {
     use super::*;
     #[test]
-    fn native_curvature_replay_clicks_return_exact_virtual_study_and_reject_overfill() {
+    fn native_curvature_replay_clicks_return_exact_virtual_study_and_reject_overfill() -> Result<(), &'static str> {
         let mut panel = CurvaturePanel::default();
         let ctx = egui::Context::default();
         let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(820., 1100.));
@@ -388,7 +399,7 @@ mod tests {
             assert!(!output.shapes.is_empty());
         };
         run(&mut panel, vec![]);
-        let original = panel.evidence();
+        let original = panel.evidence().ok_or("missing initial study")?;
         let click = |panel: &mut CurvaturePanel,
                      which: fn(&CurvaturePanel) -> Option<Rect>,
                      run: &mut dyn FnMut(&mut CurvaturePanel, Vec<egui::Event>)| {
@@ -404,32 +415,34 @@ mod tests {
             run(panel, vec![pointer(false)]);
         };
         click(&mut panel, |p| p.next_rect, &mut run);
-        let one = panel.evidence();
+        let one = panel.evidence().ok_or("missing replay")?;
         assert_eq!(one.2.sweeps.len(), 1);
         assert!(one.2.energy() < one.2.initial_energy && one.2.moved() > 0);
         assert_eq!(one.2.after.inventory(), original.0.inventory());
         click(&mut panel, |p| p.next_rect, &mut run);
-        assert_eq!(panel.study.sweeps.len(), 2);
+        assert_eq!(panel.evidence().map(|(_, _, s)| s.sweeps.len()), Some(2));
         click(&mut panel, |p| p.previous_rect, &mut run);
-        assert_eq!(panel.evidence(), one);
+        assert_eq!(panel.evidence().as_ref(), Some(&one));
         panel.draft.peak = u16::MAX;
         panel.draft.fixed = u16::MAX;
         run(&mut panel, vec![]);
         click(&mut panel, |p| p.apply_rect, &mut run);
         assert!(panel.notice.as_deref().unwrap().contains("No virtual study changed"));
-        assert_eq!(panel.evidence(), one);
+        assert_eq!(panel.evidence().as_ref(), Some(&one));
         click(&mut panel, |p| p.reset_rect, &mut run);
-        assert_eq!(panel.evidence(), original);
+        assert_eq!(panel.evidence(), Some(original));
         panel.draft = Draft { pattern: Pattern::TDomain, ..Draft::default() };
         panel.requested = 3;
         run(&mut panel, vec![]);
         click(&mut panel, |p| p.apply_rect, &mut run);
-        assert_eq!(panel.study.sweeps.len(), 3);
-        assert!(panel.study.after.writable().iter().any(|&b| !b));
-        assert_eq!(panel.study.after.inventory(), panel.initial.inventory());
-        assert_eq!(panel.study, panel.initial.relax(panel.loaded.parameters, 3).unwrap());
+        let (initial, parameters, study) = panel.evidence().ok_or("missing T-domain study")?;
+        assert_eq!(study.sweeps.len(), 3);
+        assert!(study.after.writable().iter().any(|&b| !b));
+        assert_eq!(study.after.inventory(), initial.inventory());
+        assert_eq!(study, initial.relax(parameters, 3).unwrap());
         let current = panel.evidence();
         run(&mut panel, vec![]);
         assert_eq!(panel.evidence(), current, "idle redraw must not advance model time");
+        Ok(())
     }
 }

@@ -32,7 +32,7 @@ impl Water {
     }
     fn aliquot(self, amount: u32) -> Self {
         debug_assert!(amount <= self.volume);
-        let labelled = if self.volume == 0 { 0 } else { self.labelled * amount / self.volume };
+        let labelled = (self.labelled * amount).checked_div(self.volume).unwrap_or(0);
         Self { volume: amount, labelled }
     }
     fn add(&mut self, other: Self) {
@@ -187,11 +187,12 @@ impl Grid {
             s.surface += u64::from(c.surface.volume);
             s.labelled_pore += u64::from(c.pore.labelled);
             s.labelled_surface += u64::from(c.surface.labelled);
-            for (j, d) in [(2 * x as i64 - (self.width - 1) as i64), (2 * y as i64 - (self.height - 1) as i64)]
-                .into_iter()
-                .enumerate()
+            for (moment, d) in s
+                .labelled_moment_x4
+                .iter_mut()
+                .zip([2 * x as i64 - (self.width - 1) as i64, 2 * y as i64 - (self.height - 1) as i64])
             {
-                s.labelled_moment_x4[j] += u64::from(c.pore.labelled) * (d * d) as u64;
+                *moment += u64::from(c.pore.labelled) * (d * d) as u64;
             }
             if Self::wet(c, threshold) {
                 s.wet_cells += 1;
@@ -211,47 +212,64 @@ impl Grid {
         if !(1..=MAX_BATCH).contains(&count) {
             return Err(Error::Time);
         }
-        Ok(self.advance_valid(rates, count))
+        self.advance_valid(rates, count)
     }
-    fn advance_valid(&mut self, rates: Rates, count: u32) -> Transfer {
+    fn advance_valid(&mut self, rates: Rates, count: u32) -> Result<Transfer, Error> {
         let mut scratch = Scratch::new(self);
         let mut sum = Transfer::default();
         for _ in 0..count {
-            sum.add(self.pulse(rates, &mut scratch));
+            sum.add(self.pulse(rates, &mut scratch)?);
         }
-        sum
+        Ok(sum)
     }
-    fn pulse(&mut self, rates: Rates, scratch: &mut Scratch) -> Transfer {
+    fn pulse(&mut self, rates: Rates, scratch: &mut Scratch) -> Result<Transfer, Error> {
+        if self.cells.len() != scratch.next.len()
+            || self.cells.len() != scratch.absorption.len()
+            || self.cells.len() != scratch.outgoing.len()
+        {
+            return Err(Error::CellCount);
+        }
         let mut transfer = Transfer::default();
         scratch.next.copy_from_slice(&self.cells);
         scratch.outgoing.fill([0; 4]);
         // Reserve old pore headroom locally for the old surface admission.
         // This water and its label are not available to any lateral offer
         // until the subsequent pulse.
-        for (i, c) in self.cells.iter().copied().enumerate() {
+        for ((c, absorption), next) in self.cells.iter().copied().zip(&mut scratch.absorption).zip(&mut scratch.next) {
             let a = c.surface.aliquot(c.surface.volume.min(rates.absorption).min(c.capacity - c.pore.volume));
-            scratch.absorption[i] = a;
-            scratch.next[i].surface.remove(a);
-            scratch.next[i].pore.add(a);
+            *absorption = a;
+            next.surface.remove(a);
+            next.pore.add(a);
             transfer.absorbed += u64::from(a.volume);
             transfer.labelled_absorbed += u64::from(a.labelled);
         }
         // Each undirected face visited once. Its sign follows only the
         // old normalized pore-occupancy difference, not incoming transfers.
-        for i in 0..self.cells.len() {
+        for (i, &a) in self.cells.iter().enumerate() {
             for (direction, rate) in [(1, rates.horizontal), (2, rates.vertical)] {
                 if let Some(j) = self.neighbor(i, direction) {
-                    let (a, b) = (self.cells[i], self.cells[j]);
+                    let b = *self.cells.get(j).ok_or(Error::CellCount)?;
                     if a.capacity == 0 || b.capacity == 0 {
                         continue;
                     }
                     let left = a.pore.volume * b.capacity;
                     let right = b.pore.volume * a.capacity;
                     if left > right {
-                        scratch.outgoing[i][direction] = offer(a, b, left - right, rate, scratch.absorption[j].volume);
+                        let absorption = scratch.absorption.get(j).ok_or(Error::CellCount)?.volume;
+                        let slot = scratch
+                            .outgoing
+                            .get_mut(i)
+                            .and_then(|faces| faces.get_mut(direction))
+                            .ok_or(Error::CellCount)?;
+                        *slot = offer(a, b, left - right, rate, absorption);
                     } else if right > left {
-                        scratch.outgoing[j][(direction + 2) % 4] =
-                            offer(b, a, right - left, rate, scratch.absorption[i].volume);
+                        let absorption = scratch.absorption.get(i).ok_or(Error::CellCount)?.volume;
+                        let slot = scratch
+                            .outgoing
+                            .get_mut(j)
+                            .and_then(|faces| faces.get_mut((direction + 2) % 4))
+                            .ok_or(Error::CellCount)?;
+                        *slot = offer(b, a, right - left, rate, absorption);
                     }
                 }
             }
@@ -261,8 +279,8 @@ impl Grid {
         // the unlabelled amount is ceil((W-T)*out/W) and fits old unlabelled
         // stock. Independent round-down on each face would violate that
         // bound when multiple tiny faces draw from highly labelled liquid.
-        for (i, amounts) in scratch.outgoing.iter().enumerate() {
-            let old = self.cells[i].pore;
+        for (i, (cell, amounts)) in self.cells.iter().zip(&scratch.outgoing).enumerate() {
+            let old = cell.pore;
             let mut prefix = 0;
             let mut label_prefix = 0;
             for (direction, &amount) in amounts.iter().enumerate() {
@@ -273,16 +291,16 @@ impl Grid {
                 let next_label = old.aliquot(prefix).labelled;
                 let parcel = Water { volume: amount, labelled: next_label - label_prefix };
                 label_prefix = next_label;
-                let j = self.neighbor(i, direction).expect("admitted cardinal face"); // i18n: literal
-                scratch.next[i].pore.remove(parcel);
-                scratch.next[j].pore.add(parcel);
+                let j = self.neighbor(i, direction).ok_or(Error::Extent)?;
+                scratch.next.get_mut(i).ok_or(Error::CellCount)?.pore.remove(parcel);
+                scratch.next.get_mut(j).ok_or(Error::CellCount)?.pore.add(parcel);
                 transfer.lateral += u64::from(amount);
                 transfer.labelled_lateral += u64::from(parcel.labelled);
             }
         }
         debug_assert!(scratch.next.iter().all(|c| c.valid()));
         std::mem::swap(&mut self.cells, &mut scratch.next);
-        transfer
+        Ok(transfer)
     }
 }
 
@@ -433,8 +451,8 @@ impl Comparison {
             .filter(|&p| (1..=MAX_BATCH).contains(&n) && p <= MAX_PULSES)
             .ok_or(Error::Time)?;
         let rates = self.setup.rates()?;
-        for (i, rate) in rates.into_iter().enumerate() {
-            self.totals[i].add(self.fields[i].advance_valid(rate, n));
+        for ((total, field), rate) in self.totals.iter_mut().zip(&mut self.fields).zip(rates) {
+            total.add(field.advance_valid(rate, n)?);
         }
         self.pulses = next;
         Ok(())

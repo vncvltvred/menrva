@@ -634,7 +634,7 @@ mod tests {
         let first = Arc::new(IccProfile::parse(&bytes).unwrap());
         let mut changed = bytes.clone();
         let count = u32::from_be_bytes(changed[128..132].try_into().unwrap()) as usize;
-        let red = changed[132..132 + count * 12].chunks_exact(12).find(|tag| &tag[..4] == b"rXYZ").unwrap();
+        let red = changed[132..132 + count * 12].as_chunks::<12>().0.iter().find(|tag| &tag[..4] == b"rXYZ").unwrap();
         let offset = u32::from_be_bytes(red[4..8].try_into().unwrap()) as usize + 8;
         let x = i32::from_be_bytes(changed[offset..offset + 4].try_into().unwrap());
         changed[offset..offset + 4].copy_from_slice(&(x + 256).to_be_bytes());
@@ -731,7 +731,7 @@ mod tests {
         let mut bytes = menrva_engine::icc::icc(Profile::Srgb);
         let count = u32::from_be_bytes(bytes[128..132].try_into().unwrap()) as usize;
         let offset = |b: &[u8], tag: &[u8; 4]| {
-            let row = b[132..132 + count * 12].chunks_exact(12).find(|r| &r[..4] == tag).unwrap();
+            let row = b[132..132 + count * 12].as_chunks::<12>().0.iter().find(|r| &r[..4] == tag).unwrap();
             u32::from_be_bytes(row[4..8].try_into().unwrap()) as usize
         };
         let at = offset(&bytes, b"rXYZ");
@@ -754,7 +754,7 @@ mod tests {
         let s = CanvasSession::new(8, 8);
         let bytes = named("Imported A");
         let count = u32::from_be_bytes(bytes[128..132].try_into().unwrap()) as usize;
-        let directory = bytes[132..132 + count * 12].chunks_exact(12);
+        let directory = bytes[132..132 + count * 12].as_chunks::<12>().0.iter();
         let at = 132 + 12 * directory.clone().position(|r| &r[..4] == b"wtpt").unwrap();
         let xyz = u32::from_be_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize + 8;
         let x = i32::from_be_bytes(bytes[xyz..xyz + 4].try_into().unwrap());

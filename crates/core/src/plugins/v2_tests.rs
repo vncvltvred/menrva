@@ -1751,7 +1751,7 @@ fn native_plugin_panel_status_matches_full_records_and_preserves_live_callbacks(
         call(&mut state, "ui.draw_panel", json!({ "id": "drawing", "size": [200, 100] })),
         Ok(json!({ "shown": true }))
     );
-    assert_eq!(shared.take_waiting(), [draw.clone()]);
+    assert_eq!(shared.take_waiting(), std::slice::from_ref(&draw));
     shared.message_begins(&draw.to_string());
     let ops: Vec<_> =
         (0..128).map(|i| json!({ "op": "text", "at": [i, 50], "text": "Small drawing", "size": 13 })).collect(); // i18n: literal

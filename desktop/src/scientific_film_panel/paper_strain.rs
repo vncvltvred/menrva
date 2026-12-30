@@ -50,7 +50,10 @@ fn gauge_name(i: usize) -> &'static str {
     if i == 0 { tr("Gauge OA / A") } else { tr("Gauge OB / B") }
 }
 fn point_name(i: usize) -> &'static str {
-    [tr("Origin O"), tr("Point A"), tr("Point B"), tr("Independent witness D")][i]
+    [tr("Origin O"), tr("Point A"), tr("Point B"), tr("Independent witness D")]
+        .get(i)
+        .copied()
+        .unwrap_or_else(|| tr("Unknown point"))
 }
 fn basis_name(b: Option<MoistureBasis>) -> &'static str {
     match b {
@@ -162,9 +165,9 @@ impl Draft {
         let geometry = match self.mode {
             Mode::Lengths => {
                 let mut a = [[0.; 2]; 2];
-                for (state_index, state) in State::ALL.into_iter().enumerate() {
-                    for (i, value) in a[state_index].iter_mut().enumerate() {
-                        *value = read(&self.lengths[state_index][i], state, Slot::Gauge(i))?;
+                for ((state, values), source) in State::ALL.into_iter().zip(&mut a).zip(&self.lengths) {
+                    for (i, (value, raw)) in values.iter_mut().zip(source).enumerate() {
+                        *value = read(raw, state, Slot::Gauge(i))?;
                     }
                 }
                 Geometry::Lengths { before: a[0], after: a[1] }
@@ -172,16 +175,18 @@ impl Draft {
             Mode::Coordinates => {
                 let mut a = [[[0.; 2]; 3]; 2];
                 let mut witness = [[0.; 2]; 2];
-                for (state_index, state) in State::ALL.into_iter().enumerate() {
-                    for (i, p) in a[state_index].iter_mut().enumerate() {
-                        for (axis, coordinate) in p.iter_mut().enumerate() {
-                            *coordinate =
-                                read(&self.coords[state_index][i * 2 + axis], state, Slot::Coordinate(i, axis))?;
+                for (((state, points), witness), source) in
+                    State::ALL.into_iter().zip(&mut a).zip(&mut witness).zip(&self.coords)
+                {
+                    let [ox, oy, ax, ay, bx, by, dx, dy] = source;
+                    for (i, (p, raw)) in points.iter_mut().zip([[ox, oy], [ax, ay], [bx, by]]).enumerate() {
+                        for (axis, (coordinate, raw)) in p.iter_mut().zip(raw).enumerate() {
+                            *coordinate = read(raw, state, Slot::Coordinate(i, axis))?;
                         }
                     }
                     if self.witness {
-                        for (axis, coordinate) in witness[state_index].iter_mut().enumerate() {
-                            *coordinate = read(&self.coords[state_index][6 + axis], state, Slot::Coordinate(3, axis))?;
+                        for (axis, (coordinate, raw)) in witness.iter_mut().zip([dx, dy]).enumerate() {
+                            *coordinate = read(raw, state, Slot::Coordinate(3, axis))?;
                         }
                     }
                 }
@@ -235,22 +240,21 @@ impl Report {
             ),
             SOURCE,
         );
-        for (i, state) in State::ALL.into_iter().enumerate() {
-            out.push_str(&format!("{} · {}\n", state_name(state), self.draft.units[i].symbol()));
+        for (((state, unit), lengths), coords) in
+            State::ALL.into_iter().zip(self.draft.units).zip(&self.draft.lengths).zip(&self.draft.coords)
+        {
+            out.push_str(&format!("{} · {}\n", state_name(state), unit.symbol()));
             match self.draft.mode {
                 Mode::Lengths => {
-                    for g in 0..2 {
-                        out.push_str(&format!("{}: {}\n", gauge_name(g), self.draft.lengths[i][g]));
+                    for (g, raw) in lengths.iter().enumerate() {
+                        out.push_str(&format!("{}: {}\n", gauge_name(g), raw));
                     }
                 }
                 Mode::Coordinates => {
-                    for p in 0..if self.draft.witness { 4 } else { 3 } {
-                        out.push_str(&format!(
-                            "{}: x {} · y {}\n",
-                            point_name(p),
-                            self.draft.coords[i][2 * p],
-                            self.draft.coords[i][2 * p + 1]
-                        ));
+                    for (p, [x, y]) in
+                        coords.as_chunks::<2>().0.iter().take(if self.draft.witness { 4 } else { 3 }).enumerate()
+                    {
+                        out.push_str(&format!("{}: x {} · y {}\n", point_name(p), x, y));
                     }
                 }
             }
@@ -447,13 +451,18 @@ impl PaperStrainPanel {
             self.unit_choices = [[None; 5]; 2];
         }
         for (i, state) in State::ALL.into_iter().enumerate() {
+            let (Some(unit), Some(lengths), Some(coords)) =
+                (self.draft.units.get_mut(i), self.draft.lengths.get_mut(i), self.draft.coords.get_mut(i))
+            else {
+                continue;
+            };
             ui.horizontal_wrapped(|ui| {
                 ui.strong(state_name(state));
                 let selection = egui::ComboBox::from_id_salt(("paper_strain_unit", i))
-                    .selected_text(self.draft.units[i].symbol())
+                    .selected_text(unit.symbol())
                     .show_ui(ui, |ui| {
-                        for (j, unit) in LengthUnit::ALL.into_iter().enumerate() {
-                            let r = ui.selectable_value(&mut self.draft.units[i], unit, unit.symbol());
+                        for (j, choice) in LengthUnit::ALL.into_iter().enumerate() {
+                            let r = ui.selectable_value(unit, choice, choice.symbol());
                             edited |= r.changed();
                             #[cfg(test)]
                             {
@@ -472,9 +481,9 @@ impl PaperStrainPanel {
             });
             ui.horizontal_wrapped(|ui| match self.draft.mode {
                 Mode::Lengths => {
-                    for j in 0..2 {
+                    for (j, raw) in lengths.iter_mut().enumerate() {
                         ui.label(gauge_name(j));
-                        let (r, lost) = number_edit(ui, &mut self.draft.lengths[i][j]);
+                        let (r, lost) = number_edit(ui, raw);
                         edited |= r.changed();
                         refused |= lost;
                         #[cfg(test)]
@@ -484,17 +493,23 @@ impl PaperStrainPanel {
                     }
                 }
                 Mode::Coordinates => {
-                    for p in 0..if self.draft.witness { 4 } else { 3 } {
+                    for (p, raw_pair) in coords
+                        .as_chunks_mut::<2>()
+                        .0
+                        .iter_mut()
+                        .take(if self.draft.witness { 4 } else { 3 })
+                        .enumerate()
+                    {
                         ui.label(point_name(p));
-                        for axis in 0..2 {
-                            ui.small(if axis == 0 { "x" } else { "y" });
-                            let j = p * 2 + axis;
-                            let (r, lost) = number_edit(ui, &mut self.draft.coords[i][j]);
+                        for (_axis, raw) in raw_pair.iter_mut().enumerate() {
+                            ui.small(if _axis == 0 { "x" } else { "y" });
+                            let _j = p * 2 + _axis;
+                            let (r, lost) = number_edit(ui, raw);
                             edited |= r.changed();
                             refused |= lost;
                             #[cfg(test)]
                             {
-                                self.fields[i][j] = Some(r.rect);
+                                self.fields[i][_j] = Some(r.rect);
                             }
                         }
                     }
@@ -521,14 +536,14 @@ impl PaperStrainPanel {
         }
         if self.draft.basis.is_some() {
             ui.horizontal_wrapped(|ui| {
-                for (i, state) in State::ALL.into_iter().enumerate() {
+                for ((_i, state), raw) in (0..).zip(State::ALL).zip(&mut self.draft.moisture) {
                     ui.label(state_name(state));
-                    let (r, lost) = number_edit(ui, &mut self.draft.moisture[i]);
+                    let (r, lost) = number_edit(ui, raw);
                     edited |= r.changed();
                     refused |= lost;
                     #[cfg(test)]
                     {
-                        self.moisture_fields[i] = Some(r.rect);
+                        self.moisture_fields[_i] = Some(r.rect);
                     }
                 }
             });
@@ -711,9 +726,10 @@ fn affine_diagram(ui: &mut Ui, a: Affine) {
     ui.small(tr("Both coordinate triangles use one spatial scale, with origins aligned but frame rotation retained. Points D, if supplied, are independent of the fit; the connecting segment shows the witness discrepancy."));
     let mut bounds = [[0.0f64; 2]; 2];
     let mut extend = |p: lab::Point| {
-        for (axis, value) in p.into_iter().enumerate() {
-            bounds[0][axis] = bounds[0][axis].min(value);
-            bounds[1][axis] = bounds[1][axis].max(value);
+        let [min, max] = &mut bounds;
+        for ((low, high), value) in min.iter_mut().zip(max).zip(p) {
+            *low = low.min(value);
+            *high = high.max(value);
         }
     };
     for p in a.before_vectors_mm.into_iter().chain(a.after_vectors_mm) {

@@ -41,7 +41,7 @@ pub struct HarmonyTarget {
 }
 impl HarmonyTarget {
     pub fn target_notation(self) -> String {
-        let v = if self.value_tenths % 10 == 0 {
+        let v = if self.value_tenths.is_multiple_of(10) {
             (self.value_tenths / 10).to_string()
         } else {
             format!("{}.{}", self.value_tenths / 10, self.value_tenths % 10)

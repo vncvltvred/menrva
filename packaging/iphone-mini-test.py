@@ -100,6 +100,13 @@ info={'CFBundleIdentifier':'hex.vncvltvred.menrva'+('.mini' if mini else ''),'CF
 if mode=='wrong-bundle':info['CFBundleIdentifier']='hex.vncvltvred.menrva'
 if mode=='wrong-family':info['UIDeviceFamily']=[2]
 if mode=='wrong-version':info['CFBundleVersion']='987654'
+if mode=='profile':(app/'embedded.mobileprovision').write_bytes(b'fixture')
+if mode=='widget-profile':
+    widget=app/'PlugIns/RecentWidget.appex'; widget.mkdir(parents=True)
+    (widget/'embedded.mobileprovision').write_bytes(b'fixture')
+if mode=='signature-resources':
+    (app/'_CodeSignature').mkdir()
+    (app/'_CodeSignature/CodeResources').write_bytes(b'fixture')
 if mode=='widget':(app/'PlugIns/RecentWidget.appex').mkdir(parents=True)
 (app/'Info.plist').write_bytes(plistlib.dumps(info,fmt=plistlib.FMT_BINARY))
 binaries=Path(os.environ['MOCK_BINARY_DIR']); fixture=binaries/mode
@@ -111,9 +118,10 @@ with open(os.environ['TRACE'],'a') as trace:trace.write(f'archive:{product}:{opt
         create('zip',f'#!/bin/sh\n[ "${{MOCK_FAIL:-}}" != zip ] || exit 73\nexec "{real_zip}" "$@"\n')
         dist=t/'dist'; signed=t/'signed'; trace=t/'trace';trace.touch()
         base={'PATH':str(mock)+os.pathsep+os.defpath,'HOME':str(t),'TRACE':str(trace),'VERSION':VERSION,'BUILD':BUILD,'DIST':str(dist),'SIGNED_DIST':str(signed),'CARGO_TARGET_DIR':str(t/'target'),'PROCRAFT_WIDGET':'YES','MOCK_BINARY_DIR':str(binaries)}
-        def run(script,*args,ok=True,**extra):
+        def run(script,*args,ok=True,reason=None,**extra):
             r=subprocess.run(['bash',str(repo/script),*args],cwd=repo,env=dict(base,**extra),text=True,capture_output=True)
             assert (r.returncode==0)==ok,(script,args,extra,r.stdout,r.stderr)
+            if reason: assert reason in r.stderr,r.stderr
             return r.stdout
         def verify(path,edition,version,build,ok=True,kind='ipa'):
             r=subprocess.run(['python3',str(repo/'ios/package-identity.py'),kind,str(path),edition,version,build],capture_output=True,text=True)
@@ -148,6 +156,13 @@ with open(os.environ['TRACE'],'a') as trace:trace.write(f'archive:{product}:{opt
                      'wrong-cpu','simulator','copied-simulator'):
             run('ios/build-ipa.sh','--edition','mini',ok=False,MOCK_FAIL=fail)
             assert phone.read_bytes()==phone_bytes and ipad.read_bytes()==ipad_bytes,fail
+        # Even a correctly named, otherwise valid IPA must not carry tester
+        # provisioning or signature resources into the unsigned distribution.
+        for edition,fail in [('ipad','widget-profile'), ('ipad','profile'), ('mini','profile'),
+                             ('ipad','signature-resources'), ('mini','signature-resources')]:
+            run('ios/build-ipa.sh','--edition',edition,ok=False,MOCK_FAIL=fail,
+                reason='signing material in unsigned IPA')
+            assert phone.read_bytes()==phone_bytes and ipad.read_bytes()==ipad_bytes,fail
         # A destination directory/symlink is not an overwrite target. Atomic
         # publication does not traverse either, and leaves its referent intact.
         phone.unlink();phone.mkdir();(phone/'unowned').write_bytes(b'unchanged')
@@ -165,6 +180,11 @@ with open(os.environ['TRACE'],'a') as trace:trace.write(f'archive:{product}:{opt
         foreign=t/'foreign.ipa';shutil.copyfile(phone,foreign)
         with zipfile.ZipFile(foreign,'a') as z:z.writestr('Payload/Foreign.app/Info.plist',b'foreign')
         verify(foreign,'mini',mini,pbuild,ok=False)
+        # Ordinary identity checks still work on tester packages.
+        tester=t/'tester.ipa';shutil.copyfile(phone,tester)
+        with zipfile.ZipFile(tester,'a') as z:
+            z.writestr('Payload/MenrvaMini.app/embedded.mobileprovision',b'fixture')
+        verify(tester,'mini',mini,pbuild)
         # Independently exercise both physical source forms and both
         # edition identities with precisely the same otherwise valid plist.
         # A signature load command alone is allowed: the signed tester
@@ -234,6 +254,6 @@ with open(os.environ['TRACE'],'a') as trace:trace.write(f'archive:{product}:{opt
         (repo/'mini/android/version.properties').write_text(props.replace(f'mini.versionCode={pbuild}','mini.versionCode=999'))
         assert run('packaging/mini-release-name.sh',VERSION,ok=False)==''
     print(f'iPhone Mini: actual edition resolver/build/sign routes, {device_cases} direct device executable controls, '
-          'eleven package/destination refusals, distinct credentials and previous output custody passed.')
+          'eleven package/destination refusals, five unsigned distribution refusals, distinct credentials and previous output custody passed.')
 
 if __name__=='__main__':main()

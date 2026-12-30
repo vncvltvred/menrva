@@ -92,7 +92,7 @@ fn locked_routes(p: Option<Arc<crate::spectral_palette::Palette>>) {
     if bound {
         assert!(wet.store.material.as_ref().unwrap().cohorts().is_some());
     }
-    assert!(wet.raw.iter().any(|p| p.chunks_exact(4).any(|q| q[..3] != [0, 0, 0])));
+    assert!(wet.raw.iter().any(|p| p.as_chunks::<4>().0.iter().any(|q| q[..3] != [0, 0, 0])));
     let mask = s.add_mask(child).unwrap();
     for protected in [mask, child, inner] {
         assert!(s.set_layer_locked(protected, true));

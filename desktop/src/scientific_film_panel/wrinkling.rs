@@ -1,10 +1,11 @@
 //! Detached infinitesimal wrinkling threshold and unstable trial-mode band.
-use egui::{Color32, Rect, Sense, Stroke, Ui, pos2, vec2};
+#[cfg(test)]
+use egui::Rect;
+use egui::{Color32, Sense, Stroke, Ui, pos2, vec2};
 use menrva_core::{
     paint_film_lab::wrinkling::{self as lab, Comparison, Error, Input, Stability},
     tr,
 };
-use std::fmt::Write;
 
 const MODE_COLORS: [Color32; 2] = [Color32::from_rgb(93, 166, 174), Color32::from_rgb(210, 144, 90)];
 #[cfg(test)]
@@ -14,23 +15,48 @@ struct Hits {
     evaluate: Option<Rect>,
     copy: Option<Rect>,
 }
-pub(super) struct WrinklingPanel {
+/// The built-in example is admitted by the same checked core constructor as user drafts.
+pub(super) struct WrinklingPanel(Result<LoadedWrinklingPanel, Error>);
+
+impl Default for WrinklingPanel {
+    fn default() -> Self {
+        Self(LoadedWrinklingPanel::try_new())
+    }
+}
+
+impl WrinklingPanel {
+    pub(super) fn show(&mut self, ui: &mut Ui) {
+        match &mut self.0 {
+            Ok(panel) => panel.show(ui),
+            Err(error) => {
+                ui.colored_label(ui.visuals().warn_fg_color, error.to_string());
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn evidence(&self) -> Comparison {
+        self.0.as_ref().unwrap().evidence()
+    }
+}
+
+struct LoadedWrinklingPanel {
     draft: Input,
     evaluated: Comparison,
     notice: Option<Error>,
     #[cfg(test)]
     hits: Hits,
 }
-impl Default for WrinklingPanel {
-    fn default() -> Self {
+impl LoadedWrinklingPanel {
+    fn try_new() -> Result<Self, Error> {
         let draft = Input::default();
-        Self {
+        Ok(Self {
             draft,
-            evaluated: lab::compare(draft).expect("bounded elastic half-space onset example"), // i18n: literal — invariant.
+            evaluated: lab::compare(draft)?,
             notice: None,
             #[cfg(test)]
             hits: Hits::default(),
-        }
+        })
     }
 }
 fn state_name(s: Stability) -> &'static str {
@@ -40,9 +66,9 @@ fn state_name(s: Stability) -> &'static str {
         Stability::Above => tr("Above onset"),
     }
 }
-impl WrinklingPanel {
+impl LoadedWrinklingPanel {
     #[cfg(test)]
-    pub(super) fn evidence(&self) -> Comparison {
+    fn evidence(&self) -> Comparison {
         self.evaluated
     }
     fn evaluate(&mut self) {
@@ -57,43 +83,36 @@ impl WrinklingPanel {
     fn receipt(&self) -> String {
         let c = &self.evaluated;
         let mut s = String::new();
-        writeln!(&mut s, "menrva_virtual_elastic_half_space_wrinkling_onset_v1").unwrap();
-        writeln!(&mut s, "scope\tinfinitesimal_sinusoidal_trial_elastic_half_space_not_actual_wrinkles").unwrap();
-        writeln!(
-            &mut s,
-            "compressive_membrane_force_over_film_modulus_times_thickness_millionths\t{}",
+        s.push_str("menrva_virtual_elastic_half_space_wrinkling_onset_v1\n");
+        s.push_str("scope\tinfinitesimal_sinusoidal_trial_elastic_half_space_not_actual_wrinkles\n");
+        s.push_str(&format!(
+            "compressive_membrane_force_over_film_modulus_times_thickness_millionths\t{}\n",
             c.input.compression
-        )
-        .unwrap();
-        writeln!(&mut s, "film\tplane_strain_modulus_ratio_film_over_substrate\tfilm_thickness_q1024_reference_length")
-            .unwrap();
-        for (j, film) in c.input.films.iter().enumerate() {
-            let name = ["A", "B"][j];
-            writeln!(&mut s, "{name}\t{}\t{}", film.contrast, film.thickness).unwrap();
+        ));
+        s.push_str("film\tplane_strain_modulus_ratio_film_over_substrate\tfilm_thickness_q1024_reference_length\n");
+        for (name, film) in ["A", "B"].into_iter().zip(&c.input.films) {
+            s.push_str(&format!("{name}\t{}\t{}\n", film.contrast, film.thickness));
         }
-        writeln!(&mut s,"film\tstability\tcritical_normalized_load\tcritical_wavelength_reference_length\tcritical_kh\trelative_excess\toptimal_quadratic_margin\tunstable_short_neutral_edge\tunstable_long_neutral_edge\tlong_edge_kh\tshort_edge_kh").unwrap();
-        for (j, row) in c.rows.iter().enumerate() {
-            let name = ["A", "B"][j];
+        s.push_str("film\tstability\tcritical_normalized_load\tcritical_wavelength_reference_length\tcritical_kh\trelative_excess\toptimal_quadratic_margin\tunstable_short_neutral_edge\tunstable_long_neutral_edge\tlong_edge_kh\tshort_edge_kh\n");
+        for (name, row) in ["A", "B"].into_iter().zip(&c.rows) {
             let state = match row.stability {
                 Stability::Below => "below",
                 Stability::At => "at",
                 Stability::Above => "above",
             };
-            write!(
-                &mut s,
+            s.push_str(&format!(
                 "{name}\t{state}\t{}\t{}\t{}\t{}\t{}",
                 row.critical_load, row.critical_wavelength, row.critical_kh, row.relative_excess, row.optimal_margin
-            )
-            .unwrap();
+            ));
             if let Some(b) = row.band {
-                writeln!(&mut s, "\t{}\t{}\t{}\t{}", b.short, b.long, b.kh[0], b.kh[1]).unwrap();
+                s.push_str(&format!("\t{}\t{}\t{}\t{}\n", b.short, b.long, b.kh[0], b.kh[1]));
             } else {
-                writeln!(&mut s, "\tn/a\tn/a\tn/a\tn/a").unwrap();
+                s.push_str("\tn/a\tn/a\tn/a\tn/a\n");
             }
         }
         s
     }
-    pub(super) fn show(&mut self, ui: &mut Ui) {
+    fn show(&mut self, ui: &mut Ui) {
         ui.strong(tr("Elastic half-space · infinitesimal wrinkle onset"));
         ui.small(tr("A stiff thin film on a much more compliant elastic substrate can reach a compression at which an infinitesimal sinusoidal mode reduces elastic energy. This comparison uses only the semi-infinite elastic substrate approximation, one sinusoidal direction, no separation, and neglected tangential substrate traction in the foundation model. Do not interpret it as actual drying-paint topography."));
         ui.separator();
@@ -106,17 +125,17 @@ impl WrinklingPanel {
                 self.hits.fields[0] = Some(_load.id);
             }
         });
-        for (j, name) in [tr("Film A"), tr("Film B")].into_iter().enumerate() {
+        for ((_j, name), film) in [(0, tr("Film A")), (1, tr("Film B"))].into_iter().zip(&mut self.draft.films) {
             ui.horizontal_wrapped(|ui| {
                 ui.strong(name);
                 ui.label(tr("Film / substrate plane-strain modulus ratio"));
-                let _r = ui.add(egui::DragValue::new(&mut self.draft.films[j].contrast).range(0..=lab::MAX_CONTRAST));
+                let _r = ui.add(egui::DragValue::new(&mut film.contrast).range(0..=lab::MAX_CONTRAST));
                 ui.label(tr("Film thickness (per 1024 reference lengths)"));
-                let _h = ui.add(egui::DragValue::new(&mut self.draft.films[j].thickness).range(0..=lab::MAX_THICKNESS));
+                let _h = ui.add(egui::DragValue::new(&mut film.thickness).range(0..=lab::MAX_THICKNESS));
                 #[cfg(test)]
                 {
-                    self.hits.fields[2 * j + 1] = Some(_r.id);
-                    self.hits.fields[2 * j + 2] = Some(_h.id);
+                    self.hits.fields[2 * _j + 1] = Some(_r.id);
+                    self.hits.fields[2 * _j + 2] = Some(_h.id);
                 }
             });
         }
@@ -168,12 +187,11 @@ impl WrinklingPanel {
         ));
         ui.small(tr("The shared logarithmic wavelength axis marks the preferred infinitesimal onset mode with a vertical tick. A coloured interval appears only when the flat state has negative quadratic energy change for those sinusoidal trial modes. The edges are neutral, not unstable. No drawn line describes physical film amplitude or a realised wrinkle pattern."));
         diagram(ui, c);
-        for (j, name) in [tr("Film A"), tr("Film B")].into_iter().enumerate() {
-            let row = c.rows[j];
+        for ((name, row), color) in [tr("Film A"), tr("Film B")].into_iter().zip(c.rows).zip(MODE_COLORS) {
             ui.separator();
             ui.horizontal(|ui| {
                 let (rect, _) = ui.allocate_exact_size(vec2(17., 7.), Sense::hover());
-                ui.painter().rect_filled(rect, 1., MODE_COLORS[j]);
+                ui.painter().rect_filled(rect, 1., color);
                 ui.strong(name);
                 ui.label(state_name(row.stability));
             });
@@ -243,9 +261,8 @@ fn diagram(ui: &mut Ui, c: &Comparison) {
     }
     let x = |lambda: f64| r.left() + ((lambda.ln() - low) / span) as f32 * r.width();
     let p = ui.painter().with_clip_rect(outer);
-    for (j, row) in c.rows.iter().enumerate() {
+    for (j, (row, c)) in c.rows.iter().zip(MODE_COLORS).enumerate() {
         let y = r.top() + (j as f32 + 0.5) * r.height() / 2.;
-        let c = MODE_COLORS[j];
         p.line_segment([pos2(r.left(), y), pos2(r.right(), y)], ui.visuals().widgets.noninteractive.fg_stroke);
         if let Some(b) = row.band {
             p.line_segment([pos2(x(b.short), y), pos2(x(b.long), y)], Stroke::new(6., c));
@@ -271,9 +288,9 @@ mod tests {
         };
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1100., 2400.));
-        let mut p = WrinklingPanel::default();
+        let mut p = LoadedWrinklingPanel::try_new().unwrap();
         let mut time = 0.;
-        let mut frame = |p: &mut WrinklingPanel, events| {
+        let mut frame = |p: &mut LoadedWrinklingPanel, events| {
             time += 1. / 60.;
             let mut out = ctx
                 .run_ui(RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() }, |ui| {
@@ -282,29 +299,30 @@ mod tests {
             out.textures_delta.clear();
             out
         };
-        let click =
-            |p: &mut WrinklingPanel, at: Pos2, frame: &mut dyn FnMut(&mut WrinklingPanel, Vec<Event>) -> FullOutput| {
-                assert!(screen.contains(at));
-                let pointer = |pressed| {
-                    vec![
-                        Event::PointerMoved(at),
-                        Event::PointerButton {
-                            pos: at,
-                            button: PointerButton::Primary,
-                            pressed,
-                            modifiers: Modifiers::NONE,
-                        },
-                    ]
-                };
-                let _ = frame(p, pointer(true));
-                let out = frame(p, pointer(false));
-                let _ = frame(p, vec![]);
-                out
+        let click = |p: &mut LoadedWrinklingPanel,
+                     at: Pos2,
+                     frame: &mut dyn FnMut(&mut LoadedWrinklingPanel, Vec<Event>) -> FullOutput| {
+            assert!(screen.contains(at));
+            let pointer = |pressed| {
+                vec![
+                    Event::PointerMoved(at),
+                    Event::PointerButton {
+                        pos: at,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]
             };
-        let set = |p: &mut WrinklingPanel,
+            let _ = frame(p, pointer(true));
+            let out = frame(p, pointer(false));
+            let _ = frame(p, vec![]);
+            out
+        };
+        let set = |p: &mut LoadedWrinklingPanel,
                    field: usize,
                    value: u32,
-                   frame: &mut dyn FnMut(&mut WrinklingPanel, Vec<Event>) -> FullOutput| {
+                   frame: &mut dyn FnMut(&mut LoadedWrinklingPanel, Vec<Event>) -> FullOutput| {
             let id = p.hits.fields[field].unwrap();
             let _ = frame(
                 p,
@@ -317,12 +335,14 @@ mod tests {
             );
             let _ = frame(p, vec![]);
         };
-        let evaluate = |p: &mut WrinklingPanel,
-                        frame: &mut dyn FnMut(&mut WrinklingPanel, Vec<Event>) -> FullOutput| {
-            let at = p.hits.evaluate.unwrap().center();
-            click(p, at, frame)
-        };
-        let copy = |p: &mut WrinklingPanel, frame: &mut dyn FnMut(&mut WrinklingPanel, Vec<Event>) -> FullOutput| {
+        let evaluate =
+            |p: &mut LoadedWrinklingPanel,
+             frame: &mut dyn FnMut(&mut LoadedWrinklingPanel, Vec<Event>) -> FullOutput| {
+                let at = p.hits.evaluate.unwrap().center();
+                click(p, at, frame)
+            };
+        let copy = |p: &mut LoadedWrinklingPanel,
+                    frame: &mut dyn FnMut(&mut LoadedWrinklingPanel, Vec<Event>) -> FullOutput| {
             let at = p.hits.copy.unwrap().center();
             click(p, at, frame)
                 .platform_output

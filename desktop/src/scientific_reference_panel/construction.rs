@@ -137,17 +137,11 @@ impl Construction {
             ui.selectable_value(&mut self.lines_mode, ps::FitMode::Converging, tr("Converging"));
             ui.selectable_value(&mut self.lines_mode, ps::FitMode::Parallel, tr("Parallel hypothesis"));
         });
-        if points.len() < 4 || points.len() % 2 != 0 {
+        if points.len() < 4 || !points.len().is_multiple_of(2) {
             ui.label(tr("Use at least two complete segment pairs."));
             return;
         }
-        let segments: Vec<_> = points
-            .chunks_exact(2)
-            .filter_map(|pair| match pair {
-                [a, b] => Some(ps::Segment { a: *a, b: *b }),
-                _ => None,
-            })
-            .collect();
+        let segments: Vec<_> = points.as_chunks::<2>().0.iter().map(|[a, b]| ps::Segment { a: *a, b: *b }).collect();
         match ps::fit_vanishing(&segments, self.lines_mode) {
             Ok(fit) => {
                 ui.label(vanishing_text(Ok(fit.point)));

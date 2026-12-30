@@ -1,10 +1,11 @@
 //! Detached small-amplitude periodic thin-film leveling comparison.
-use egui::{Color32, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
+#[cfg(test)]
+use egui::Rect;
+use egui::{Color32, Sense, Shape, Stroke, Ui, pos2, vec2};
 use menrva_core::{
     paint_film_lab::harmonic_leveling::{self as lab, Comparison, Error, Input},
     tr,
 };
-use std::fmt::Write;
 
 const INITIAL: Color32 = Color32::from_gray(153);
 const COLORS: [Color32; 2] = [Color32::from_rgb(93, 166, 174), Color32::from_rgb(210, 144, 90)];
@@ -17,7 +18,7 @@ struct Hits {
 }
 pub(super) struct HarmonicLevelingPanel {
     draft: Input,
-    evaluated: Comparison,
+    evaluated: Option<Comparison>,
     notice: Option<Error>,
     #[cfg(test)]
     hits: Hits,
@@ -25,10 +26,14 @@ pub(super) struct HarmonicLevelingPanel {
 impl Default for HarmonicLevelingPanel {
     fn default() -> Self {
         let draft = Input::default();
+        let (evaluated, notice) = match lab::compare(draft) {
+            Ok(c) => (Some(c), None),
+            Err(e) => (None, Some(e)),
+        };
         Self {
             draft,
-            evaluated: lab::compare(draft).expect("bounded harmonic leveling example"), // i18n: literal — invariant.
-            notice: None,
+            evaluated,
+            notice,
             #[cfg(test)]
             hits: Hits::default(),
         }
@@ -37,74 +42,62 @@ impl Default for HarmonicLevelingPanel {
 impl HarmonicLevelingPanel {
     #[cfg(test)]
     pub(super) fn evidence(&self) -> Comparison {
-        self.evaluated
+        self.evaluated.expect("admitted initial comparison") // i18n: literal
     }
     fn evaluate(&mut self) {
         match lab::compare(self.draft) {
             Ok(c) => {
-                self.evaluated = c;
+                self.evaluated = Some(c);
                 self.notice = None;
             }
             Err(e) => self.notice = Some(e),
         }
     }
-    fn receipt(&self) -> String {
-        let c = &self.evaluated;
+    fn receipt(c: &Comparison) -> String {
         let i = c.input;
         let mut s = String::new();
-        writeln!(&mut s, "menrva_virtual_linear_harmonic_leveling_v1").unwrap();
-        writeln!(&mut s, "scope\tperiodic_supported_newtonian_small_wave_no_real_time_or_paint").unwrap();
-        writeln!(&mut s, "period_over_mean_thickness\t{}", lab::PERIOD_OVER_MEAN_THICKNESS).unwrap();
-        writeln!(&mut s, "harmonic_a_b\t{}\t{}", i.modes[0].wave, i.modes[1].wave).unwrap();
-        writeln!(&mut s, "signed_amplitude_a_b_millionths_of_mean\t{}\t{}", i.modes[0].amplitude, i.modes[1].amplitude)
-            .unwrap();
-        writeln!(
-            &mut s,
+        s.push_str("menrva_virtual_linear_harmonic_leveling_v1\n");
+        s.push_str("scope\tperiodic_supported_newtonian_small_wave_no_real_time_or_paint\n");
+        s.push_str(&format!("period_over_mean_thickness\t{}", lab::PERIOD_OVER_MEAN_THICKNESS));
+        s.push('\n');
+        s.push_str(&format!("harmonic_a_b\t{}\t{}", i.modes[0].wave, i.modes[1].wave));
+        s.push('\n');
+        s.push_str(&format!(
+            "signed_amplitude_a_b_millionths_of_mean\t{}\t{}",
+            i.modes[0].amplitude, i.modes[1].amplitude
+        ));
+        s.push('\n');
+        s.push_str(&format!(
             "normal_gravity_to_capillary_base_ratio_q1024\t{}\nnormalized_duration_q65536\t{}",
             i.gravity, i.duration
-        )
-        .unwrap();
-        writeln!(&mut s, "initial_mean_normalized_thickness\t1\ninitial_rms_deviation\t{}", c.rms_initial).unwrap();
-        writeln!(&mut s,"condition\tgravity_q1024\tmean_normalized_thickness\trms_deviation\tinitial_excess_energy\tremaining_excess_energy\tdissipated_excess_energy").unwrap();
-        for (j, h) in c.histories.iter().enumerate() {
-            let name = ["capillary_only", "capillary_plus_normal_gravity"][j];
-            writeln!(
-                &mut s,
+        ));
+        s.push('\n');
+        s.push_str(&format!("initial_mean_normalized_thickness\t1\ninitial_rms_deviation\t{}", c.rms_initial));
+        s.push('\n');
+        s.push_str("condition\tgravity_q1024\tmean_normalized_thickness\trms_deviation\tinitial_excess_energy\tremaining_excess_energy\tdissipated_excess_energy\n");
+        for (name, h) in ["capillary_only", "capillary_plus_normal_gravity"].into_iter().zip(&c.histories) {
+            s.push_str(&format!(
                 "{name}\t{}\t1\t{}\t{}\t{}\t{}",
                 h.gravity, h.rms_remaining, h.energy_initial, h.energy_remaining, h.loss
-            )
-            .unwrap();
+            ));
+            s.push('\n');
         }
-        writeln!(&mut s,"condition\tmode\tdecay_rate_ratio\texponent_ratio\tremaining_amplitude_factor\tsigned_relative_amplitude\tinitial_excess_energy\tremaining_excess_energy\tdissipated_excess_energy").unwrap();
-        for (j, h) in c.histories.iter().enumerate() {
-            let name = ["capillary_only", "capillary_plus_normal_gravity"][j];
-            for (k, m) in h.modes.iter().enumerate() {
-                writeln!(
-                    &mut s,
+        s.push_str("condition\tmode\tdecay_rate_ratio\texponent_ratio\tremaining_amplitude_factor\tsigned_relative_amplitude\tinitial_excess_energy\tremaining_excess_energy\tdissipated_excess_energy\n");
+        for (name, h) in ["capillary_only", "capillary_plus_normal_gravity"].into_iter().zip(&c.histories) {
+            for (mode_name, m) in ["A", "B"].into_iter().zip(&h.modes) {
+                s.push_str(&format!(
                     "{name}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                    ["A", "B"][k],
-                    m.rate,
-                    m.exponent,
-                    m.factor,
-                    m.amplitude,
-                    m.energy_initial,
-                    m.energy_remaining,
-                    m.loss
-                )
-                .unwrap();
+                    mode_name, m.rate, m.exponent, m.factor, m.amplitude, m.energy_initial, m.energy_remaining, m.loss
+                ));
+                s.push('\n');
             }
         }
-        writeln!(&mut s,"position_over_period\tinitial_relative_height_deviation\tcapillary_control_deviation\tcapillary_plus_normal_gravity_deviation").unwrap();
-        for k in 0..lab::POINTS {
-            writeln!(
-                &mut s,
-                "{}\t{}\t{}\t{}",
-                k as f64 / (lab::POINTS - 1) as f64,
-                c.initial_points[k],
-                c.histories[0].points[k],
-                c.histories[1].points[k]
-            )
-            .unwrap();
+        s.push_str("position_over_period\tinitial_relative_height_deviation\tcapillary_control_deviation\tcapillary_plus_normal_gravity_deviation\n");
+        for (k, ((initial, control), gravity)) in
+            c.initial_points.iter().zip(&c.histories[0].points).zip(&c.histories[1].points).enumerate()
+        {
+            s.push_str(&format!("{}\t{}\t{}\t{}", k as f64 / (lab::POINTS - 1) as f64, initial, control, gravity));
+            s.push('\n');
         }
         s
     }
@@ -113,20 +106,20 @@ impl HarmonicLevelingPanel {
         ui.small(tr("Two distinct small sinusoidal height modes on a hypothetical periodic, horizontal, supported Newtonian liquid film have different leveling rates. The separate capillary-only control isolates the additional stabilizing effect of hydrostatic normal gravity. Shorter wavelengths respond more strongly to capillary curvature. This is the linear long-wave limit, not the live wet paint solver or an actual drying time."));
         ui.separator();
         ui.strong(tr("Declared virtual conditions (draft)"));
-        for (j, name) in [tr("Initial cosine mode A"), tr("Initial cosine mode B")].into_iter().enumerate() {
+        for ((_j, name), mode) in
+            [(0, tr("Initial cosine mode A")), (1, tr("Initial cosine mode B"))].into_iter().zip(&mut self.draft.modes)
+        {
             ui.horizontal_wrapped(|ui| {
                 ui.strong(name);
                 ui.label(tr("Integer waves in one period"));
-                let _k = ui.add(egui::DragValue::new(&mut self.draft.modes[j].wave).range(0..=lab::MAX_MODE));
+                let _k = ui.add(egui::DragValue::new(&mut mode.wave).range(0..=lab::MAX_MODE));
                 ui.label(tr("Signed amplitude (millionths of mean thickness)"));
-                let _a = ui.add(
-                    egui::DragValue::new(&mut self.draft.modes[j].amplitude)
-                        .range(-lab::MAX_AMPLITUDE..=lab::MAX_AMPLITUDE),
-                );
+                let _a =
+                    ui.add(egui::DragValue::new(&mut mode.amplitude).range(-lab::MAX_AMPLITUDE..=lab::MAX_AMPLITUDE));
                 #[cfg(test)]
                 {
-                    self.hits.fields[2 * j] = Some(_k.id);
-                    self.hits.fields[2 * j + 1] = Some(_a.id);
+                    self.hits.fields[2 * _j] = Some(_k.id);
+                    self.hits.fields[2 * _j + 1] = Some(_a.id);
                 }
             });
         }
@@ -177,12 +170,12 @@ impl HarmonicLevelingPanel {
                 format!("{}: {why}", tr("Evaluated harmonic leveling unchanged")),
             );
         }
-        if self.draft != self.evaluated.input {
+        let Some(c) = self.evaluated.as_ref() else { return };
+        if self.draft != c.input {
             ui.small(tr("Draft changed; profiles, mode coefficients and Copy retain the last admitted conditions until Evaluate succeeds."));
         }
         ui.separator();
         ui.strong(tr("Evaluated source conditions (frozen)"));
-        let c = &self.evaluated;
         let i = c.input;
         ui.monospace(format!(
             "{} {} / {} · {} {} / {} · {} {}/1024 · {} {}/65536",
@@ -211,13 +204,14 @@ impl HarmonicLevelingPanel {
                 ui.label(name);
             }
         });
-        for (j, name) in [tr("Capillary-only control"), tr("Capillary and normal gravity")].into_iter().enumerate() {
-            let h = &c.histories[j];
+        for (name, h) in
+            [tr("Capillary-only control"), tr("Capillary and normal gravity")].into_iter().zip(&c.histories)
+        {
             ui.separator();
             ui.strong(name);
             number(ui, tr("RMS height deviation relative to mean"), h.rms_remaining);
-            for (k, m) in h.modes.iter().enumerate() {
-                ui.label([tr("Mode A"), tr("Mode B")][k]);
+            for (mode_name, m) in [tr("Mode A"), tr("Mode B")].into_iter().zip(&h.modes) {
+                ui.label(mode_name);
                 ratio(ui, tr("Normalized decay rate"), m.rate);
                 ratio(ui, tr("Normalized rate × duration"), m.exponent);
                 number(ui, tr("Remaining amplitude factor"), m.factor);
@@ -247,7 +241,7 @@ impl HarmonicLevelingPanel {
             self.hits.copy = Some(copy.rect);
         }
         if copy.clicked() {
-            ui.ctx().copy_text(self.receipt());
+            ui.ctx().copy_text(Self::receipt(c));
         }
         ui.small(tr("A real oil ridge may be large, non-Newtonian, evaporating, curing or supported on absorbent paper, so this linear Newtonian prediction has a deliberately narrow scope. No material property, physical leveling time, drying chemistry, color, gloss, actual brushmark or painting operation is inferred."));
         ui.hyperlink_to(
@@ -392,19 +386,19 @@ mod tests {
                 .iter()
                 .all(|p| p.points[0].x < p.points[lab::POINTS - 1].x && p.points[0].y == p.points[lab::POINTS - 1].y)
         );
-        let initial = p.evaluated;
+        let initial = p.evidence();
         let receipt = copy(&mut p, &mut frame);
         assert!(receipt.contains("harmonic_a_b\t1\t4\n"));
         assert!(receipt.contains("capillary_plus_normal_gravity\tB\t272/1\t17/4\t"));
         let mode = receipt.lines().find(|l| l.starts_with("capillary_plus_normal_gravity\tB\t")).unwrap();
         let amplitude: f64 = mode.split('\t').nth(5).unwrap().parse().unwrap();
         assert_eq!(amplitude.to_bits(), initial.histories[1].modes[1].amplitude.to_bits());
-        assert!((amplitude - 0.00035660584772498138).abs() < 1e-16);
+        assert!((amplitude - 0.000_356_605_847_724_981_4).abs() < 1e-16);
         set(&mut p, 2, 1, &mut frame);
         assert_eq!(copy(&mut p, &mut frame), receipt);
         evaluate(&mut p, &mut frame);
         assert_eq!(p.notice, Some(Error::Mode));
-        assert_eq!(p.evaluated, initial);
+        assert_eq!(p.evidence(), initial);
         assert_eq!(copy(&mut p, &mut frame), receipt);
         set(&mut p, 2, 4, &mut frame);
         set(&mut p, 1, -25_001, &mut frame);
@@ -418,13 +412,13 @@ mod tests {
         assert!(p.notice.is_none());
         let edge = copy(&mut p, &mut frame);
         assert!(edge.contains("capillary_only\tB\t256/1\t48/1\t"));
-        assert_eq!(p.evaluated.histories[0], p.evaluated.histories[1]);
-        let admitted = p.evaluated;
+        assert_eq!(p.evidence().histories[0], p.evidence().histories[1]);
+        let admitted = p.evidence();
         assert!(admitted.histories[0].modes[1].amplitude > 0.);
         set(&mut p, 5, 12_289, &mut frame);
         evaluate(&mut p, &mut frame);
         assert_eq!(p.notice, Some(Error::Exponent));
-        assert_eq!(p.evaluated, admitted);
+        assert_eq!(p.evidence(), admitted);
         assert_eq!(copy(&mut p, &mut frame), edge);
         set(&mut p, 5, 0, &mut frame);
         evaluate(&mut p, &mut frame);
@@ -434,7 +428,7 @@ mod tests {
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0].points, lines[1].points);
         assert_eq!(lines[1].points, lines[2].points);
-        assert!(p.evaluated.histories.iter().all(|h| h.loss == 0.));
+        assert!(p.evidence().histories.iter().all(|h| h.loss == 0.));
 
         // Actual controls produce the capillary exponent boundary where
         // an approximate quarter-cycle node previously concealed the
@@ -446,7 +440,7 @@ mod tests {
         set(&mut p, 5, 768, &mut frame);
         evaluate(&mut p, &mut frame);
         assert!(p.notice.is_none());
-        let positive = p.evaluated;
+        let positive = p.evidence();
         let remaining = positive.histories[0].modes[1].amplitude;
         assert!(remaining > 0. && (remaining - 3.5629102068523375e-23).abs() < 5e-35);
         let sampled = |text: &str| {
@@ -477,7 +471,7 @@ mod tests {
         set(&mut p, 1, -25_000, &mut frame);
         set(&mut p, 3, -25_000, &mut frame);
         evaluate(&mut p, &mut frame);
-        let negative = p.evaluated;
+        let negative = p.evidence();
         assert_eq!(negative.histories[0].points, positive.histories[0].points.map(|p| -p));
         assert_eq!(negative.histories[0].energy_remaining, positive.histories[0].energy_remaining);
         assert_eq!(negative.histories[0].loss, positive.histories[0].loss);
@@ -489,7 +483,7 @@ mod tests {
         set(&mut p, 5, 769, &mut frame);
         evaluate(&mut p, &mut frame);
         assert_eq!(p.notice, Some(Error::Exponent));
-        assert_eq!(p.evaluated, negative);
+        assert_eq!(p.evidence(), negative);
         assert_eq!(copy(&mut p, &mut frame), neg_text);
         eprintln!("NATIVE HARMONIC INTEGER PHASE EXACT SMALL SIGNED TSV AND REFUSED DRAFT EXECUTED");
     }

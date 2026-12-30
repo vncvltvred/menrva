@@ -169,18 +169,22 @@ impl Pipelines {
     }
 }
 
+/// The exact oil store module shared by the production pipeline and shader qualification.
+pub(crate) fn oil_store_source() -> String {
+    let base = include_str!("../shaders/store.wgsl");
+    let entry = "@fragment\nfn fs_height(i: HeightOut) -> @location(0) vec4<f32> {";
+    assert_eq!(base.matches(entry).count(), 1, "oil height sampler declaration changed");
+    base.replacen(entry, "fn height_sample(i: HeightOut) -> vec4<f32> {", 1)
+        + include_str!("../shaders/oil_relief_probe.wgsl")
+}
+
 impl Pipelines {
     fn oil_store(&self, device: &wgpu::Device) -> &OilPipelines {
         let store = self.store(device);
         store.oil.get_or_init(|| {
             // Compile the independently proven exact shader variation only when oil is actually
             // selected. Existing STORE_LIT shader/module and old render paths remain unchanged.
-            let base = include_str!("../shaders/store.wgsl");
-            let source = base.replacen(
-                "@fragment\nfn fs_height(i: HeightOut) -> @location(0) vec4<f32> {",
-                "fn height_sample(i: HeightOut) -> vec4<f32> {",
-                1,
-            ) + include_str!("../shaders/oil_relief_probe.wgsl");
+            let source = oil_store_source();
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("oil relief store"),
                 source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -426,12 +430,8 @@ impl Canvas {
             && (self.full().area() > OIL_PIXELS_MAX
                 || self.stores.iter().any(|(id, s)| *id != layer && super::is_oil_kind(s.kind))
                 || planes.get(1).is_none_or(|p| {
-                    p.chunks_exact(4).any(|q| {
-                        let [r, g, b, a] = q else {
-                            return true;
-                        };
-                        r != a || g != a || b != a
-                    })
+                    let (pixels, remainder) = p.as_chunks::<4>();
+                    !remainder.is_empty() || pixels.iter().any(|&[r, g, b, a]| r != a || g != a || b != a)
                 }))
         {
             return false;
@@ -812,11 +812,7 @@ mod oil_relief_probe {
 
         // Original production shader stays untouched. Adapt exact entry declaration ONLY
         // in this experimental GPU compilation to share its actual coverage sampler.
-        let original = include_str!("../shaders/store.wgsl");
-        let old = "@fragment\nfn fs_height(i: HeightOut) -> @location(0) vec4<f32> {";
-        assert_eq!(original.matches(old).count(), 1);
-        let source = original.replacen(old, "fn height_sample(i: HeightOut) -> vec4<f32> {", 1)
-            + include_str!("../shaders/oil_relief_probe.wgsl");
+        let source = oil_store_source();
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("experimental oil amount and relief"),
             source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -913,7 +909,7 @@ mod oil_relief_probe {
         assert_eq!(pixel(&full, 16, 16), [255; 4]);
         for px in [&first, &next, &full] {
             assert_eq!(pixel(px, 2, 2), [0; 4]);
-            assert!(px.chunks_exact(4).all(|x| x.iter().all(|v| *v == x[0])));
+            assert!(px.as_chunks::<4>().0.iter().all(|&[r, g, b, a]| r == a && g == a && b == a));
         }
 
         // Use actual store layout and new experimental renderer on real textures.
@@ -986,7 +982,7 @@ mod oil_relief_probe {
         assert!(left[0].abs_diff(expect_gray(96, 128, shade(dx, 0.0))) <= 2, "{left:?}");
         assert!(right[0].abs_diff(expect_gray(96, 128, shade(-dx, 0.0))) <= 2, "{right:?}");
         assert!(left[0] > right[0], "opposite slope direction matters");
-        assert!(actual.chunks_exact(4).all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]));
+        assert!(actual.as_chunks::<4>().0.iter().all(|&[r, g, b, a]| r <= a && g <= a && b <= a));
         // The actual raster deposit, not just prepared scalar samples, affects relief.
         let produced = draw(&amount_view);
         assert_eq!(pixel(&produced, 2, 2), [96, 96, 96, 128]);
@@ -1055,9 +1051,17 @@ mod live_oil_backend_tests {
         let high = px(&first.2, 44, 32);
         assert!(low[0] > 0 && high[0] > low[0], "actual pressure deposit {low:?} vs {high:?}");
         assert_eq!(px(&first.2, 2, 2), [0; 4]);
-        assert!(first.2.chunks_exact(4).all(|p| p.iter().all(|v| *v == p[0])));
+        assert!(first.2.as_chunks::<4>().0.iter().all(|&[r, g, b, a]| r == a && g == a && b == a));
         assert_ne!(first.0, first.1, "visible layer must differ from unlit paint");
-        assert!(first.0.chunks_exact(4).zip(first.1.chunks_exact(4)).all(|(v, p)| v[3] == p[3]));
+        assert!(
+            first
+                .0
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(first.1.as_chunks::<4>().0)
+                .all(|(&[_, _, _, v], &[_, _, _, p])| v == p)
+        );
         // A subsequent actual stroke changes material and reads the existing unlit owner,
         // never the baked shadow. This fixture proves persistent amount, not conserved mass.
         let mut second_style = style;

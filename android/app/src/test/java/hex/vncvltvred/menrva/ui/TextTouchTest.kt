@@ -26,7 +26,10 @@ class TextTouchTest {
         assertTrue(textActionBarVisible(400, qwerty, hidden))
         val source = java.io.File("src/main/java/hex/vncvltvred/menrva/ui/TextUi.kt").readText()
         assertTrue(source.contains("else if (textActionBarVisible(reach, configuration.keyboard, configuration.hardKeyboardHidden)) TextBar(vm)"))
-        assertTrue(source.contains("if (vm.textStyleOpen) TextStyleSheet(vm, info)"))
+        val style = source.substringAfter("if (vm.textStyleOpen) {", "")
+            .substringBefore("} else if (textActionBarVisible(", "")
+        assertTrue(style.contains("(tall - reach).coerceAtLeast(1).toDp()"))
+        assertTrue(style.contains("TextStyleSheet(vm, info, width, room)"))
     }
 
     @Test

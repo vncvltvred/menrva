@@ -195,6 +195,12 @@ impl KeptView {
         self.made = false;
     }
 
+    /// Release the cached texture and its bindings without resetting the device check.
+    pub(super) fn let_go(&mut self) {
+        self.forget();
+        self.picture = None;
+    }
+
     /// The picture's texture.
     pub(super) fn texture(&self) -> Option<&wgpu::Texture> {
         self.picture.as_ref().map(|p| &p.texture)
@@ -220,8 +226,7 @@ impl KeptView {
         }
         let fresh = area(shows_in(std::mem::replace(&mut self.fresh, IRect::EMPTY).intersect(full), to_screen, size));
         if !self.on || through.average == Average::One {
-            self.forget();
-            self.picture = None;
+            self.let_go();
             return None;
         }
         if self.through != Some(through) {

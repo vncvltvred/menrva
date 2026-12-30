@@ -868,7 +868,7 @@ impl PartPaint {
 
     fn finish(self, studio: &Studio) {
         let current = studio.parts_presented == Some(studio.preview_generation);
-        let texture = studio.part_previews[self.part].as_ref();
+        let texture = studio.part_previews.get(self.part).and_then(Option::as_ref);
         let pending = studio.parts_stale
             || studio.parts_drawing.as_ref().is_some_and(|job| {
                 job.generation == studio.preview_generation && !job.cancelled.load(Ordering::SeqCst)
@@ -1354,7 +1354,9 @@ impl Studio {
         for (i, second) in [false, true].into_iter().enumerate() {
             let at = pos2(card.left() + 8.0, top + i as f32 * PART_PITCH);
             let row = Rect::from_min_size(at, vec2(card.width() - 16.0, PART_HEIGHT));
-            paint[i] = Some(PartPaint::reserve(ui, i, row, argb(LABEL)));
+            if let Some(slot) = paint.get_mut(i) {
+                *slot = Some(PartPaint::reserve(ui, i, row, argb(LABEL)));
+            }
             if second == self.second {
                 let bar = Rect::from_min_size(row.min, vec2(PART_BAR, PART_HEIGHT - 1.0));
                 ui.painter().rect_filled(bar, 2, argb(pc::ACCENT));
@@ -1399,7 +1401,9 @@ impl Studio {
                 let label = pos2(card.left() + 11.0, card.top() + 7.0);
                 let ink = if on { Color32::WHITE } else { argb(PAGE_INK) };
                 text(ui.painter(), label, Align2::LEFT_TOP, name, 12.5, Weight::SemiBold, ink);
-                paint[2 + i] = Some(PartPaint::reserve(ui, i, card.shrink2(vec2(30.0, 20.0)), Color32::WHITE));
+                if let Some(slot) = paint.get_mut(2 + i) {
+                    *slot = Some(PartPaint::reserve(ui, i, card.shrink2(vec2(30.0, 20.0)), Color32::WHITE));
+                }
                 let response = ui.interact(card, ui.scope_id().with(("part card", i)), Sense::click_and_drag());
                 if second {
                     // held still: the Uncombine callout under the press, the press itself taken
@@ -1976,7 +1980,7 @@ impl Studio {
                 let display = if spacing {
                     self.spacing_display
                 } else if let Some(i) = size {
-                    self.size_display.map(|sizes| sizes[i])
+                    self.size_display.and_then(|sizes| sizes.get(i).copied())
                 } else {
                     Some(value)
                 };
@@ -1986,7 +1990,7 @@ impl Studio {
                         if spacing {
                             self.spacing_display
                         } else {
-                            size.and_then(|i| self.size_display.map(|sizes| sizes[i]))
+                            size.and_then(|i| self.size_display.and_then(|sizes| sizes.get(i).copied()))
                         }
                     } else {
                         // Unchanged rendering/edit ordering for every other control.
@@ -3689,8 +3693,13 @@ mod tests {
             assert_eq!(deltas[0].options, egui::TextureOptions::LINEAR);
             let egui::ImageData::Color(image) = &deltas[0].image;
             assert_eq!(image.size, self.size);
-            let expected: Vec<_> =
-                self.rgba.chunks_exact(4).map(|p| Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3])).collect();
+            let expected: Vec<_> = self
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3]))
+                .collect();
             assert_eq!(image.pixels, expected);
         }
     }
@@ -3884,7 +3893,7 @@ mod tests {
         open.studio.show_page(0);
         about_settings_frame(&mut open);
         let n = menrva_core::source_size() as usize;
-        let source: Vec<u8> = (0..n * n).map(|i| if (i % n + i / n) % 2 == 0 { 0 } else { 255 }).collect();
+        let source: Vec<u8> = (0..n * n).map(|i| if (i % n + i / n).is_multiple_of(2) { 0 } else { 255 }).collect();
         assert!(open.session.set_studio_source(SourceKind::Shape, source));
         open.studio.read_sources(&open.ctx, &open.session);
         assert!(open.studio.sources.values().all(|t| !first_ids.contains(&t.id())));
@@ -4184,7 +4193,8 @@ mod tests {
         // counters. This fixture has deliberately distinct layer states at
         // every history step. Replay both directions and return to the exact
         // current document; compare the complete sequences after Studio exits.
-        fn history(session: &CanvasSession) -> (Vec<Vec<(u64, bool)>>, Vec<Vec<(u64, bool)>>) {
+        type LayerHistory = Vec<Vec<(u64, bool)>>;
+        fn history(session: &CanvasSession) -> (LayerHistory, LayerHistory) {
             let state = || session.layers().iter().map(|l| (l.id, l.current)).collect::<Vec<_>>();
             let current = state();
             let mut past = Vec::new();
@@ -4637,7 +4647,7 @@ mod tests {
         open.studio.tab = 0;
         let layer = open.session.layers()[0].id;
         let canvas = open.session.copy_layer_contents(layer).expect("actual artwork pixels");
-        assert!(canvas.rgba.chunks_exact(4).any(|pixel| pixel[3] != 0));
+        assert!(canvas.rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0));
         let edits = open.session.edits();
         let undo = open.session.info().can_undo;
         let saved = open.session.saved_brush_library();
@@ -4831,7 +4841,7 @@ mod tests {
         session.stroke_add(vec![at(100.0, 8.0)]);
         session.stroke_end(vec![at(140.0, 16.0)]);
         let committed = session.copy_layer_contents(layer).expect("committed native artwork layer");
-        assert!(committed.rgba.chunks_exact(4).any(|p| p[3] != 0));
+        assert!(committed.rgba.as_chunks::<4>().0.iter().any(|p| p[3] != 0));
 
         // Two genuine user brushes combined through the library. Their simple
         // single-stamp samples are deterministic, with distinguishable sizes.
@@ -5136,7 +5146,7 @@ mod tests {
         session.stroke_end(vec![at(115., 16.)]);
         let layer = session.layers()[0].id;
         let original = session.copy_layer_contents(layer).expect("actual committed artwork");
-        assert!(original.rgba.chunks_exact(4).any(|p| p[3] != 0));
+        assert!(original.rgba.as_chunks::<4>().0.iter().any(|p| p[3] != 0));
         let edits = session.edits();
         let undo = session.info().can_undo;
 
@@ -5593,7 +5603,7 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         };
         let baseline_preview = open.session.studio_preview(1060, 324).expect("native initial full preview");
-        assert!(baseline_preview.rgba.chunks_exact(4).any(|p| p[3] > 0));
+        assert!(baseline_preview.rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
         let press = at(open.studio.value("pen_taper_start"));
         open.frame(vec![Event::PointerMoved(press)]);
         open.frame(vec![button(press, true)]);

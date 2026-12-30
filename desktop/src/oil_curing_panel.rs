@@ -1311,8 +1311,8 @@ mod tests {
         assert!(summary.inventory.volatile_remaining < 0.375);
         // Independent high-precision eight-cell tridiagonal matrix oracle:
         // face weight 0.0256, exposed escape weight 0.048, 192 powers.
-        assert!((summary.inventory.volatile_remaining - 0.2607261778848630).abs() < 2e-13);
-        assert!((summary.inventory.volatile_emitted - 0.1142738221151370).abs() < 2e-13);
+        assert!((summary.inventory.volatile_remaining - 0.260_726_177_884_863).abs() < 2e-13);
+        assert!((summary.inventory.volatile_emitted - 0.114_273_822_115_137).abs() < 2e-13);
         assert!((summary.surface.workability - 0.8447062570897384).abs() < 2e-13);
         assert_eq!(summary.inventory.oxygen_consumed, 0.);
         assert!(summary.surface.workability < first.surface_workability());
@@ -1381,18 +1381,18 @@ mod tests {
             ]
         };
         for _ in 0..3 {
-            let _ = frame(&mut draft, Vec::new());
+            frame(&mut draft, Vec::new());
         }
         let linked = draft.environment(20., 0.75, 1.).unwrap();
         let at = draft.independence_rect.unwrap().center();
-        let _ = frame(&mut draft, click(at, true));
-        let _ = frame(&mut draft, click(at, false));
+        frame(&mut draft, click(at, true));
+        frame(&mut draft, click(at, false));
         assert!(draft.independent);
         assert_eq!(draft.environment(20., 0.75, 1.).unwrap(), linked);
         draft.exposure = 0.;
         draft.volatile = 1.;
         draft.conditioning = 0.;
-        let _ = frame(&mut draft, Vec::new());
+        frame(&mut draft, Vec::new());
         let opened = draft.environment(20., 0.75, 1.).unwrap();
         assert_eq!(
             (opened.oxygen_exchange(), opened.volatile_exchange(), opened.conditioning_exchange()),
@@ -1419,8 +1419,8 @@ mod tests {
         assert_eq!(panel.samples[1].film, second);
 
         let at = draft.independence_rect.unwrap().center();
-        let _ = frame(&mut draft, click(at, true));
-        let _ = frame(&mut draft, click(at, false));
+        frame(&mut draft, click(at, true));
+        frame(&mut draft, click(at, false));
         assert!(!draft.independent);
         let closed = draft.environment(20., 0.75, 1.).unwrap();
         assert_eq!(

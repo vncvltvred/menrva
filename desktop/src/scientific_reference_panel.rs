@@ -91,12 +91,11 @@ struct Mark {
 }
 impl Mark {
     fn new(unit: sr::Point, target_x: String, target_y: String) -> Option<Self> {
-        let edit_id =
-            NEXT_LANDMARK_EDIT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).ok()?;
+        let edit_id = NEXT_LANDMARK_EDIT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).ok()?;
         Some(Self { edit_id, unit: Some(unit), target_x, target_y })
     }
     fn field_id(&self, axis: usize) -> egui::Id {
-        egui::Id::new(("scientific-reference-landmark-coordinate", self.edit_id, axis))
+        egui::Id::unique(("scientific-reference-landmark-coordinate", self.edit_id, axis))
     }
     fn retire_editor(&self, ctx: &egui::Context) {
         for axis in 0..2 {
@@ -155,7 +154,7 @@ impl Draft {
     }
 }
 enum ReferenceJob {
-    Preview(Preview),
+    Preview(Box<Preview>),
     Saved,
 }
 type PreviewResult = Result<ReferenceJob, String>;
@@ -199,7 +198,7 @@ pub(crate) struct ReferencePanel {
 impl ReferencePanel {
     fn start(&mut self, path: PathBuf) {
         self.start_job("original reference", move || {
-            Preview::open(&path).map(ReferenceJob::Preview).map_err(|e| e.to_string())
+            Preview::open(&path).map(Box::new).map(ReferenceJob::Preview).map_err(|e| e.to_string())
         });
     }
     fn start_job(&mut self, label: &str, task: impl FnOnce() -> PreviewResult + Send + 'static) {
@@ -241,7 +240,7 @@ impl ReferencePanel {
         match ready {
             Some(Ok(Ok(ReferenceJob::Preview(preview)))) => {
                 self.pending = None;
-                self.accept(ctx, preview);
+                self.accept(ctx, *preview);
             }
             Some(Ok(Ok(ReferenceJob::Saved))) => {
                 self.pending = None;
@@ -353,7 +352,7 @@ impl ReferencePanel {
                     .pick_file()
             {
                 self.start_job("replay reference study", move || {
-                    Preview::reopen(&capsule_path, &original).map(ReferenceJob::Preview)
+                    Preview::reopen(&capsule_path, &original).map(Box::new).map(ReferenceJob::Preview)
                 });
             }
         });
@@ -377,7 +376,7 @@ impl ReferencePanel {
         ui.label(tr("Unmanaged, upright, resized preview for landmark placement only. Not an ICC proof or calibrated color reading."));
         ui.label(tr("Click to add numbered landmarks. Measurements are in upright original-image pixels, never millimeters or inferred 3D lengths."));
         let d = display.map.dimensions();
-        let fit = (ui.available_width().max(1.0).min(600.0) / d.width as f32).min(310.0 / d.height as f32);
+        let fit = (ui.available_width().clamp(1.0, 600.0) / d.width as f32).min(310.0 / d.height as f32);
         let image = egui::Image::new((display.texture.id(), vec2(d.width as f32 * fit, d.height as f32 * fit)))
             .sense(Sense::click());
         let response = ui.add(image);

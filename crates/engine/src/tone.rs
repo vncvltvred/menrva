@@ -201,23 +201,25 @@ pub fn gradient_table_with(stops: &[(f32, [f32; 3])], mode: GradientInterpolatio
     let mut s: Vec<_> =
         stops.iter().copied().filter(|(p, c)| p.is_finite() && c.iter().all(|v| v.is_finite())).collect();
     s.sort_by(|a, b| a.0.total_cmp(&b.0));
-    if s.is_empty() {
-        s = vec![(0., [0.; 3]), (1., [1.; 3])];
-    }
+    let black = (0., [0.; 3]);
+    let white = [(1., [1.; 3])];
+    let (first, rest) = s.split_first().unwrap_or((&black, &white));
+    let byte = |v: f32| (v.clamp(0., 1.) * 255.).round() as u8;
     std::array::from_fn(|i| {
         let x = i as f32 / 255.;
-        let next = s.iter().position(|st| st.0 >= x);
-        let c = match next {
-            None => s[s.len() - 1].1,
-            Some(0) => s[0].1,
-            Some(k) => {
-                let a = s[k - 1];
-                let b = s[k];
-                let t = if b.0 > a.0 { (x - a.0) / (b.0 - a.0) } else { 0. };
-                gradient_mix(a.1, b.1, t, mode)
+        if x <= first.0 {
+            return first.1.map(byte);
+        }
+        let mut a = first;
+        for b in rest {
+            // First stop at or above x wins ties. The preceding
+            // stop is strictly below x, even with repeated positions.
+            if b.0 >= x {
+                return gradient_mix(a.1, b.1, (x - a.0) / (b.0 - a.0), mode).map(byte);
             }
-        };
-        c.map(|v| (v.clamp(0., 1.) * 255.).round() as u8)
+            a = b;
+        }
+        a.1.map(byte)
     })
 }
 #[cfg(test)]

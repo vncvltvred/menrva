@@ -42,7 +42,7 @@ impl PaperContact {
             mips.push(down);
             n /= 2;
         }
-        let level = (1. / f64::from(p.scale)).log2().max(0.).min(8.);
+        let level = (1. / f64::from(p.scale)).log2().clamp(0., 8.);
         Some(Self { paper: p.clone(), mips, level, reach_peak: None })
     }
     pub(crate) fn with_pressure_reach(mut self, enabled: bool) -> Self {

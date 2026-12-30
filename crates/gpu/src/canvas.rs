@@ -67,6 +67,8 @@ pub(crate) use rule_check::RuleCheck;
 pub use rule_check::RuleFault;
 pub(crate) use rule_ways_check::rule_ways_right;
 pub use second_waits::{SecondWaited, WaitsFault};
+#[cfg(all(test, not(target_vendor = "apple")))]
+pub(crate) use store::oil_store_source;
 pub use store::{LayerStore, STORE_LIT, STORE_OIL_RELIEF};
 pub(crate) use window_check::WindowCheck;
 pub use window_check::{WindowFault, WindowStep, Windows};
@@ -3733,39 +3735,42 @@ struct WetGroupPlan {
 /// but each candidate stamp's geometry is built once, in original stamp order.
 /// An oversized first stamp still forms a one-stamp group for the existing
 /// tiled fallback. No pass width, plot resolution, arithmetic or shader changes.
-fn wet_group_plan(stamps: &[PacedStamp], full: IRect, mut fits: impl FnMut(IRect) -> bool) -> WetGroupPlan {
-    debug_assert!(!stamps.is_empty());
-    let limit = stamps.len().min(WET_PASS_MOST).max(1);
+fn wet_group_plan(stamps: &[PacedStamp], full: IRect, mut fits: impl FnMut(IRect) -> bool) -> Option<WetGroupPlan> {
+    if stamps.is_empty() {
+        return None;
+    }
+    let limit = stamps.len().min(WET_PASS_MOST);
     let mut prefix = [IRect::EMPTY; WET_PASS_MOST + 1];
     let mut boxes = [IRect::EMPTY; WET_PASS_MOST];
     let mut evaluated = 0;
     let mut reach = |n: usize| {
         while evaluated < n {
-            let s = &stamps[evaluated].0;
-            boxes[evaluated] = wet_stamp_box(s, full);
-            prefix[evaluated + 1] =
-                prefix[evaluated].union(smudge::plot_reach(s, 1, None, full)).union(boxes[evaluated]);
+            let s = &stamps.get(evaluated)?.0;
+            let bbox = wet_stamp_box(s, full);
+            *boxes.get_mut(evaluated)? = bbox;
+            let joined = prefix.get(evaluated)?.union(smudge::plot_reach(s, 1, None, full)).union(bbox);
+            *prefix.get_mut(evaluated + 1)? = joined;
             evaluated += 1;
         }
-        prefix[n]
+        prefix.get(n).copied()
     };
     let (mut good, mut bad) = (1, limit + 1);
     while good + 1 < bad {
         let mid = good + (bad - good) / 2;
-        if fits(reach(mid)) {
+        if fits(reach(mid)?) {
             good = mid;
         } else {
             bad = mid;
         }
     }
-    let selected = reach(good);
-    WetGroupPlan {
+    let selected = reach(good)?;
+    Some(WetGroupPlan {
         count: good,
         reach: selected,
         boxes,
         #[cfg(test)]
         evaluated,
-    }
+    })
 }
 
 /// The usual native stroke has only one symmetry copy. Borrow that input
@@ -6613,6 +6618,7 @@ impl Canvas {
         self.trace = None;
         // made again as the canvas is next shown zoomed out
         self.copies.let_go();
+        self.kept_view.let_go();
     }
 
     /// Lets go of what its strokes' work grew past `most` bytes a buffer (the lists of tiles the
@@ -13536,12 +13542,7 @@ impl Canvas {
                     }
                     self.dirty = self.full();
                 }
-                op @ (Op::Record(..) | Op::RecordChosen(_)) => {
-                    let (before, removed) = match op {
-                        Op::Record(before, removed) => (before, removed),
-                        Op::RecordChosen(before) => (before, Vec::new()),
-                        _ => unreachable!(),
-                    };
+                Op::Record(before, removed) => {
                     let stores = self.retire_oil_stores(removed);
                     self.push_step(Step {
                         made: 0,
@@ -13551,6 +13552,19 @@ impl Canvas {
                         selection: None,
                         flip: None,
                         stores,
+                    });
+                    self.dirty = self.full();
+                    history_changed = true;
+                }
+                Op::RecordChosen(before) => {
+                    self.push_step(Step {
+                        made: 0,
+                        name: None,
+                        doc: Some(before),
+                        pixels: Vec::new(),
+                        selection: None,
+                        flip: None,
+                        stores: Vec::new(),
                     });
                     self.dirty = self.full();
                     history_changed = true;
@@ -14709,7 +14723,11 @@ impl Canvas {
                     let Some(rest) = list.get(*done..).filter(|rest| !rest.is_empty()) else { continue };
                     // at most the most a pass takes, and a pass whose stamps reach further than a
                     // window holds laid as several
-                    let plan = wet_group_plan(rest, full, |reach| self.fits_window(reach));
+                    let Some(plan) = wet_group_plan(rest, full, |reach| self.fits_window(reach)) else {
+                        self.smudge_refused = true;
+                        self.smudge_untold = true;
+                        return;
+                    };
                     let group = rest.get(..plan.count).unwrap_or_default();
                     *done += group.len().max(1);
                     let n = group.len();
@@ -14745,7 +14763,7 @@ impl Canvas {
                     // each stamp as the plots read it and as it lays itself, and its own uniform
                     let mut list: WetPass = bytemuck::Zeroable::zeroed();
                     let mut own = Vec::with_capacity(n);
-                    for (k, (s, w, paced)) in group.iter().enumerate() {
+                    for (k, ((s, w, paced), &bbox)) in group.iter().zip(&plan.boxes).enumerate() {
                         let [grade_by, _, _, wet_jitter_by, charge_by, dilution_by, wet_pull_by, _] = *w;
                         // the mixture varies from stamp to stamp by the wetness jitter
                         let jitter = 1.0 - style.wet_jitter * wet_jitter_by * unit_hash(carry.stamps);
@@ -14764,7 +14782,6 @@ impl Canvas {
                             (mixture, final_mixture(mixture, pull, grade, (k, n), first), 1.0)
                         };
                         let [r, g, b] = stamp_paint(s, style);
-                        let bbox = plan.boxes[k];
                         let mut uniform = SmudgeUniform {
                             dither: dither_key(carry.stamps),
                             ..wet(s, bbox, u32::try_from(k).unwrap_or(0))
@@ -19829,7 +19846,8 @@ impl Canvas {
             return false;
         }
         let opaque = |rgba: &[u8], count: usize| {
-            rgba.len() == count.saturating_mul(4) && rgba.chunks_exact(4).all(|p| p[3] == 255)
+            rgba.len() == count.saturating_mul(4)
+                && rgba.as_chunks::<4>().0.iter().all(|&[_, _, _, alpha]| alpha == 255)
         };
         let texture_opaque = |texture: &wgpu::Texture| {
             let row = padded_row(self.width).max(1);
@@ -20218,13 +20236,8 @@ impl Canvas {
         read_texture(gpu, &layer.texture, self.width, self.height)
     }
 
-    /// A bind group of four textures (layer, stroke, clip base, backdrop) plus the grains.
-    fn quad(&self, gpu: &Gpu, views: [&wgpu::TextureView; 4]) -> wgpu::BindGroup {
-        let [a, b, c, d] = views;
-        self.quad_masked(gpu, [a, b, c, d], &self.stroke_view, &self.stroke_view)
-    }
-
-    /// As [`Self::quad`], with the layer's mask and the mask of the base it is clipped to.
+    /// A bind group of four textures (layer, stroke, clip base, backdrop) plus the grains,
+    /// the layer's mask and the mask of the base it is clipped to.
     fn quad_masked(
         &self,
         gpu: &Gpu,
@@ -22619,11 +22632,11 @@ impl Uploads {
     /// for, or else a new one.
     fn take(&self, device: &wgpu::Device, size: u64) -> wgpu::Buffer {
         let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
-        kept.retain(|(_, state)| state.load(Ordering::Acquire) != UPLOAD_FAILED);
         let fits = |kept: &[(wgpu::Buffer, Arc<AtomicU8>)]| {
             kept.iter().position(|(b, state)| b.size() >= size && state.load(Ordering::Acquire) == UPLOAD_READY)
         };
         let _ = crate::poll(device, wgpu::PollType::Poll);
+        kept.retain(|(_, state)| state.load(Ordering::Acquire) != UPLOAD_FAILED);
         let mut found = fits(&kept);
         // (where nothing is to be waited for, another is made while it can be kept with the rest)
         let another = crate::sent::waits_none()
@@ -22632,6 +22645,7 @@ impl Uploads {
             // one on its way back: waited for rather than another as big made
             self.waits.fetch_add(1, Ordering::Relaxed);
             let _ = crate::poll(device, wgpu::PollType::wait_indefinitely());
+            kept.retain(|(_, state)| state.load(Ordering::Acquire) != UPLOAD_FAILED);
             found = fits(&kept);
         }
         if let Some(i) = found {
@@ -22646,6 +22660,7 @@ impl Uploads {
     fn take_beside(&self, device: &wgpu::Device, size: u64) -> wgpu::Buffer {
         let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
         let _ = crate::poll(device, wgpu::PollType::Poll);
+        kept.retain(|(_, state)| state.load(Ordering::Acquire) != UPLOAD_FAILED);
         let ready = kept
             .iter()
             .enumerate()
@@ -23132,7 +23147,7 @@ impl FullGrains {
         }
         let before = self.held.len();
         self.held.sort_unstable_by_key(|slot| std::cmp::Reverse(slot.2));
-        let newest = self.held[FULL_GRAINS_HELD - 1].2;
+        let Some(&(_, _, newest, _)) = self.held.get(FULL_GRAINS_HELD - 1) else { return false };
         self.held.retain(|slot| slot.2 >= newest || live.contains(&slot.0));
         self.held.len() != before
     }
@@ -26323,6 +26338,7 @@ mod tests {
                 (s, [0.; 8], Paced { time_ms: i as f64, distance: i as f32, copy: 0 })
             })
             .collect();
+        assert!(wet_group_plan(&[], full, |_| false).is_none());
         let mut old_total = 0usize;
         let mut now_total = 0usize;
         for limit in [0u64, 500, 8000, 125000, u64::MAX] {
@@ -26345,10 +26361,10 @@ mod tests {
                 let old =
                     smudge::longest(0, rest.len().min(WET_PASS_MOST) as u32, |_, n| fits(prior(n as usize))) as usize;
                 let expected = prior(old);
-                let got = wet_group_plan(rest, full, fits);
+                let got = wet_group_plan(rest, full, fits).unwrap();
                 assert_eq!((got.count, got.reach), (old, expected));
-                for i in 0..old {
-                    assert_eq!(got.boxes[i], wet_stamp_box(&rest[i].0, full));
+                for (i, stamp) in rest[..old].iter().enumerate() {
+                    assert_eq!(got.boxes[i], wet_stamp_box(&stamp.0, full));
                 }
                 assert!(got.evaluated <= old_calls.get());
                 old_total += old_calls.get();
@@ -26491,54 +26507,309 @@ mod tests {
         assert_eq!(gpu.errors(), 0);
     }
 
-    /// On an old GPU a stroke builds up in half floats as on a full one, though it shows in 8 bits:
-    /// a soft stamp far fainter than an 8-bit step, laid over and over, comes to the strength it
-    /// does there (in 8 bits alone it would lay nothing at all), and as smoothly out to its rim
-    /// (more so: a frame's stamps go into the half floats together, where a full GPU's blend rounds
-    /// each one's, which stalls in bands where the stamps are faintest).
+    // Independent positive finite binary16 arithmetic. The spacing is exact: 2^-24
+    // for subnormals, and 2^(floor(log2(x))-10) elsewhere. Work in f64 so that
+    // multiplying and adding actual half operands neither accidentally rounds
+    // by the host's half instruction nor relies on the shader's bit conversion.
+    fn half_grid(value: f64) -> f64 {
+        let exponent = ((value.to_bits() >> 52) & 0x7ff) as i32 - 1023;
+        f64::from_bits(((1023 + (exponent - 10).max(-24)) as u64) << 52)
+    }
+    fn half_nearest(value: f64) -> f64 {
+        let step = half_grid(value);
+        (value / step).round_ties_even() * step
+    }
+    fn half_down(value: f64) -> f64 {
+        let step = half_grid(value);
+        (value / step).floor() * step
+    }
+    fn half_up(value: f64) -> f64 {
+        let step = half_grid(value);
+        (value / step).ceil() * step
+    }
+
+    // Vulkan fixed-function blend precision is at least the destination format,
+    // and conversion may choose either adjacent representable finite number.
+    // Bound factor, product and sum in directed half arithmetic; a fused or
+    // wider-precision implementation remains inside this interval. The source
+    // may arrive in full or half precision, so both enclosing half neighbors
+    // are included. This is not a tolerance inferred from the failed test.
+    fn over_half_bounds(lower: [f64; 4], upper: [f64; 4], source: [f64; 4]) -> ([f64; 4], [f64; 4]) {
+        let alpha = source[3];
+        let factor_low = half_down(1.0 - half_up(alpha));
+        let factor_high = half_up(1.0 - half_down(alpha));
+        let low = std::array::from_fn(|i| half_down(half_down(source[i]) + half_down(lower[i] * factor_low)));
+        let high = std::array::from_fn(|i| half_up(half_up(source[i]) + half_up(upper[i] * factor_high)));
+        (low, high)
+    }
+
+    fn faint_spline(u: f64) -> f64 {
+        let x = u.clamp(-1.5, 1.5);
+        if x < -0.5 {
+            (x + 1.5).powi(3) / 6.0
+        } else if x > 0.5 {
+            1.0 - (1.5 - x).powi(3) / 6.0
+        } else {
+            0.5 + 0.75 * x - x.powi(3) / 3.0
+        }
+    }
+
+    fn faint_coverage(x: usize, y: usize, stamp: usize) -> f64 {
+        // The authored 40-pixel hardness-zero round tip is drawn at
+        // 40 * 1.096 + 0.36 - 0.125, from round_tip_reach and
+        // round_filter_reach. Compute the actual independent filtered-disc
+        // shape at the canvas pixel center, not a fitted alpha/width from
+        // either GPU. Authored stamp centers use f32 as in Stamp::round.
+        let r = f64::from(40.0_f32 * 1.096 + (0.36 - 0.125));
+        let dx = x as f64 + 0.5 - f64::from(48.0_f32 + 0.05 * stamp as f32);
+        let dy = y as f64 + 0.5 - 48.0;
+        let d = dx.hypot(dy);
+        let outer = r + 0.5;
+        let quad = 2.0 * (r / f64::from(0.797_f32) + f64::from(std::f32::consts::FRAC_1_SQRT_2));
+        let lod = (1024.0 / quad).log2().clamp(0.0, 5.0);
+        let level = lod.floor();
+        let between = lod - level;
+        let t = quad * level.exp2() / 1024.0;
+        let edge = (1.0 - between) * faint_spline((r - d) / t) + between * faint_spline((r - d) / (2.0 * t));
+        let spread = (t * t * (1.0 - between) + 4.0 * t * t * between) * 0.25;
+        let width = (outer * outer + 20.0 * spread).sqrt();
+        let middle = 0.5 * outer;
+        let start = (middle - 0.5 * width).max(0.0);
+        let q = ((d - start) / (middle + 0.5 * width - start)).clamp(0.0, 1.0);
+        f64::from(0.0015_f32) * edge.min(1.0 - q * q * (3.0 - 2.0 * q))
+    }
+
+    fn faint_source(alpha: f64) -> [f64; 4] {
+        [0.1_f32, 0.2, 0.7, 1.0].map(|channel| f64::from(channel) * alpha)
+    }
+
+    fn faint_oracle_pixel(gradual: bool, x: usize, y: usize) -> ([u8; 4], [u8; 4], [u8; 4]) {
+        let mut paint = [0.0_f64; 4];
+        let mut low = paint;
+        let mut high = paint;
+        for frame in 0..25 {
+            for k in 0..16 {
+                let a = faint_coverage(x, y, frame * 16 + k);
+                if a == 0.0 {
+                    continue;
+                }
+                if gradual {
+                    // The rule accumulates in full floats through this frame's
+                    // one 16-stamp lot. Round only where the next lot begins.
+                    let weight = a * (1.0 - paint[3]);
+                    let source = faint_source(weight);
+                    paint = std::array::from_fn(|i| source[i] + paint[i] * (1.0 - weight));
+                } else {
+                    // The explicit old/full fragment shader rounds source and
+                    // resulting destination once per stamp, nearest binary16.
+                    let source = faint_source(a);
+                    let rounded = source.map(half_nearest);
+                    paint = std::array::from_fn(|i| half_nearest(rounded[i] + paint[i] * (1.0 - rounded[3])));
+                    (low, high) = over_half_bounds(low, high, source);
+                }
+            }
+            if gradual {
+                paint = paint.map(half_nearest);
+            }
+        }
+        let byte = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        // Include the two neighboring final UNORM8 values, rather than an
+        // implementation-specific final fixed-point conversion choice.
+        (
+            paint.map(byte),
+            low.map(|v| (v.clamp(0.0, 1.0) * 255.0).floor() as u8),
+            high.map(|v| (v.clamp(0.0, 1.0) * 255.0).ceil() as u8),
+        )
+    }
+
+    // An independent sixteen-stamp envelope, anchored to the last observed raw
+    // half-float pixel. Checking every frame is substantially stronger than
+    // allowing accumulated rounding drift across all 400 stamps at once.
+    fn faint_frame_bounds(previous: [f64; 4], x: usize, y: usize, frame: usize) -> ([f64; 4], [f64; 4]) {
+        let mut low = previous;
+        let mut high = previous;
+        for k in 0..16 {
+            let source = faint_source(faint_coverage(x, y, frame * 16 + k));
+            (low, high) = over_half_bounds(low, high, source);
+        }
+        (low, high)
+    }
+
+    fn check_faint_native_frame(gpu: &Gpu, canvas: &Canvas, previous: &mut [[f64; 4]], frame: usize) {
+        assert_eq!(canvas.stroke_format(), STROKE_FORMAT);
+        let floats = carry_check::read_floats(gpu, &canvas.stroke).unwrap();
+        let pixels = floats.as_chunks::<4>().0;
+        assert_eq!(pixels.len(), previous.len());
+        for (pixel, (last, actual)) in previous.iter_mut().zip(pixels).enumerate() {
+            let (low, high) = faint_frame_bounds(*last, pixel % 96, pixel / 96, frame);
+            for (channel, ((value, lo), hi)) in actual.iter().copied().map(f64::from).zip(low).zip(high).enumerate() {
+                assert!(
+                    (lo..=hi).contains(&value),
+                    "native blend frame {frame}, pixel {pixel}, channel {channel}: {value} not in [{lo},{hi}]"
+                );
+            }
+            *last = actual.map(f64::from);
+        }
+    }
+
+    // The full renderer's actual native BuildUp pipeline is also checked with
+    // exactly representable dyadic input and true constant coverage. Read raw
+    // FP16 at each frame, so the expected range accounts only for 16 blends,
+    // independently of the software fallback and of soft-tip raster geometry.
+    #[test]
+    fn native_faint_over_stamps_match_binary16_arithmetic_at_constant_coverage() {
+        use menrva_engine::document::Document;
+        use menrva_engine::geom::Vec2;
+        let Ok(gpu) = Gpu::headless() else {
+            eprintln!("skipped: native graphics adapter unavailable");
+            return;
+        };
+        assert!(gpu.draws_half_floats(), "qualification requires a real blendable FP16 target");
+        let mut doc = Document::new(16, 16);
+        let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+        let id = doc.current();
+        let style = StrokeStyle { shape_sharp: true, ..StrokeStyle::new(StrokeTool::Paint, [0.25, 0.5, 0.75], 1.0) };
+        canvas.begin_stroke(id, style);
+        assert!(!canvas.lays_in_fragments(Rendering::BuildUp));
+        assert_eq!(canvas.stroke_format(), STROKE_FORMAT);
+        let alpha = 1.0 / 1024.0;
+        let source = [0.25 * alpha, 0.5 * alpha, 0.75 * alpha, alpha];
+        let stamps = [Stamp::round(Vec2::new(8.5, 8.5), 5.0, alpha as f32); 16];
+        let index = (8 * 16 + 8) * 4;
+        let mut previous = [0.0; 4];
+        for frame in 0..25 {
+            canvas.add_stamps(&stamps);
+            canvas.render(&gpu, &mut doc, None);
+            let raw = carry_check::read_floats(&gpu, &canvas.stroke).unwrap();
+            let actual = raw[index..index + 4].try_into().map(|p: [f32; 4]| p.map(f64::from)).unwrap();
+            let (mut low, mut high) = (previous, previous);
+            for _ in 0..16 {
+                (low, high) = over_half_bounds(low, high, source);
+            }
+            for (channel, ((value, lo), hi)) in actual.into_iter().zip(low).zip(high).enumerate() {
+                assert!(
+                    (lo..=hi).contains(&value),
+                    "native constant frame {frame}, channel {channel}: {value} not in [{lo},{hi}]"
+                );
+            }
+            previous = actual;
+        }
+        canvas.end_stroke();
+        canvas.render(&gpu, &mut doc, None);
+        let layer = canvas.read_layer(&gpu, id).unwrap();
+        for (byte, half) in layer[index..index + 4].iter().copied().zip(previous) {
+            // Account for the final UNORM8 conversion, not a tolerance on
+            // hundreds of rounded half-float blend operations.
+            let quantized = half * 255.0;
+            assert!((quantized.floor() as u8..=quantized.ceil() as u8).contains(&byte));
+        }
+        assert_eq!(gpu.errors(), 0);
+    }
+
+    /// The packed fallback must build faint stamps like a real half-float
+    /// target executing the same nearest-half shader rule. Native fixed
+    /// function blending is checked independently: Vulkan permits either
+    /// adjacent rounding result when converting a floating-point value.
     #[test]
     fn on_an_old_gpu_faint_soft_stamps_build_up_as_in_half_floats() {
         use menrva_engine::document::Document;
         use menrva_engine::geom::Vec2;
-        let (Ok(full), Ok(old)) = (Gpu::headless(), Gpu::headless_old()) else { return };
-        let built = |gpu: &Gpu, rendering: Rendering| {
+        let (Ok(full), Ok(old)) = (Gpu::headless(), Gpu::headless_old()) else {
+            eprintln!("skipped: native graphics adapter unavailable");
+            return;
+        };
+        // The reference retains a real float render target, but makes no
+        // storage-buffer compute passes: force the explicit fragment rule
+        // in a test canvas, never the old packed 8-bit representation.
+        let reference = Gpu::headless_limited(crate::old_gpu_limits()).unwrap();
+        assert!(reference.draws_half_floats() && !reference.computes(), "a real FP16 reference is required");
+        assert!(full.draws_half_floats() && full.computes(), "a full native half-float/compute device is required");
+        assert!(!old.draws_half_floats() && !old.computes());
+        let built = |gpu: &Gpu, rendering: Rendering, explicit: bool, native: bool| {
             let mut doc = Document::new(96, 96);
             let mut canvas = Canvas::new(gpu, &doc).unwrap();
             let id = doc.current();
             let style =
                 StrokeStyle { hardness: 0.0, rendering, ..StrokeStyle::new(StrokeTool::Paint, [0.1, 0.2, 0.7], 1.0) };
+            if explicit {
+                canvas.checking_rule = Some(true);
+                assert_eq!(canvas.stroke_format(), STROKE_FORMAT);
+            }
             canvas.begin_stroke(id, style);
+            if explicit || !gpu.draws_half_floats() {
+                assert!(canvas.lays_in_fragments(rendering), "must exercise the fragment rule");
+            }
+            if native {
+                assert!(!canvas.lays_in_fragments(rendering), "must exercise the native over or compute rule");
+            }
+            let mut previous = vec![[0.0; 4]; 96 * 96];
             for frame in 0..25 {
                 let stamps: Vec<Stamp> = (0..16)
                     .map(|i| Stamp::round(Vec2::new(48.0 + 0.05 * (frame * 16 + i) as f32, 48.0), 40.0, 0.0015))
                     .collect();
                 canvas.add_stamps(&stamps);
                 canvas.render(gpu, &mut doc, None);
+                if native && rendering == Rendering::BuildUp {
+                    check_faint_native_frame(gpu, &canvas, &mut previous, frame);
+                }
             }
             canvas.end_stroke();
             canvas.render(gpu, &mut doc, None);
             canvas.read_layer(gpu, id).unwrap()
         };
         for rendering in [Rendering::BuildUp, Rendering::Gradual] {
-            let (on_full, on_old) = (built(&full, rendering), built(&old, rendering));
-            let (most, n) = differ(&on_full, &on_old);
+            let on_full = built(&full, rendering, false, true);
+            let on_reference = built(&reference, rendering, true, false);
+            let on_old = built(&old, rendering, false, false);
+            let mut independent = Vec::with_capacity(96 * 96 * 4);
+            for y in 0..96 {
+                for x in 0..96 {
+                    let (expected, low, high) = faint_oracle_pixel(rendering == Rendering::Gradual, x, y);
+                    independent.extend(expected);
+                    if rendering == Rendering::BuildUp {
+                        let at = (y * 96 + x) * 4;
+                        for (channel, ((value, lo), hi)) in
+                            on_full[at..at + 4].iter().copied().zip(low).zip(high).enumerate()
+                        {
+                            assert!(
+                                (lo..=hi).contains(&value),
+                                "native full pixel {x},{y} channel {channel}: {value} not in [{lo},{hi}]"
+                            );
+                        }
+                    }
+                }
+            }
             let alpha = |px: &[u8], x: usize, y: usize| px[(y * 96 + x) * 4 + 3];
-            let mean =
-                on_full.iter().zip(&on_old).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / on_full.len() as f64;
-            eprintln!(
-                "{rendering:?}: {most} at most ({mean:.3} on average), {n} channels differ; the middle {} (full {})",
-                alpha(&on_old, 48, 48),
-                alpha(&on_full, 48, 48)
-            );
-            // 400 stamps of 0.0015 build up to about a third in the middle
-            assert!(alpha(&on_old, 48, 48) > 80, "{rendering:?}: {}", alpha(&on_old, 48, 48));
-            assert!(alpha(&on_old, 48, 48).abs_diff(alpha(&on_full, 48, 48)) <= 1);
-            assert!(mean < 0.5, "{rendering:?}: {mean}");
-            // and fall off smoothly: no step from one pixel to the next bigger than on a full GPU's
+            let mean = |a: &[u8], b: &[u8]| {
+                a.iter().zip(b).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / a.len() as f64
+            };
             let steepest =
                 |px: &[u8]| (9..90).map(|y| alpha(px, 65, y - 1).abs_diff(alpha(px, 65, y))).max().unwrap_or(0);
-            assert!(steepest(&on_old) <= steepest(&on_full) + 1, "{} {}", steepest(&on_old), steepest(&on_full));
+            let check = |label: &str, a: &[u8], b: &[u8]| {
+                let (most, n) = differ(a, b);
+                let avg = mean(a, b);
+                eprintln!(
+                    "{rendering:?} {label}: {most} at most ({avg:.3} on average), {n} channels differ; the middle {} (reference {})",
+                    alpha(a, 48, 48),
+                    alpha(b, 48, 48)
+                );
+                assert!(alpha(a, 48, 48) > 80, "{rendering:?}: {label}");
+                assert!(alpha(a, 48, 48).abs_diff(alpha(b, 48, 48)) <= 1, "{rendering:?}: {label}");
+                assert!(avg < 0.5, "{rendering:?}: {label}: {avg}");
+                assert!(steepest(a) <= steepest(b) + 1, "{rendering:?}: {label}");
+            };
+            check("FP16 vs independent", &on_reference, &independent);
+            check("packed vs FP16", &on_old, &on_reference);
+            check("packed vs independent", &on_old, &independent);
+            if rendering == Rendering::Gradual {
+                // The native compute rule is explicit and deterministic,
+                // unlike the backend's fixed-function BuildUp blender.
+                check("native gradual vs independent", &on_full, &independent);
+                check("native gradual vs FP16", &on_full, &on_reference);
+            }
         }
+        assert_eq!(full.errors(), 0);
+        assert_eq!(reference.errors(), 0);
         assert_eq!(old.errors(), 0);
     }
 
@@ -27180,6 +27451,27 @@ mod tests {
         assert!(now * 2 < was, "{now:?} against {was:?}");
     }
 
+    #[test]
+    fn a_growing_fill_retires_failed_maps_and_keeps_pending_ones() {
+        let Ok(gpu) = Gpu::headless() else { return eprintln!("skipped: no GPU") };
+        let uploads = Uploads::default();
+        for state in [UPLOAD_FAILED, UPLOAD_WAITING, UPLOAD_READY] {
+            let buffer = Uploads::made(&gpu.device, 4096);
+            if state != UPLOAD_READY {
+                buffer.unmap();
+            }
+            uploads.kept.lock().unwrap().push((buffer, Arc::new(AtomicU8::new(state))));
+        }
+        let ready = uploads.take_beside(&gpu.device, 1024);
+        assert_eq!(ready.size(), 4096);
+        ready.unmap();
+        let kept = uploads.kept.lock().unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].1.load(Ordering::Acquire), UPLOAD_WAITING);
+        assert_eq!(uploads.waits.load(Ordering::Relaxed), 0);
+        assert_eq!(gpu.errors(), 0);
+    }
+
     /// #644: a growing fill's upload, one every frame, never waits for the GPU with the canvas held:
     /// with the buffer of the frame before still on its way back it takes another. One back is
     /// taken again, the smallest that is big enough. (Other uploads wait for theirs, as they did.)
@@ -27241,7 +27533,7 @@ mod tests {
         assert_eq!(c.full_image_bytes(), bytes, "queued commit retains exact source");
         c.render_finished(&gpu, &mut doc);
         let first = c.read_layer(&gpu, layer).unwrap();
-        assert!(first.chunks_exact(4).any(|p| p[3] > 0));
+        assert!(first.as_chunks::<4>().0.iter().any(|&[_, _, _, a]| a > 0));
         let steps = c.steps_made();
         let sent = crate::work_sent_here();
         c.let_go_of_full_images();
@@ -27342,7 +27634,7 @@ mod tests {
                 canvas.use_full_shape(&gpu, &mut style, 1000 + k as u64, 64, &shape);
                 canvas.use_full_grain(&gpu, &mut style, 2000 + k as u64, 64, &grain);
                 // Exercise both per-stamp and layer-commit grain lookups.
-                style.grain_mode = if k % 2 == 0 { GrainMode::Moving } else { GrainMode::Texturized };
+                style.grain_mode = if k.is_multiple_of(2) { GrainMode::Moving } else { GrainMode::Texturized };
                 style.grain_scale = 36.0;
                 style.grain_depth = 1.0;
                 style
@@ -27466,7 +27758,7 @@ mod tests {
             assert_eq!(canvas.full_images_held(), (FULL_GRAINS_HELD, FULL_GRAINS_HELD));
             assert_eq!(canvas.undo_steps(), 3);
             let layer = canvas.read_layer(&gpu, id).unwrap();
-            assert!(layer.chunks_exact(4).any(|p| p[3] > 0), "dual brush made no paint");
+            assert!(layer.as_chunks::<4>().0.iter().any(|&[_, _, _, a]| a > 0), "dual brush made no paint");
             assert_eq!(gpu.errors(), 0);
             layer
         };
@@ -27593,7 +27885,7 @@ mod tests {
             assert!(canvas.rule_passed().0 > 0, "actual rule compute must have processed pixels");
             canvas.read_layer(device, doc.current()).unwrap()
         };
-        let total = |v: &[u8]| v.chunks_exact(4).map(|p| u64::from(p[3])).sum::<u64>();
+        let total = |v: &[u8]| v.as_chunks::<4>().0.iter().map(|&[_, _, _, a]| u64::from(a)).sum::<u64>();
         for rendering in [Rendering::Gradual, Rendering::Capped] {
             let cases = [
                 (false, 0.0, 1.0, 0.0),

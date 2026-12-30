@@ -86,7 +86,15 @@ impl State {
                 let up=ctx.input_mut(|i|i.consume_key(Modifiers::NONE,Key::ArrowUp));
                 let enter=ctx.input(|i|i.events.iter().any(|e|matches!(e,egui::Event::Key{key:Key::Enter,pressed:true,repeat:false,modifiers,..} if *modifiers==Modifiers::NONE)));
                 let esc=super::escape(ctx);
-                let edit=ui.add(egui::TextEdit::singleline(&mut self.query).id(id.with("search")).hint_text(tr("Find a command")).char_limit(100).desired_width(f32::INFINITY));
+                // The palette handles Enter. An empty result must leave the query editable.
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut self.query)
+                        .id(id.with("search"))
+                        .hint_text(tr("Find a command"))
+                        .char_limit(100)
+                        .return_key(None)
+                        .desired_width(f32::INFINITY),
+                );
                 if !self.focused {edit.request_focus();self.focused=true;}
                 if edit.changed(){self.selected=0;self.reveal=true;}
                 let rows=results(list,&self.query);
@@ -98,8 +106,11 @@ impl State {
                 if up{
                     self.selected=self.selected.saturating_sub(1);self.reveal=true;
                 }
-                if enter {
-                    if let Some(c)=rows.get(self.selected){response=Some(Some(c.target));}
+                // Enter on a focused button belongs to that button, including Close.
+                if enter && response.is_none() && (edit.has_focus() || ctx.memory(|m| m.focused().is_none()))
+                    && let Some(c) = rows.get(self.selected)
+                {
+                    response = Some(Some(c.target));
                 }
                 if esc{response=Some(None);}
                 ui.small(format!("{} commands available · default shortcut labels",rows.len()));
@@ -310,5 +321,70 @@ mod tests {
         assert_eq!(results(&rows, "workspace layouts").len(), 1);
         assert_eq!(results(&rows, "switch layout").first().unwrap().target, Target::Act(Act::Workspaces));
         assert_eq!(results(&rows, "edit layout").first().unwrap().target, Target::Act(Act::EditLayout));
+    }
+
+    fn palette_frame(ctx: &egui::Context, palette: &mut State, events: Vec<egui::Event>) -> Option<Option<Target>> {
+        let list = [Command::new("Tools", "Undo", "", Target::Brushes)];
+        let mut result = None;
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800., 600.))),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw, |ui| result = palette.show(ui.ctx(), &list));
+        output.textures_delta.clear();
+        result
+    }
+
+    fn tap(key: Key, modifiers: Modifiers) -> Vec<egui::Event> {
+        let mut events = vec![egui::Event::ModifiersChanged(modifiers)];
+        for pressed in [true, false] {
+            events.push(egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers });
+        }
+        events
+    }
+
+    #[test]
+    fn enter_on_close_does_not_run_the_selected_command() {
+        let ctx = egui::Context::default();
+        let mut palette = State::default();
+        for _ in 0..3 {
+            palette_frame(&ctx, &mut palette, vec![]);
+        }
+        let search = Id::unique("native command palette").with("search");
+        assert_eq!(ctx.memory(|m| m.focused()), Some(search));
+        palette_frame(&ctx, &mut palette, tap(Key::Tab, Modifiers::SHIFT));
+        palette_frame(&ctx, &mut palette, vec![]);
+        assert!(ctx.memory(|m| m.focused()).is_some_and(|id| id != search));
+        assert_eq!(palette_frame(&ctx, &mut palette, tap(Key::Enter, Modifiers::NONE)), Some(None));
+    }
+
+    #[test]
+    fn enter_without_results_keeps_search_editable() {
+        let ctx = egui::Context::default();
+        let mut palette = State::default();
+        for _ in 0..3 {
+            palette_frame(&ctx, &mut palette, vec![]);
+        }
+        palette_frame(&ctx, &mut palette, vec![egui::Event::Text("x".into())]);
+        assert_eq!(palette.query, "x");
+        assert_eq!(palette_frame(&ctx, &mut palette, tap(Key::Enter, Modifiers::NONE)), None);
+        palette_frame(&ctx, &mut palette, tap(Key::Backspace, Modifiers::NONE));
+        assert_eq!(palette.query, "");
+        assert_eq!(palette_frame(&ctx, &mut palette, tap(Key::Enter, Modifiers::NONE)), Some(Some(Target::Brushes)));
+    }
+
+    #[test]
+    fn escape_cancels_even_when_a_focused_result_receives_enter() {
+        let ctx = egui::Context::default();
+        let mut palette = State::default();
+        for _ in 0..3 {
+            palette_frame(&ctx, &mut palette, vec![]);
+        }
+        palette_frame(&ctx, &mut palette, tap(Key::Tab, Modifiers::NONE));
+        palette_frame(&ctx, &mut palette, vec![]);
+        let mut events = tap(Key::Enter, Modifiers::NONE);
+        events.extend(tap(Key::Escape, Modifiers::NONE));
+        assert_eq!(palette_frame(&ctx, &mut palette, events), Some(None));
     }
 }

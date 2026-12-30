@@ -1186,7 +1186,8 @@ fn damaged_recovery_exclusive_moves_preserve_foreign_destinations_and_checked_ro
     use crate::gallery::mend_hook::{self, Point};
     let torn = b"{\"name\":";
     let staged_doc = doc("Reviewed recovery"); // i18n: literal — native fixture
-    let other = doc("Independent artwork"); // i18n: literal — native fixture
+    let other_name = "Independent artwork"; // i18n: literal — native fixture
+    let other = doc(other_name);
     let order = b"withhold-order-after-recovery-refusal\n";
 
     // A late foreign .damaged entry must never be overwritten, even if
@@ -1284,7 +1285,7 @@ fn damaged_recovery_exclusive_moves_preserve_foreign_destinations_and_checked_ro
             .list(None)
             .into_iter()
             .find_map(|entry| match entry {
-                GalleryEntry::Stack { artworks, .. } => artworks.into_iter().find(|a| a.name == other),
+                GalleryEntry::Stack { artworks, .. } => artworks.into_iter().find(|a| a.name == other_name),
                 _ => None,
             })
             .expect("fresh reviewed recovery"); // i18n: literal — native fixture

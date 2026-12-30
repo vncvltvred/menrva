@@ -87,7 +87,7 @@ fn section_max(source: &Solid, hue: u8) -> u8 {
         .max(1)
 }
 fn fmt_value(v: u8) -> String {
-    if v % 10 == 0 { (v / 10).to_string() } else { format!("{}.{}", v / 10, v % 10) }
+    if v.is_multiple_of(10) { (v / 10).to_string() } else { format!("{}.{}", v / 10, v % 10) }
 }
 
 #[derive(Clone, Copy)]
@@ -597,10 +597,10 @@ impl SolidState {
                 .into_iter()
                 .find_map(|(key, x, y)| i.consume_key(Modifiers::SHIFT, key).then_some((x, y)))
             });
-            if let Some((x, y)) = motion {
-                if self.view == View::Tree {
-                    self.camera.rotate(x * TAU / 40., y * 0.10);
-                }
+            if let Some((x, y)) = motion
+                && self.view == View::Tree
+            {
+                self.camera.rotate(x * TAU / 40., y * 0.10);
             }
             if self.view == View::Slice {
                 if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageUp)) {

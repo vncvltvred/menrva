@@ -454,14 +454,18 @@ private struct MiniBrushRows: View {
         VStack(spacing: 4) {
             ScrollView(.horizontal) {
                 HStack(spacing: 8) {
+                    let recent = model.shownSet == CanvasModel.recentSet
                     Button { model.showSet(CanvasModel.recentSet) } label: {
                         Text(tr("Recent")).frame(minWidth: target, minHeight: target)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .foregroundStyle(model.shownSet == CanvasModel.recentSet ? Pc.accent : Pc.panelGlyph)
+                    .foregroundStyle(recent ? Pc.accent : Pc.panelGlyph)
+                    .accessibilityAddTraits(recent ? .isSelected : [])
                     .accessibilityIdentifier("pocket.set.recent")
                     ForEach(model.brushSets, id: \.id) { set in
+                        let selected = model.brushSets.indices.contains(model.shownSet)
+                            && model.brushSets[model.shownSet].id == set.id
                         Button {
                             if let i = model.brushSets.firstIndex(where: { $0.id == set.id }) {
                                 model.showSet(i)
@@ -475,7 +479,8 @@ private struct MiniBrushRows: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .foregroundStyle(model.brushSets.indices.contains(model.shownSet) && model.brushSets[model.shownSet].id == set.id ? Pc.accent : Pc.panelGlyph)
+                        .foregroundStyle(selected ? Pc.accent : Pc.panelGlyph)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
                         .accessibilityIdentifier("pocket.set.\(set.id)")
                     }
                 }

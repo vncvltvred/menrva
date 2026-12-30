@@ -115,18 +115,18 @@ impl State {
         ui.label(tr("Changing the admitted XYZ pair clears these detached declarations."));
         // i18n: literal (native field owner id)
         ui.push_id(("relative y uncertainty", self.generation), |ui| {
-            for (i, name) in [
+            let names = [
                 tr("Standard uncertainty of relative Y_A"),
                 tr("Standard uncertainty of relative Y_B"),
                 tr("Correlation of Y_A and Y_B"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let _r = numeric_field(ui, name, &mut self.values[i], &mut self.refusals[i]);
+            ];
+            #[cfg(test)]
+            let mut hits = self.hits.fields.iter_mut();
+            for ((name, value), refusal) in names.into_iter().zip(&mut self.values).zip(&mut self.refusals) {
+                let _r = numeric_field(ui, name, value, refusal);
                 #[cfg(test)]
-                {
-                    self.hits.fields[i] = Some(_r.rect);
+                if let Some(hit) = hits.next() {
+                    *hit = Some(_r.rect);
                 }
             }
         });

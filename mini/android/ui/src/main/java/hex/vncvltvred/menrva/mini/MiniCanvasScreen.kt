@@ -57,8 +57,13 @@ import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -68,6 +73,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import hex.vncvltvred.menrva.core.CanvasSession
 import hex.vncvltvred.menrva.core.ToolKind
 import hex.vncvltvred.menrva.core.sideSliderCarriesOn
 import hex.vncvltvred.menrva.ui.PagePresence
@@ -80,7 +86,11 @@ fun MiniCanvas(vm: MiniViewModel) {
     BackHandler { vm.back() }
     val session = vm.session ?: return
     val c = LocalMiniColors.current
-    BoxWithConstraints(Modifier.fillMaxSize().background(c.gallery)) {
+    val configuration = LocalConfiguration.current
+    val drop = remember(session, configuration.screenWidthDp, configuration.screenHeightDp, LocalLayoutDirection.current) {
+        MiniColourDrop()
+    }
+    BoxWithConstraints(Modifier.fillMaxSize().background(c.gallery).guardDrop(vm, drop)) {
         key(session) {
             val canvas = remember { arrayOfNulls<MiniCanvasView>(1) }
             AndroidView(
@@ -128,7 +138,7 @@ fun MiniCanvas(vm: MiniViewModel) {
                         }
                     }
                 },
-                modifier = Modifier.fillMaxSize().joinsCanvasTouches { e, here -> canvas[0]?.landed(e, here) },
+                modifier = Modifier.fillMaxSize().onGloballyPositioned { drop.canvas = it }.joinsCanvasTouches { e, here -> canvas[0]?.landed(e, here) },
                 onRelease = {
                     it.finish()
                     vm.canvasReleased()
@@ -167,11 +177,12 @@ fun MiniCanvas(vm: MiniViewModel) {
         val density = LocalDensity.current.density
         val edges = barEdges(if (showCluster) clusterX to clusterY else null, vm.clusterExpanded, sliders).map { it.scaled(density) }
         SideEffect { vm.barEdges = edges }
+        DropTargets(vm, drop, edges)
         val shown by animateFloatAsState(if (vm.barsHidden) 0f else 1f, tween(BARS_FADE_MS), label = "bars")
         if (shown > 0f) {
             Box(Modifier.fillMaxSize().graphicsLayer { alpha = shown }) {
                 SideBar(vm, sliders)
-                if (showCluster) ToolCluster(vm, Modifier.offset(clusterX, clusterY))
+                if (showCluster) ToolCluster(vm, session, drop, Modifier.offset(clusterX, clusterY))
             }
         }
         if (showCluster) {
@@ -203,6 +214,9 @@ fun MiniCanvas(vm: MiniViewModel) {
         vm.exports.animated?.let { AnimatedExportScreen(vm, session, it) }
         vm.exports.pdfFor?.let { PdfQualityDialog(vm, session, it) }
         vm.exports.progress?.let { ExportingCard(vm, it) }
+        BackHandler(enabled = drop.dot != null) { drop.cancel() }
+        DropMarker(drop)
+        if (vm.pouring) MessageBar(tr("ColorDrop") to tr("Finishing the fill…"), Modifier.fillMaxWidth().statusBarsPadding())
         // a menu and the alert asking before something goes, over everything
         vm.menu?.let { MenuLayer(it) { vm.menu = null } }
         vm.alert?.let { AlertLayer(it) { vm.alert = null } }
@@ -217,7 +231,7 @@ private const val BARS_FADE_MS = 200
  * More expands it; a swipe down on it expands it too, a swipe up collapses it.
  */
 @Composable
-fun ToolCluster(vm: MiniViewModel, modifier: Modifier = Modifier) {
+private fun ToolCluster(vm: MiniViewModel, session: CanvasSession, drop: MiniColourDrop, modifier: Modifier) {
     val c = LocalMiniColors.current
     val rev = vm.revision
     val expanded = vm.clusterExpanded
@@ -235,7 +249,12 @@ fun ToolCluster(vm: MiniViewModel, modifier: Modifier = Modifier) {
             },
     ) {
         for (slot in clusterSlots(expanded)) {
-            Box(Modifier.offset(slot.x, slot.y).size(slot.size).clickable { tap(vm, slot.button) }, contentAlignment = Alignment.Center) {
+            val source = when (slot.button) {
+                ClusterButton.Colour -> Modifier.dropColour(vm, session, drop)
+                ClusterButton.More -> Modifier.semantics { contentDescription = tr("More") }
+                else -> Modifier
+            }
+            Box(Modifier.offset(slot.x, slot.y).size(slot.size).then(source).clickable(role = Role.Button) { tap(vm, slot.button) }, contentAlignment = Alignment.Center) {
                 ClusterGlyph(vm, slot.button, tool, rev, c)
             }
         }
@@ -334,7 +353,8 @@ private fun ClusterGlyph(vm: MiniViewModel, b: ClusterButton, tool: ToolKind, re
             }
             val nudge = if (b == ClusterButton.Gallery) MiniSize.ChevronNudge else 0.dp
             Icon(
-                clusterGlyph(b, shown, cloning), b.name, Modifier.offset(x = nudge).requiredSize(clusterGlyphBox(shown, on)),
+                clusterGlyph(b, shown, cloning), if (b == ClusterButton.Layers) tr("Layers") else b.name,
+                Modifier.offset(x = nudge).requiredSize(clusterGlyphBox(shown, on)),
                 tint = if (on) c.onAccent else if (firstRow) c.glyph else c.glyphDim,
             )
         }

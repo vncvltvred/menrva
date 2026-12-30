@@ -57,28 +57,26 @@ pub fn valid_oil_material_planes(planes: &[Vec<u8>], pixels: usize) -> bool {
     }
     for i in 0..pixels {
         let mut raw = [0u8; 21];
-        for (j, p) in planes.iter().enumerate() {
-            let Some(q) = p.get(4 * i..4 * i + 4) else { return false };
-            if q[3] != 255 {
-                return false;
-            }
-            raw[3 * j..3 * j + 3].copy_from_slice(&q[..3]);
+        for (p, rgb) in planes.iter().zip(raw.as_chunks_mut::<3>().0) {
+            let Some(&[r, g, b, 255]) = p.get(4 * i..4 * i + 4) else { return false };
+            *rgb = [r, g, b];
         }
-        let sum = raw[..20].chunks_exact(2).map(|p| u32::from(u16::from_le_bytes([p[0], p[1]]))).sum::<u32>();
-        if raw[20] != 0 || sum > 65535 {
+        let [data @ .., reserved] = raw;
+        let sum = data.as_chunks::<2>().0.iter().map(|p| u32::from(u16::from_le_bytes(*p))).sum::<u32>();
+        if reserved != 0 || sum > 65535 {
             return false;
         }
     }
     true
 }
 fn valid_visible(visible: &[u8], pixels: usize) -> bool {
-    pixels.checked_mul(4) == Some(visible.len()) && visible.chunks_exact(4).all(|q| q[..3].iter().all(|&v| v <= q[3]))
+    pixels.checked_mul(4) == Some(visible.len())
+        && visible.as_chunks::<4>().0.iter().all(|&[r, g, b, a]| r <= a && g <= a && b <= a)
 }
 fn visible_matches_empty(visible: &[u8], planes: &[Vec<u8>]) -> bool {
-    visible
-        .chunks_exact(4)
-        .enumerate()
-        .all(|(i, q)| q[3] == 0 || planes.iter().any(|p| p[4 * i..4 * i + 3].iter().any(|&v| v != 0)))
+    visible.as_chunks::<4>().0.iter().enumerate().all(|(i, &[_, _, _, a])| {
+        a == 0 || planes.iter().any(|p| p.get(4 * i..4 * i + 3).is_some_and(|rgb| rgb.iter().any(|&v| v != 0)))
+    })
 }
 fn gpu_layer(gpu: &Gpu, w: u32, h: u32, material: bool) -> LayerGpu {
     // The visible layer retains all ordinary layer texture usage flags so
@@ -105,7 +103,7 @@ thread_local! {
 fn write(gpu: &Gpu, t: &wgpu::Texture, r: IRect, b: &[u8]) {
     #[cfg(test)]
     MATERIAL_UPLOAD_BYTES.with(|n| n.set(n.get() + b.len() as u64));
-    gpu.queue.write_texture(
+    gpu.write_texture(
         copy_at(t, r.x0, r.y0),
         b,
         wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(r.width() * 4), rows_per_image: Some(r.height()) },
@@ -606,7 +604,9 @@ impl Canvas {
                 // be attached at genuine blank admission or on an empty field.
                 if prior.cohorts().is_none() && next.cohorts().is_some() {
                     for &id in &old.planes {
-                        if self.read_layer(gpu, id)?.chunks_exact(4).any(|q| q[..3].iter().any(|&v| v != 0)) {
+                        let raw = self.read_layer(gpu, id)?;
+                        let (pixels, remainder) = raw.as_chunks::<4>();
+                        if !remainder.is_empty() || pixels.iter().any(|&[r, g, b, _]| [r, g, b] != [0; 3]) {
                             return Err(fail("Cannot infer age for previously deposited material"));
                         }
                     }
@@ -632,7 +632,11 @@ impl Canvas {
         }
         let same = if fresh {
             // A blank click is not a store or a history entry.
-            if visible.iter().all(|&v| v == 0) && planes.iter().all(|p| p.chunks_exact(4).all(|q| q[..3] == [0, 0, 0]))
+            if visible.iter().all(|&v| v == 0)
+                && planes.iter().all(|p| {
+                    let (pixels, remainder) = p.as_chunks::<4>();
+                    remainder.is_empty() && pixels.iter().all(|&[r, g, b, _]| [r, g, b] == [0; 3])
+                })
             {
                 return Ok(false);
             }
@@ -796,14 +800,34 @@ mod tests {
     fn planes(n: usize, amount: u16) -> Vec<Vec<u8>> {
         let mut p = vec![vec![0; n * 4]; 7];
         for v in &mut p {
-            for q in v.chunks_exact_mut(4) {
-                q[3] = 255;
+            for [_, _, _, a] in v.as_chunks_mut::<4>().0 {
+                *a = 255;
             }
         }
-        for q in p[0].chunks_exact_mut(4) {
-            q[..2].copy_from_slice(&amount.to_le_bytes());
+        for [lo, hi, _, _] in p[0].as_chunks_mut::<4>().0 {
+            let [l, h] = amount.to_le_bytes();
+            *lo = l;
+            *hi = h;
         }
         p
+    }
+    #[test]
+    fn oil_material_codec_checks_every_channel_and_pixel() {
+        for channel in 0..10 {
+            let mut p = planes(2, 0);
+            let offset = channel * 2;
+            p[offset / 3][4 + offset % 3] = 255;
+            p[(offset + 1) / 3][4 + (offset + 1) % 3] = 255;
+            assert!(valid_oil_material_planes(&p, 2));
+            assert!(visible_matches_empty(&[0, 0, 0, 0, 1, 0, 0, 1], &p));
+            assert!(!visible_matches_empty(&[1, 0, 0, 1, 0, 0, 0, 0], &p));
+        }
+        let p = planes(2, 0);
+        assert!(!valid_oil_material_planes(&p, 1));
+        assert!(!valid_oil_material_planes(&p[..6], 2));
+        assert!(valid_visible(&[1, 2, 3, 3, 0, 0, 0, 0], 2));
+        assert!(!valid_visible(&[1, 2, 4, 3, 0, 0, 0, 0], 2));
+        assert!(!valid_visible(&[1, 2, 3], 1));
     }
     fn snapshot(c: &Canvas, g: &Gpu, id: LayerId) -> (Vec<u8>, Option<Vec<Vec<u8>>>) {
         (
@@ -820,7 +844,7 @@ mod tests {
         c.render(&gpu, &mut doc, None);
         let rect = IRect::new(2, 1, 5, 3);
         let n = rect.area() as usize;
-        let vis = vec![20, 15, 10, 40].repeat(n);
+        let vis = [20, 15, 10, 40].repeat(n);
         let p = planes(n, 300);
         let blank = snapshot(&c, &gpu, id);
         let steps = c.steps_made();
@@ -896,11 +920,11 @@ mod tests {
             let mut data = planes(n, 280);
             // Nonempty exact quantities in several raw roles; even the
             // reserved byte in the last plane must stay canonical.
-            for q in data[2].chunks_exact_mut(4) {
-                q[0] = 5;
+            for [r, _, _, _] in data[2].as_chunks_mut::<4>().0 {
+                *r = 5;
             }
-            for q in data[6].chunks_exact_mut(4) {
-                q[0] = 7;
+            for [r, _, _, _] in data[6].as_chunks_mut::<4>().0 {
+                *r = 7;
             }
             assert!(valid_oil_material_planes(&data, n));
             let vis = [24, 15, 10, 40].repeat(n);
@@ -984,8 +1008,7 @@ mod tests {
         let mut c = Canvas::new(&gpu, &doc).unwrap();
         let ids = (1..=7).map(|n| LayerId(PLANE_IDS + n)).collect::<Vec<_>>();
         let data = planes(12, 1000);
-        let mut h = HistoryKept::default();
-        h.next_plane = 7;
+        let mut h = HistoryKept { next_plane: 7, ..Default::default() };
         h.stores.push((id, Store { kind: STORE_OIL_MATERIAL, planes: ids.clone(), material: None }));
         h.layers.extend(ids.iter().zip(&data).enumerate().map(|(i, (id, p))| (*id, i as u64 + 1, Pixels::pack(p))));
         let mut bad = h.clone();

@@ -226,7 +226,7 @@ impl Profile {
         let mut outgoing = [0u32; MAX_CELLS];
         let mut incoming = [0u32; MAX_CELLS];
         faces.clear();
-        let top = self.cells[0];
+        let top = *self.cells.first().ok_or(Error::Custody)?;
         // Surface only: floor(E/Q * old solvent loading). No sink at
         // the backing and no loss of freshly arrived solvent this pulse.
         let emitted = top.solvent * u32::from(rates.surface) / (u32::from(top.weight) * u32::from(ONE));
@@ -234,27 +234,27 @@ impl Profile {
         outgoing[0] += emitted;
         let mut receipt = Receipt { emitted, ..Default::default() };
         for (i, pair) in self.cells.windows(2).enumerate() {
-            let [a, b] = [pair[0], pair[1]];
+            let [a, b] = *pair else { return Err(Error::Custody) };
             let wa = i64::from(a.weight);
             let wb = i64::from(b.weight);
             // Exact gradient in solvent loading per fixed dry-reference
             // unit over the center separation (wa+wb)/2. Match the
             // slower adjacent mobility by construction.
-            let m = mobility[i].min(mobility[i + 1]);
+            let m = (*mobility.get(i).ok_or(Error::Custody)?).min(*mobility.get(i + 1).ok_or(Error::Custody)?);
             let difference = i64::from(a.solvent) * wb - i64::from(b.solvent) * wa;
             let amount = 2 * difference * i64::from(m) / (i64::from(ONE) * wa * wb * (wa + wb));
             let signed = amount as i32; // admitted bounds <= 256
-            delta[i] -= signed;
-            delta[i + 1] += signed;
+            *delta.get_mut(i).ok_or(Error::Custody)? -= signed;
+            *delta.get_mut(i + 1).ok_or(Error::Custody)? += signed;
             if signed >= 0 {
                 let q = signed as u32;
-                outgoing[i] += q;
-                incoming[i + 1] += q;
+                *outgoing.get_mut(i).ok_or(Error::Custody)? += q;
+                *incoming.get_mut(i + 1).ok_or(Error::Custody)? += q;
                 receipt.toward_backing += q;
             } else {
                 let q = signed.unsigned_abs();
-                outgoing[i + 1] += q;
-                incoming[i] += q;
+                *outgoing.get_mut(i + 1).ok_or(Error::Custody)? += q;
+                *incoming.get_mut(i).ok_or(Error::Custody)? += q;
                 receipt.toward_surface += q;
             }
             receipt.moving_faces += (signed != 0) as u16;
@@ -262,10 +262,13 @@ impl Profile {
         }
         for (i, c) in self.cells.iter_mut().enumerate() {
             let capacity = u32::from(c.weight) * u32::from(ONE);
-            if outgoing[i] > c.solvent || incoming[i] > capacity - c.solvent {
+            if *outgoing.get(i).ok_or(Error::Custody)? > c.solvent
+                || *incoming.get(i).ok_or(Error::Custody)? > capacity - c.solvent
+            {
                 return Err(Error::Custody);
             }
-            c.solvent = u32::try_from(i64::from(c.solvent) + i64::from(delta[i])).map_err(|_| Error::Custody)?;
+            c.solvent = u32::try_from(i64::from(c.solvent) + i64::from(*delta.get(i).ok_or(Error::Custody)?))
+                .map_err(|_| Error::Custody)?;
             validate_cell(*c)?;
         }
         self.emitted = self.emitted.checked_add(emitted).ok_or(Error::Custody)?;

@@ -16,7 +16,7 @@ struct Hits {
 }
 pub(super) struct HygroelasticPanel {
     draft: Input,
-    evaluated: Comparison,
+    evaluated: Option<Comparison>,
     notice: Option<Error>,
     #[cfg(test)]
     hits: Hits,
@@ -24,10 +24,12 @@ pub(super) struct HygroelasticPanel {
 impl Default for HygroelasticPanel {
     fn default() -> Self {
         let draft = Input::default();
+        let evaluated = lab::compare(draft);
+        let notice = evaluated.as_ref().err().copied();
         Self {
             draft,
-            evaluated: lab::compare(draft).expect("bounded hygroelastic example"), // i18n: literal — invariant.
-            notice: None,
+            evaluated: evaluated.ok(),
+            notice,
             #[cfg(test)]
             hits: Hits::default(),
         }
@@ -36,35 +38,34 @@ impl Default for HygroelasticPanel {
 impl HygroelasticPanel {
     #[cfg(test)]
     pub(super) fn evidence(&self) -> Comparison {
-        self.evaluated
+        self.evaluated.expect("admitted test comparison") // i18n: literal — test diagnostic.
     }
     fn evaluate(&mut self) {
         match lab::compare(self.draft) {
             Ok(c) => {
-                self.evaluated = c;
+                self.evaluated = Some(c);
                 self.notice = None;
             }
             Err(e) => self.notice = Some(e),
         }
     }
-    fn receipt(&self) -> String {
-        let c = self.evaluated;
+    fn receipt(&self) -> Option<String> {
+        let c = self.evaluated?;
         let i = c.input;
         let mut out = String::new();
-        writeln!(&mut out, "menrva_virtual_hygroelastic_normal_trial_v1").unwrap();
-        writeln!(&mut out, "scope\tflat_aligned_normal_plane_stress_no_buckling_or_transport").unwrap();
-        writeln!(&mut out, "modulus_xy_q1024\t{}\t{}", i.modulus[0], i.modulus[1]).unwrap();
+        writeln!(&mut out, "menrva_virtual_hygroelastic_normal_trial_v1").ok()?;
+        writeln!(&mut out, "scope\tflat_aligned_normal_plane_stress_no_buckling_or_transport").ok()?;
+        writeln!(&mut out, "modulus_xy_q1024\t{}\t{}", i.modulus[0], i.modulus[1]).ok()?;
         writeln!(&mut out, "swelling_xy_q1024_per_unit_wet_mass_fraction\t{}\t{}", i.swelling[0], i.swelling[1])
-            .unwrap();
-        writeln!(&mut out, "poisson_xy_q1024\t{}", i.poisson_xy).unwrap();
-        writeln!(&mut out, "wet_mass_moisture_before_after_bp10000\t{}\t{}", i.moisture[0], i.moisture[1]).unwrap();
-        writeln!(&mut out, "delta_wet_mass_moisture_bp10000\t{}", c.delta_moisture_bp).unwrap();
-        writeln!(&mut out, "reciprocal_poisson_yx\t{}", c.poisson_yx).unwrap();
-        writeln!(&mut out, "normal_determinant_margin\t{}", c.normal_determinant_margin).unwrap();
-        writeln!(&mut out, "preferred_strain_xy\t{}\t{}", c.preferred[0], c.preferred[1]).unwrap();
-        writeln!(&mut out,"restraint\ttotal_x\ttotal_y\telastic_x\telastic_y\tstress_x_normalized\tstress_y_normalized\tenergy_density_normalized").unwrap();
-        for (j, r) in c.rows.into_iter().enumerate() {
-            let name = ["free", "x_fixed", "y_fixed", "both_fixed"][j];
+            .ok()?;
+        writeln!(&mut out, "poisson_xy_q1024\t{}", i.poisson_xy).ok()?;
+        writeln!(&mut out, "wet_mass_moisture_before_after_bp10000\t{}\t{}", i.moisture[0], i.moisture[1]).ok()?;
+        writeln!(&mut out, "delta_wet_mass_moisture_bp10000\t{}", c.delta_moisture_bp).ok()?;
+        writeln!(&mut out, "reciprocal_poisson_yx\t{}", c.poisson_yx).ok()?;
+        writeln!(&mut out, "normal_determinant_margin\t{}", c.normal_determinant_margin).ok()?;
+        writeln!(&mut out, "preferred_strain_xy\t{}\t{}", c.preferred[0], c.preferred[1]).ok()?;
+        writeln!(&mut out,"restraint\ttotal_x\ttotal_y\telastic_x\telastic_y\tstress_x_normalized\tstress_y_normalized\tenergy_density_normalized").ok()?;
+        for (name, r) in ["free", "x_fixed", "y_fixed", "both_fixed"].into_iter().zip(c.rows) {
             writeln!(
                 &mut out,
                 "{name}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
@@ -76,9 +77,9 @@ impl HygroelasticPanel {
                 r.stress[1],
                 r.energy_density
             )
-            .unwrap();
+            .ok()?;
         }
-        out
+        Some(out)
     }
     pub(super) fn show(&mut self, ui: &mut Ui) {
         ui.strong(tr("Anisotropic moisture strain · four flat restraints"));
@@ -87,27 +88,28 @@ impl HygroelasticPanel {
         ui.separator();
         ui.strong(tr("Declared local virtual coefficients (draft)"));
         ui.horizontal_wrapped(|ui| {
-            for (j, label) in
-                [tr("X modulus (per 1024 reference)"), tr("Y modulus (per 1024 reference)")].into_iter().enumerate()
+            for ((_j, label), value) in (0..)
+                .zip([tr("X modulus (per 1024 reference)"), tr("Y modulus (per 1024 reference)")])
+                .zip(&mut self.draft.modulus)
             {
                 ui.label(label);
-                let _value = ui.add(egui::DragValue::new(&mut self.draft.modulus[j]).range(0..=lab::MAX_MODULUS));
+                let _value = ui.add(egui::DragValue::new(value).range(0..=lab::MAX_MODULUS));
                 #[cfg(test)]
                 {
-                    self.hits.fields[j] = Some(_value.id);
+                    self.hits.fields[_j] = Some(_value.id);
                 }
             }
         });
         ui.horizontal_wrapped(|ui| {
-            for (j, label) in [tr("X expansion coefficient (per 1024)"), tr("Y expansion coefficient (per 1024)")]
-                .into_iter()
-                .enumerate()
+            for ((_j, label), value) in (0..)
+                .zip([tr("X expansion coefficient (per 1024)"), tr("Y expansion coefficient (per 1024)")])
+                .zip(&mut self.draft.swelling)
             {
                 ui.label(label);
-                let _value = ui.add(egui::DragValue::new(&mut self.draft.swelling[j]).range(0..=lab::Q));
+                let _value = ui.add(egui::DragValue::new(value).range(0..=lab::Q));
                 #[cfg(test)]
                 {
-                    self.hits.fields[2 + j] = Some(_value.id);
+                    self.hits.fields[2 + _j] = Some(_value.id);
                 }
             }
         });
@@ -121,18 +123,18 @@ impl HygroelasticPanel {
         });
         ui.small(tr("XY is the Y-direction elastic contraction per X extension in X-only tension. YX is derived by reciprocal elastic compliance, not independently fitted. This worksheet excludes shear, off-axis loading and negative authored Poisson ratios."));
         ui.horizontal_wrapped(|ui| {
-            for (j, label) in [
-                tr("Initial wet-mass water fraction (basis points)"),
-                tr("Final wet-mass water fraction (basis points)"),
-            ]
-            .into_iter()
-            .enumerate()
+            for ((_j, label), value) in (0..)
+                .zip([
+                    tr("Initial wet-mass water fraction (basis points)"),
+                    tr("Final wet-mass water fraction (basis points)"),
+                ])
+                .zip(&mut self.draft.moisture)
             {
                 ui.label(label);
-                let _value = ui.add(egui::DragValue::new(&mut self.draft.moisture[j]).range(0..=lab::MAX_MOISTURE));
+                let _value = ui.add(egui::DragValue::new(value).range(0..=lab::MAX_MOISTURE));
                 #[cfg(test)]
                 {
-                    self.hits.fields[5 + j] = Some(_value.id);
+                    self.hits.fields[5 + _j] = Some(_value.id);
                 }
             }
         });
@@ -170,13 +172,13 @@ impl HygroelasticPanel {
                 format!("{}: {why}", tr("Evaluated restraint comparison unchanged")),
             );
         }
-        if self.draft != self.evaluated.input {
+        let Some(c) = self.evaluated else { return };
+        if self.draft != c.input {
             ui.small(tr("Draft changed; the diagrams and Copy retain the last admitted coefficients and moisture endpoints until Evaluate succeeds."));
         }
         ui.small(tr("All source values must meet the domain gates, even at zero moisture change. Reciprocal normal determinant margin must be at least 1/16. Preferred, total and elastic normal strains are limited to five percent across all four trials, including the Poisson-coupled free axis."));
         ui.separator();
         ui.strong(tr("Evaluated virtual conditions (frozen)"));
-        let c = self.evaluated;
         let i = c.input;
         ui.monospace(format!("{} {}/1024 · {} {}/1024", tr("X modulus"), i.modulus[0], tr("Y modulus"), i.modulus[1]));
         ui.monospace(format!(
@@ -204,16 +206,15 @@ impl HygroelasticPanel {
         ));
         pair(ui, tr("Preferred free strain (X, Y)"), c.preferred);
         ui.small(tr("Total strain is geometry; elastic strain is the offset from the preferred strain. Each diagram shows an equal unit-reference square with signed total strains magnified ×4, not real paper dimensions. X is horizontal, Y vertical. Normalized stress and energy use a virtual reference modulus, no actual units or strength."));
-        for (j, name) in [
+        for (name, r) in [
             tr("Both axes free"),
             tr("X length fixed; Y stress-free"),
             tr("Y length fixed; X stress-free"),
             tr("Both lengths fixed"),
         ]
         .into_iter()
-        .enumerate()
+        .zip(c.rows)
         {
-            let r = c.rows[j];
             ui.separator();
             ui.strong(name);
             diagram(ui, r);
@@ -232,8 +233,10 @@ impl HygroelasticPanel {
         {
             self.hits.copy = Some(copy.rect);
         }
-        if copy.clicked() {
-            ui.ctx().copy_text(self.receipt());
+        if copy.clicked()
+            && let Some(receipt) = self.receipt()
+        {
+            ui.ctx().copy_text(receipt);
         }
         ui.small(tr("Positive stress means tension and negative compression. Free axes have zero modeled stress, fixed axes zero total strain. The elastic energy belongs to this homogeneous normal membrane block; it does not account for hidden fibre-level stress, external work history, chemical changes or dissipated energy."));
         ui.hyperlink_to(
@@ -342,7 +345,7 @@ mod tests {
                 .expect("actual hygroelastic clipboard")
         };
         let _ = frame(&mut p, vec![]);
-        let old = p.evaluated;
+        let old = p.evidence();
         let original = copy(&mut p, &mut frame);
         assert!(original.contains("wet_mass_moisture_before_after_bp10000\t500\t700\n"));
         assert!(original.contains("reciprocal_poisson_yx\t0.125\n"));
@@ -355,18 +358,18 @@ mod tests {
         assert_eq!(copy(&mut p, &mut frame), original);
         evaluate(&mut p, &mut frame);
         assert_eq!(p.notice, Some(Error::ReciprocityMargin));
-        assert_eq!(p.evaluated, old);
+        assert_eq!(p.evidence(), old);
         assert_eq!(copy(&mut p, &mut frame), original);
         for (j, v) in [(0, 8 * lab::Q), (1, 4 * lab::Q), (5, 700), (6, 500)] {
             set(&mut p, j, v, &mut frame);
         }
         evaluate(&mut p, &mut frame);
-        assert_eq!(p.evaluated.delta_moisture_bp, -200);
-        assert_eq!(p.evaluated.rows[3].stress, old.rows[3].stress.map(|v| -v));
-        assert_eq!(p.evaluated.rows[3].energy_density, old.rows[3].energy_density);
+        assert_eq!(p.evidence().delta_moisture_bp, -200);
+        assert_eq!(p.evidence().rows[3].stress, old.rows[3].stress.map(|v| -v));
+        assert_eq!(p.evidence().rows[3].energy_density, old.rows[3].energy_density);
         let reversed = copy(&mut p, &mut frame);
         assert!(reversed.contains("delta_wet_mass_moisture_bp10000\t-200\n"));
-        let reversed_state = p.evaluated;
+        let reversed_state = p.evidence();
         for (j, v) in
             [(0, lab::Q), (1, lab::Q), (2, lab::Q / 2), (3, 3 * lab::Q / 4 + 1), (4, lab::Q / 2), (5, 0), (6, 500)]
         {
@@ -374,16 +377,19 @@ mod tests {
         }
         evaluate(&mut p, &mut frame);
         assert_eq!(p.notice, Some(Error::SmallStrain));
-        assert_eq!(p.evaluated, reversed_state);
+        assert_eq!(p.evidence(), reversed_state);
         assert_eq!(copy(&mut p, &mut frame), reversed);
         set(&mut p, 3, 3 * lab::Q / 4, &mut frame);
         evaluate(&mut p, &mut frame);
         assert!(p.notice.is_none());
-        assert!((p.evaluated.rows[1].total_strain[1] - 0.05).abs() < 1e-14);
+        assert!((p.evidence().rows[1].total_strain[1] - 0.05).abs() < 1e-14);
         set(&mut p, 6, 0, &mut frame);
         evaluate(&mut p, &mut frame);
         assert!(
-            p.evaluated.rows.iter().all(|r| r.total_strain == [0.; 2] && r.stress == [0.; 2] && r.energy_density == 0.)
+            p.evidence()
+                .rows
+                .iter()
+                .all(|r| r.total_strain == [0.; 2] && r.stress == [0.; 2] && r.energy_density == 0.)
         );
         assert!(copy(&mut p, &mut frame).contains("both_fixed\t0\t0\t0\t0\t0\t0\t0\n"));
     }

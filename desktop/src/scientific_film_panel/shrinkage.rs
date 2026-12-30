@@ -180,10 +180,10 @@ fn length_diagram(ui: &mut Ui, r: Receipt) {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width().clamp(1., 420.), 42.), Sense::hover());
     let reference = rect.width() * 0.70;
     let painter = ui.painter_at(rect);
-    let y = [rect.top() + 8., rect.top() + 21., rect.top() + 34.];
-    let at = |e: f64, row: usize| {
+    let [film_y, support_y, actual_y] = [rect.top() + 8., rect.top() + 21., rect.top() + 34.];
+    let at = |e: f64, y: f32| {
         let half = reference * (1. + LENGTH_MAGNIFICATION * e as f32) * 0.5;
-        Rect::from_center_size(pos2(rect.center().x, y[row]), vec2(2. * half, 7.))
+        Rect::from_center_size(pos2(rect.center().x, y), vec2(2. * half, 7.))
     };
     // The original, unstrained end markers are common across comparisons
     // and remain visible even when length does not change.
@@ -193,11 +193,11 @@ fn length_diagram(ui: &mut Ui, r: Receipt) {
             Stroke::new(1., ui.visuals().weak_text_color()),
         );
     }
-    painter.rect_filled(at(r.film.material.free_strain, 0), 1., FILM_KEY);
+    painter.rect_filled(at(r.film.material.free_strain, film_y), 1., FILM_KEY);
     if let Some(s) = r.support {
-        painter.rect_filled(at(s.material.free_strain, 1), 1., SUPPORT_KEY);
+        painter.rect_filled(at(s.material.free_strain, support_y), 1., SUPPORT_KEY);
     }
-    painter.rect_filled(at(r.strain, 2), 1., ACTUAL_KEY);
+    painter.rect_filled(at(r.strain, actual_y), 1., ACTUAL_KEY);
     response.on_hover_text(format!(
         "{} {:+.12e}\n{} {}\n{} {:+.12e}", // i18n: literal
         tr("Film preferred strain"),
