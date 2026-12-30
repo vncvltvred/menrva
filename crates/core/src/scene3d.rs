@@ -11605,7 +11605,7 @@ mod tests {
         fn covered_halves<T: Copy + Into<f32>>(pixels: &[T]) -> [bool; 2] {
             assert_eq!(pixels.len(), 128 * 128 * 4);
             let mut hit = [false; 2];
-            for (i, p) in pixels.chunks_exact(4).enumerate() {
+            for (i, p) in pixels.as_chunks::<4>().0.iter().enumerate() {
                 let alpha = p[3].into();
                 assert!(alpha.is_finite());
                 if alpha > 0.0 {
