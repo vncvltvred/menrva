@@ -31,6 +31,20 @@ use studio_shell::settings::{self, Edit, Workspace};
 const HEADER: f32 = 52.0;
 const FOOTER: f32 = 30.0;
 
+/// A successful GPUI item reveal is consumed during prepaint. A shorter
+/// list or a narrower row can clip the same focused choice on a later frame.
+#[derive(Default)]
+struct ChooserViewport {
+    last: Option<(OwnerEpoch, u32, u32)>,
+}
+
+impl ChooserViewport {
+    fn needs_reveal(&mut self, owner: OwnerEpoch, geometry: ControlGeometry, focus_changed: bool) -> bool {
+        let next = (owner, geometry.drawer_width, geometry.drawer_height);
+        self.last.replace(next) != Some(next) || focus_changed
+    }
+}
+
 pub struct Studio {
     nav: Navigation,
     settings: Workspace,
@@ -43,6 +57,7 @@ pub struct Studio {
     owner: OwnerEpoch,
     epoch: NonZeroU64,
     scroll: ScrollHandle,
+    chooser_viewport: ChooserViewport,
     tools: Vec<ToolbarRow>,
     toolbar_admission: Option<menrva_gpui_experiment::studio_toolbar::Admission>,
     header_scroll: focus::DirectListReveal,
@@ -132,6 +147,7 @@ impl Studio {
             owner: OwnerEpoch(NonZeroU64::MIN),
             epoch: NonZeroU64::MIN,
             scroll: ScrollHandle::new(),
+            chooser_viewport: ChooserViewport::default(),
             tools: Vec::new(),
             toolbar_admission: None,
             header_scroll: focus::DirectListReveal::default(),
@@ -1175,11 +1191,6 @@ impl Render for Studio {
             // This modal owns the only key capture and accessibility subtree.
             return dialog;
         }
-        if before != self.focus.focused()
-            && let Scope::Modal(owner) = self.focus.scope()
-        {
-            focus::reveal_workspace_focus(&self.focus, owner, &mut self.nav.chooser, &self.scroll);
-        }
         #[cfg(feature = "native-viewport")]
         self.track_canvas(window, cx);
         let root = match self.focus.scope() {
@@ -1189,6 +1200,9 @@ impl Render for Studio {
             Scope::Modal(_) if self.menu.active.is_some() => self.menu_surface(cx),
             Scope::Modal(owner) => {
                 let (_, full) = self.nav.plan(width, height);
+                if self.chooser_viewport.needs_reveal(owner, full, before != self.focus.focused()) {
+                    focus::reveal_workspace_focus(&self.focus, owner, &mut self.nav.chooser, &self.scroll);
+                }
                 focus::modal_surface(owner, "Workspace chooser".into(), &self.focus)
                     .flex()
                     .items_center()
@@ -5684,6 +5698,30 @@ fn main() -> std::process::ExitCode {
         .detach();
     });
     if failed.get() { std::process::ExitCode::FAILURE } else { std::process::ExitCode::SUCCESS }
+}
+
+#[cfg(test)]
+mod chooser_tests {
+    use super::{ChooserViewport, ControlGeometry, NonZeroU64, OwnerEpoch};
+
+    #[test]
+    fn chooser_reveals_a_retained_choice_once_when_its_drawer_resizes() {
+        let mut viewport = ChooserViewport::default();
+        let owner = OwnerEpoch(NonZeroU64::MIN);
+        let full = ControlGeometry::for_body(1280, 840);
+        let short = ControlGeometry::for_body(1280, 200);
+        let narrow = ControlGeometry::for_body(320, 200);
+        assert!(viewport.needs_reveal(owner, full, true));
+        assert!(!viewport.needs_reveal(owner, full, false));
+        // Compact header alone does not change the chooser's actual bounds.
+        assert!(!viewport.needs_reveal(owner, ControlGeometry::for_body(500, 800), false));
+        assert!(viewport.needs_reveal(owner, short, false));
+        assert!(!viewport.needs_reveal(owner, short, false));
+        assert!(viewport.needs_reveal(owner, narrow, false));
+        assert!(viewport.needs_reveal(owner, narrow, true));
+        assert!(!viewport.needs_reveal(owner, narrow, false));
+        assert!(viewport.needs_reveal(OwnerEpoch(owner.0.saturating_add(1)), narrow, false));
+    }
 }
 
 #[cfg(test)]
