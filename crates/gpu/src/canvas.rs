@@ -310,6 +310,11 @@ pub struct ShareSaid {
     pub unproven: bool,
     pub seen: usize,
     pub newest: (u64, f64),
+    /// Last shown render, with PROCRAFT_FLIGHT_TRACE. Total and first 32 sends in order.
+    /// 0 padding, 16 stroke limit, 17 paced commit, 18 render tail. Otherwise a mask:
+    /// 1 scaled work overflow, 2 relay due, 4 lists full, 8 incoming work in place.
+    #[cfg(feature = "piece-reasons")]
+    pub shown_sends: Option<(usize, [u8; 32])>,
 }
 
 /// The least share of a kind of a stroke's work (`least`: [`IN_PLACE_LEAST`], [`DRY_LEAST`]) a
@@ -5627,6 +5632,8 @@ pub struct Canvas {
     render_laid: (u64, u64),
     render_sent: u64,
     last_render: RenderNote,
+    #[cfg(feature = "piece-reasons")]
+    recording_sends: Option<(usize, [u8; 32])>,
     /// What all renders have laid of strokes' stamps (paint laid in place, the rest): for tests.
     work_laid: (u64, u64),
     /// Whether the canvas paces a stroke's work as on OpenGL (ES), and the rates tests set as the
@@ -6334,6 +6341,8 @@ impl Canvas {
             work_laid: (0, 0),
             render_sent: 0,
             last_render: RenderNote::default(),
+            #[cfg(feature = "piece-reasons")]
+            recording_sends: None,
             as_on_gl: gpu.is_gl(),
             caps_set_rates: false,
             caps_now: false,
@@ -9219,6 +9228,9 @@ impl Canvas {
             seen: self.dry_seen.0.len(),
             newest: self.dry_seen.0.back().copied().unwrap_or_default(),
             most: u64::MAX,
+            // Hidden renders may replace the share but leave last_render in place.
+            #[cfg(feature = "piece-reasons")]
+            shown_sends: self.dry_said.shown_sends,
             ..ShareSaid::default()
         };
         self.dry_said = said;
@@ -11906,8 +11918,21 @@ impl Canvas {
         self.render_to(gpu, doc, Some(target), true);
     }
 
+    #[cfg(feature = "piece-reasons")]
+    fn note_send(&mut self, reason: u8) {
+        let Some((count, codes)) = &mut self.recording_sends else { return };
+        if let Some(slot) = codes.get_mut(*count) {
+            *slot = reason;
+        }
+        *count = count.saturating_add(1);
+    }
+
     fn render_to(&mut self, gpu: &Gpu, doc: &mut Document, target: Option<Target<'_>>, pad_replay: bool) {
         let shown = target.is_some();
+        #[cfg(feature = "piece-reasons")]
+        if shown && crate::sent::flight_enabled() {
+            self.recording_sends = Some((0, [0; 32]));
+        }
         (self.render_laid, self.render_sent) = ((0, 0), 0);
         let pieces = self.pieces_sent;
         // the work held back from a render goes on in renders of its own after it, one after
@@ -11927,6 +11952,10 @@ impl Canvas {
                 left: self.relaying || self.catching_up,
                 tips: self.tip_work,
             };
+            #[cfg(feature = "piece-reasons")]
+            {
+                self.dry_said.shown_sends = self.recording_sends.take();
+            }
         }
     }
 
@@ -12520,6 +12549,8 @@ impl Canvas {
                 self.settle_second(gpu, &mut encoder, &mut uniforms);
                 let uniforms = (&mut uniforms, &mut smudge_uniforms, &mut wet_uniforms);
                 self.send_piece(gpu, &mut encoder, uniforms, &mut lists_in_flight);
+                #[cfg(feature = "piece-reasons")]
+                self.note_send(16);
                 (recorded, ended) = (0, 0);
                 relay_sent_at = std::time::Instant::now();
             }
@@ -12542,11 +12573,18 @@ impl Canvas {
                 // (and once the lists it took come to the most a render takes before sending)
                 let lists = self.rule_lists.taken.saturating_add(self.fragments.rule_taken) >= self.rule_lists_at_once;
                 if recorded > 0 && (recorded.saturating_add(work) > self.work_at_once || due || lists) {
+                    #[cfg(feature = "piece-reasons")]
+                    let reason = u8::from(recorded.saturating_add(work) > self.work_at_once)
+                        | (u8::from(due) << 1)
+                        | (u8::from(lists) << 2)
+                        | (u8::from(in_place) << 3);
                     self.strokes_in_a_piece = self.strokes_in_a_piece.max(ended);
                     // (what a second waited with among it is laid with it)
                     self.settle_second(gpu, &mut encoder, &mut uniforms);
                     let uniforms = (&mut uniforms, &mut smudge_uniforms, &mut wet_uniforms);
                     self.send_piece(gpu, &mut encoder, uniforms, &mut lists_in_flight);
+                    #[cfg(feature = "piece-reasons")]
+                    self.note_send(reason);
                     (recorded, ended) = (0, 0);
                     relay_sent_at = std::time::Instant::now();
                 }
@@ -12573,6 +12611,8 @@ impl Canvas {
                 self.strokes_in_a_piece = self.strokes_in_a_piece.max(ended.saturating_sub(1));
                 let uniforms = (&mut uniforms, &mut smudge_uniforms, &mut wet_uniforms);
                 self.send_piece(gpu, &mut encoder, uniforms, &mut lists_in_flight);
+                #[cfg(feature = "piece-reasons")]
+                self.note_send(17);
                 // (this stroke's end goes in the next piece, and counts there)
                 (recorded, ended) = (0, 1);
             }
@@ -14143,6 +14183,8 @@ impl Canvas {
         let unseen = (in_place_laid > 0 && in_place_rate.is_none()) || (dry_laid > 0 && dry_rate.is_none());
         self.last_ms = (!unseen).then_some(spent_ms);
         self.render_sent = self.render_sent.saturating_add(1);
+        #[cfg(feature = "piece-reasons")]
+        self.note_send(18);
         self.second_shared(waited_before);
         // what is left for the renders after: what comes before the next is what came since
         (self.in_place_held, self.dry_held) = paced_work(&self.ops, full, self.second_share);

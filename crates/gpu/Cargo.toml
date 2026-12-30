@@ -10,6 +10,10 @@ description = "Menrva’s GPU renderer (wgpu): layer pixels, stroke rendering, c
 [lints]
 workspace = true
 
+[features]
+# Include numeric submission reasons in opt-in flight diagnostics.
+piece-reasons = []
+
 [dependencies]
 menrva-engine = { workspace = true }
 wgpu = { workspace = true }

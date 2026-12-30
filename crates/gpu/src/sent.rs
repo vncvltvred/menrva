@@ -544,7 +544,7 @@ pub(crate) struct FlightProbeSpan {
     clear_shape: Option<(usize, usize)>,
 }
 
-fn flight_enabled() -> bool {
+pub(crate) fn flight_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("PROCRAFT_FLIGHT_TRACE").is_some())
 }
