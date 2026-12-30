@@ -667,6 +667,18 @@ fn a_save_made_while_heavy_strokes_are_drawn_on_a_slow_gpu_is_one_whole_moment()
         assert!(counts.iter().any(|c| c[0] > 0 && c[0] < ROWS), "none made mid-way: {counts:?}");
     }
     assert_eq!(p.gpu.errors(), 0);
+    // This drawing only adds paint. A later save can repeat a prefix, never lose one of its strokes.
+    for pair in counts.windows(2) {
+        assert!(pair[0].iter().zip(&pair[1]).all(|(a, b)| a <= b), "a save lost a stroke: {pair:?}");
+    }
+    // A missing stroke in the final reference could otherwise go unnoticed if no save had it yet.
+    assert_eq!(last.len(), LAYERS);
+    for (layer, pixels) in last.iter().enumerate() {
+        for r in 0..ROWS {
+            let painted = of(pixels, r).as_chunks::<4>().0.iter().any(|px| px[3] > 0);
+            assert!(painted, "final layer {layer} is missing stroke {r}");
+        }
+    }
 }
 
 /// What shares laid one after another came to, as work (see `menrva_gpu::WorkHere::stamps`): how
