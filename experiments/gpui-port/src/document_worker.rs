@@ -754,6 +754,8 @@ impl<J: Send + 'static, D: Send + 'static> DocumentWorker<J, D> {
             }
             Command::Deselect(stamp, _)
             | Command::History(stamp, _)
+            | Command::Save(stamp, ..)
+            | Command::SavePackage(stamp, ..)
             | Command::Resume(stamp)
             | Command::Commit(stamp, ..)
             | Command::ModelLayers(stamp, _)
@@ -2375,7 +2377,9 @@ mod document_tests {
 
     #[test]
     fn stop_cannot_discard_and_cancelled_review_keeps_the_exact_session() -> Result<(), String> {
-        let (_scratch, mut worker) = fixture()?;
+        let (_scratch, config) = scratch_config()?;
+        let destination = config.store.capture_new_artwork_destination(None).ok_or("missing destination")?;
+        let mut worker = DocumentWorker::spawn(config, || DirectCoreOnly).map_err(|e| e.to_string())?;
         let token = open(&mut worker)?;
         let old = worker.ticket();
         assert!(matches!(worker.submit(old, Command::Stop), Err((Refusal::Busy, Command::Stop))));
@@ -2390,6 +2394,26 @@ mod document_tests {
         assert_ne!(next, token);
         assert_eq!(worker.ticket().generation(), Some(next));
         assert!(matches!(worker.submit(old, Command::Advance), Err((Refusal::Stale, Command::Advance))));
+        // A fresh ticket cannot revive a picker from the previous input generation.
+        let fresh = worker.ticket();
+        let save_as = Command::Save(stamp, Save::As(Arc::clone(&destination)), HostWork::Settled);
+        assert!(matches!(
+            worker.submit(fresh, save_as),
+            Err((Refusal::Stale, Command::Save(returned, Save::As(held), HostWork::Settled)))
+                if returned == stamp && Arc::ptr_eq(&destination, &held)
+        ));
+        let current = Command::Save(stamp, Save::Current, HostWork::Settled);
+        assert!(matches!(
+            worker.submit(fresh, current),
+            Err((Refusal::Stale, Command::Save(returned, Save::Current, HostWork::Settled))) if returned == stamp
+        ));
+        let cancelled = Command::SavePackage(stamp, None, HostWork::Outstanding);
+        assert!(matches!(
+            worker.submit(fresh, cancelled),
+            Err((Refusal::Stale, Command::SavePackage(returned, None, HostWork::Outstanding))) if returned == stamp
+        ));
+        assert_eq!(worker.ticket(), fresh);
+        assert_eq!(worker.pending(), 0);
         assert!(matches!(call(&mut worker, Command::Snapshot)?, Ok(Event::Snapshot(s)) if s.dirty));
         let stamp = review(&mut worker)?;
         assert!(
