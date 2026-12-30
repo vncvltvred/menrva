@@ -10876,39 +10876,35 @@ impl Canvas {
         };
         let rect = if trace.shows == Some(shows) { rect.intersect(self.full()) } else { self.full() };
         if !rect.is_empty() {
-            {
-                let offset = uniforms.push(&self.background_uniform(doc));
-                let mut pass = render_pass(encoder, "trace background", &trace.view, wgpu::LoadOp::Load);
-                scissor(&mut pass, rect);
-                pass.set_pipeline(&self.pipelines.solid);
-                pass.set_bind_group(0, self.stroke_bind(), &[]);
-                pass.set_bind_group(1, &self.uniform_bind, &[offset]);
-                pass.draw(0..3, 0..1);
-            }
-            let stack =
-                Stack { first: (&trace.texture, &trace.view), second: Second::OnDemand(&self.composite_second, gpu) };
-            let mut current = 0;
+            let background_offset = uniforms.push(&self.background_uniform(doc));
+            let background_bind = self.stroke_bind();
             let faded = LayerUniform {
                 opacity: 1.0 - dim,
                 blend: BlendMode::Normal.id(),
                 tint: Look::PLAIN.tint,
                 ..Default::default()
             };
-            let composite = &self.composite_view;
-            let normal = BlendMode::Normal;
-            self.draw_onto(
-                gpu,
-                encoder,
-                uniforms,
-                &[rect],
-                composite,
-                None,
-                &self.stroke_view,
-                faded,
-                normal,
-                &stack,
-                &mut current,
-            );
+            let faded_offset = uniforms.push(&faded);
+            let blank = &self.stroke_view;
+            let faded_bind = self.quad_masked(gpu, [&self.composite_view, blank, blank, blank], blank, blank);
+            {
+                // Both draws write the same scissor of the trace, and neither
+                // samples it. Keep their original shaders and fixed-function
+                // blend, without storing and reloading the attachment between.
+                let mut pass = render_pass(encoder, "trace background and fade", &trace.view, wgpu::LoadOp::Load);
+                scissor(&mut pass, rect);
+                pass.set_pipeline(&self.pipelines.solid);
+                pass.set_bind_group(0, background_bind, &[]);
+                pass.set_bind_group(1, &self.uniform_bind, &[background_offset]);
+                pass.draw(0..3, 0..1);
+                pass.set_pipeline(&self.pipelines.layer);
+                pass.set_bind_group(0, &faded_bind, &[]);
+                pass.set_bind_group(1, &self.uniform_bind, &[faded_offset]);
+                pass.draw(0..3, 0..1);
+            }
+            let stack =
+                Stack { first: (&trace.texture, &trace.view), second: Second::OnDemand(&self.composite_second, gpu) };
+            let mut current = 0;
             // the layer as it is, if it shows (it and the groups it is in shown, none other alone)
             if let Some(layer) = doc.layer(id).filter(|_| doc.shows(id) && !doc.soloed_out(id)) {
                 match layer.kind {
