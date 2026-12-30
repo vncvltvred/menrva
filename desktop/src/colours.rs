@@ -3474,7 +3474,7 @@ mod tests {
                     time: f64,
                     events: Vec<Event>| {
             let mut ids = Vec::new();
-            let output = ctx.clone().run_ui(
+            let mut output = ctx.clone().run_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 1600.))),
                     time: Some(time),
@@ -3508,13 +3508,21 @@ mod tests {
                     );
                 },
             );
-            (output, ids)
+            // Compare the real painter commands without a screen painter.
+            let uploads = std::mem::take(&mut output.textures_delta.set);
+            let frees = std::mem::take(&mut output.textures_delta.free);
+            assert!(output.textures_delta.is_empty());
+            (output, uploads, frees, ids)
         };
         let mut time = 0.;
         let mut pair = |former: &mut Colours, current: &mut Colours, events: Vec<Event>| {
             time += 1. / 60.;
-            let (a, ids_a) = draw(&former_ctx, former, &former_session, &mut former_look, true, time, events.clone());
-            let (b, ids_b) = draw(&current_ctx, current, &current_session, &mut current_look, false, time, events);
+            let (a, uploads_a, frees_a, ids_a) =
+                draw(&former_ctx, former, &former_session, &mut former_look, true, time, events.clone());
+            let (b, uploads_b, frees_b, ids_b) =
+                draw(&current_ctx, current, &current_session, &mut current_look, false, time, events);
+            assert!(uploads_a == uploads_b, "actual named palette tile texture upload commands");
+            assert_eq!(frees_a, frees_b, "actual named palette tile texture free commands");
             assert_eq!(ids_a, ids_b);
             assert_eq!(
                 a.shapes, b.shapes,
