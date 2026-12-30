@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Run exact workspace-built unit test binaries on separate serial Linux runners.
+"""Run exact workspace-built test binaries on separate serial Linux runners.
 
 Core shards partition the complete libtest inventory (including ignored tests), not a
 historical test list.  Every successful shard publishes an independently checked receipt.
-Cargo still owns compilation, integration targets, doctests and example builds.
+Integration runners independently build and list all targets before assigning whole binaries.
+Cargo still owns compilation, doctests and example builds.
 """
 import argparse
 import hashlib
@@ -17,6 +18,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 CARGO_TEST = ["cargo", "test", "--workspace", "--exclude", "menrva-web-view", "--locked"]
 SHARDS = 4
+INTEGRATION = ("integration-core", "integration-rest")
 # Fixed from historical c254 elapsed-result profiling: 43.17/45.16/44.91/42.14 min
 # estimated on four runners, not a measured prospective CI speedup. New tests hash normally.
 SALT = b"menrva-core-ci-v1:22:"
@@ -69,7 +71,11 @@ def workspace():
 
 def build_units():
     metadata, expected = workspace()
-    result = subprocess.run(CARGO_TEST + ["--lib", "--bins", "--no-run", "--message-format=json"],
+    return build_targets(metadata, expected, ["--lib", "--bins"])
+
+
+def build_targets(metadata, expected, selectors):
+    result = subprocess.run(CARGO_TEST + selectors + ["--no-run", "--message-format=json"],
                             cwd=ROOT, stdout=subprocess.PIPE, text=True)
     events = [json.loads(line) for line in result.stdout.splitlines()]
     for event in events:
@@ -94,16 +100,16 @@ def build_units():
             continue
         target = event["target"]
         key = (event["package_id"], target["name"], target["src_path"])
-        require(key in expected and key not in artifacts, f"unexpected or duplicate unit artifact {key}")
+        require(key in expected and key not in artifacts, f"unexpected or duplicate test artifact {key}")
         package, wanted = expected[key]
         require(target == wanted and event["manifest_path"] == package["manifest_path"],
-                f"unit artifact metadata mismatch {key}")
+                f"test artifact metadata mismatch {key}")
         path = Path(event["executable"])
         require(path.is_absolute() and path.is_file() and os.access(path, os.X_OK)
                 and path.resolve().is_relative_to(target_dir) and str(path) in event["filenames"],
-                f"invalid unit executable {path}")
+                f"invalid test executable {path}")
         artifacts[key] = (package, event, path)
-    require(artifacts.keys() == expected.keys(), "missing workspace unit artifacts")
+    require(artifacts.keys() == expected.keys(), "missing workspace test artifacts")
     # The exact child executable and package working directory are retained. These are the
     # Linux Cargo runtime search locations (including build-script link search and rust std).
     libdir = subprocess.check_output(["rustc", "--print", "target-libdir"], text=True, cwd=ROOT).strip()
@@ -139,6 +145,9 @@ def inventory(artifact, env, ignored=False):
     return sorted(names)
 
 
+STATUS_ROWS = re.compile(r"^test (.+?) \.\.\. (ok|FAILED|ignored(?:, .*)?)$", re.M)
+
+
 def test_statuses(output, selected, ignored, total):
     """Require every selected test exactly once and the complete expected libtest summary."""
     # A failing test may print its child's separate libtest inventory/result in
@@ -146,7 +155,7 @@ def test_statuses(output, selected, ignored, total):
     body = re.split(r"^failures:$|^test result:", output, maxsplit=1, flags=re.M)[0]
     headers = re.findall(r"^running (\d+) tests?$", body, re.M)
     require(headers == [str(len(selected))], f"wrong libtest count: {headers}")
-    statuses = re.findall(r"^test (.+?) \.\.\. (ok|FAILED|ignored(?:, .*)?)$", body, re.M)
+    statuses = STATUS_ROWS.findall(body)
     # Rust libtest lists and selects bare names. Pretty mode decorates executed
     # #[should_panic] tests (including failures), but leaves ignored names bare.
     suffix = " - should panic"
@@ -176,6 +185,12 @@ def test_statuses(output, selected, ignored, total):
 
 def run_unit(artifact, env, names, ignored, selected, exact):
     require(set(ignored) <= set(names), "foreign ignored name")
+    output, code = run_harness(artifact, env, selected, exact)
+    statuses = test_statuses(output, selected, set(selected) & set(ignored), len(names))
+    return statuses, code
+
+
+def run_harness(artifact, env, selected, exact):
     filters = ["--exact", *selected] if exact else []
     process = unit_process(artifact, env, ["--test-threads=1", "--color", "never", "--format", "pretty", *filters])
     print(f"Running {artifact[0]['name']}:{artifact[1]['target']['name']} ({len(selected)} cases)", flush=True)
@@ -183,14 +198,12 @@ def run_unit(artifact, env, names, ignored, selected, exact):
     for line in process.stdout:
         print(line, end="", flush=True)
         output.append(line)
-    code = process.wait()
-    statuses = test_statuses("".join(output), selected, set(selected) & set(ignored), len(names))
-    return statuses, code
+    return "".join(output), process.wait()
 
 
 def require_success(statuses, code):
     require(code == 0 and all(s in ("ok", "ignored") for s in statuses.values()),
-            f"unit test failure (exit {code})")
+            f"test failure (exit {code})")
 
 
 def run_identity():
@@ -269,6 +282,139 @@ def other_units():
         json.dump(dict(lane="other", **run_identity(), **listing), stream, sort_keys=True)
 
 
+def integration_targets(metadata):
+    expected = {}
+    for package in metadata["packages"]:
+        if package["id"] not in metadata["workspace_members"] or package["name"] == "menrva-web-view":
+            continue
+        for target in package["targets"]:
+            if "test" not in target["kind"]:
+                continue
+            key = (package["id"], target["name"], target["src_path"])
+            require(target["kind"] == ["test"] and target["test"] and not target["doctest"] and key not in expected,
+                    f"invalid integration target {key}")
+            expected[key] = package, target
+    require(expected, "no integration targets")
+    return expected
+
+
+def integration_id(package, target):
+    # Use checkout-relative paths across jobs. Package IDs and absolute paths
+    # must already agree locally between Cargo metadata and compiler artifacts.
+    return f"{package['name']}:{target['name']}", dict(
+        package=package["name"], version=package["version"],
+        manifest=Path(package["manifest_path"]).relative_to(ROOT).as_posix(),
+        source=Path(target["src_path"]).relative_to(ROOT).as_posix(), target=target["name"])
+
+
+def integration_lane(spec):
+    # Historical 25 core targets ~35 min, 18 engine/GPU targets ~33 min.
+    # Newly discovered targets follow their package, with no per-test filters.
+    return "integration-core" if spec["package"] == "menrva-core" else "integration-rest"
+
+
+def executable_stamp(path):
+    info = path.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def integration_shard(lane, receipt):
+    require(lane in INTEGRATION, "invalid integration lane")
+    record = dict(lane=lane, **run_identity(), complete=False, listing={}, executed={}, errors=[])
+    try:
+        metadata, _ = workspace()
+        expected = integration_targets(metadata)
+        artifacts, env = build_targets(metadata, expected, ["--no-fail-fast", "--test", "*"])
+        require(len({a[2].resolve() for a in artifacts}) == len(expected), "duplicate integration executable")
+        for artifact in artifacts:
+            package, event, binary = artifact
+            key, spec = integration_id(package, event["target"])
+            require(key not in record["listing"], f"ambiguous integration identity {key}")
+            listing = dict(spec=spec, features=sorted(event["features"]), profile=event["profile"], binary=binary.name)
+            record["listing"][key] = listing
+            try:
+                stamp = executable_stamp(binary)
+                names = inventory(artifact, env)
+                ignored = inventory(artifact, env, ignored=True)
+                require(names and set(ignored) <= set(names), f"invalid integration inventory {key}")
+                require(stamp == executable_stamp(binary), f"executable changed while listing {key}")
+                listing.update(inventory=names, ignored=ignored)
+                if integration_lane(spec) != lane:
+                    continue
+                # Record the exact local executable. Separate native builds may
+                # have different bytes. Compare the logical Cargo identities below.
+                with binary.open("rb") as stream:
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                result = dict(binary=binary.name, sha256=digest)
+                record["executed"][key] = result
+                output, code = run_harness(artifact, env, names, exact=False)
+                result["exit_code"] = code
+                try:
+                    result["statuses"] = test_statuses(output, names, set(ignored), len(names))
+                except GateError:
+                    # On abort retain completed outer rows as diagnostics only.
+                    prefix = re.split(r"^failures:$|^test result:", output, maxsplit=1, flags=re.M)[0]
+                    result["partial_rows"] = STATUS_ROWS.findall(prefix)
+                    raise
+                require(stamp == executable_stamp(binary), f"executable changed while running {key}")
+                require_success(result["statuses"], code)
+            except (GateError, OSError, ValueError, subprocess.SubprocessError) as exc:
+                # Preserve full red statuses or an incomplete record on abort.
+                # As with --no-fail-fast, the remaining targets must still run.
+                record["errors"].append(key)
+                print(f"{key}: {exc}", file=sys.stderr, flush=True)
+        require(record["executed"] and not record["errors"], f"integration failures: {record['errors']}")
+        record["complete"] = True
+    finally:
+        write_receipt(receipt, record)
+
+
+def verify_integrations(directory):
+    # Do not trust agreement on an accidentally truncated set of targets.
+    metadata, _ = workspace()
+    targets = integration_targets(metadata)
+    specs = dict(integration_id(*item) for item in targets.values())
+    require(len(specs) == len(targets), "ambiguous integration targets")
+    require({p.name for p in directory.glob("integration-*.json")} == {f"{lane}.json" for lane in INTEGRATION},
+            "missing or extra integration receipt")
+    identity = run_identity()
+    first = None
+    seen = set()
+    for lane in INTEGRATION:
+        record = read_receipt(directory / f"{lane}.json")
+        require(record["lane"] == lane and all(record[k] == v for k, v in identity.items())
+                and record["complete"] is True and record["errors"] == [], f"incomplete or stale {lane}")
+        listing = record["listing"]
+        require(isinstance(listing, dict) and set(listing) == set(specs), "integration target mismatch")
+        if first is None:
+            first = listing
+        require(first == listing, "integration builds or inventories disagree")
+        assigned = {key for key, spec in specs.items() if integration_lane(spec) == lane}
+        executed = record["executed"]
+        require(assigned and isinstance(executed, dict) and set(executed) == assigned and not seen & assigned,
+                f"incomplete or duplicate assignment in {lane}")
+        for key in assigned:
+            item, result = listing[key], executed[key]
+            names, ignored = item["inventory"], item["ignored"]
+            require(item["spec"] == specs[key] and item["profile"]["test"] is True
+                    and item["features"] == sorted(set(item["features"]))
+                    and names and names == sorted(set(names)) and ignored == sorted(set(ignored))
+                    and set(ignored) <= set(names), f"wrong target or inventory for {key}")
+            require(set(result) == {"binary", "sha256", "exit_code", "statuses"}
+                    and item["binary"] and result["binary"] == item["binary"]
+                    and re.fullmatch("[0-9a-f]{64}", result["sha256"])
+                    and type(result["exit_code"]) is int and result["exit_code"] == 0
+                    and result["statuses"] == {n: "ignored" if n in ignored else "ok" for n in names},
+                    f"wrong artifact or failed integration result for {key}")
+        seen.update(assigned)
+    require(seen == set(specs), "integration target coverage gap")
+    # Only the revalidated pair may supply the original aggregate lane marker.
+    path = directory / "lane-integration.json"
+    require(not path.exists(), "unexpected pre-existing integration marker")
+    complete_lane("integration", path)
+    print(f"Verified all {len(seen)} integration targets exactly once.")
+
+
 def complete_lane(lane, receipt):
     record = dict(lane=lane, **run_identity())
     if lane == "other":
@@ -327,12 +473,16 @@ def main():
     core.add_argument("receipt", type=Path)
     sub.add_parser("other-units")
     complete = sub.add_parser("complete-lane")
-    complete.add_argument("lane", choices=("other", "integration"))
+    complete.add_argument("lane", choices=("other",))
     complete.add_argument("receipt", type=Path)
+    integration = sub.add_parser("integration")
+    integration.add_argument("lane", choices=INTEGRATION)
+    integration.add_argument("receipt", type=Path)
     verify = sub.add_parser("verify")
     verify.add_argument("directory", type=Path)
     args = parser.parse_args()
     if args.mode == "verify":
+        verify_integrations(args.directory)
         verify_receipts(args.directory)
     elif args.mode == "complete-lane":
         complete_lane(args.lane, args.receipt)
@@ -342,6 +492,8 @@ def main():
                 os.environ.get("RUST_TEST_THREADS") == "1", "expected serial software Vulkan runner")
         if args.mode == "core":
             core_shard(args.index, args.receipt)
+        elif args.mode == "integration":
+            integration_shard(args.lane, args.receipt)
         else:
             other_units()
 

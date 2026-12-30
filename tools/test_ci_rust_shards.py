@@ -170,6 +170,75 @@ fn ignored_expected() { panic!("wrong text"); }
             self.assertEqual(json.loads(receipt.read_text()), expected)
             self.assertEqual(json.loads(other_inventory_path().read_text()), expected)
 
+    def test_integration_requires_each_target_and_its_actual_statuses(self):
+        import ci_rust_shards as gate
+
+        packages = []
+        for name in ("menrva-core", "menrva-gpu", "menrva-web-view"):
+            base = gate.ROOT / name
+            target = dict(kind=["test"], name="same_name", src_path=str(base / "tests/same_name.rs"),
+                          test=True, doctest=False)
+            packages.append(dict(name=name, id=name, version="1", manifest_path=str(base / "Cargo.toml"), targets=[target]))
+        metadata = dict(packages=packages, workspace_members=[p["id"] for p in packages])
+        listing = {}
+        for package in packages[:2]:
+            key, spec = gate.integration_id(package, package["targets"][0])
+            listing[key] = dict(spec=spec, features=["enabled"], profile=dict(test=True), binary="test-" + package["name"],
+                                inventory=["case", "slow"], ignored=["slow"])
+        records = {}
+        for lane, key in zip(("integration-core", "integration-rest"), listing):
+            result = dict(binary=listing[key]["binary"], sha256="a" * 64, exit_code=0, statuses=dict(case="ok", slow="ignored"))
+            records[lane] = dict(lane=lane, complete=True, errors=[], commit="source", run_id="run",
+                                 listing=copy.deepcopy(listing), executed={key: result})
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, GITHUB_SHA="source", GITHUB_RUN_ID="run"), \
+                patch.object(gate, "workspace", return_value=(metadata, {})):
+            directory = Path(temporary)
+
+            def write(items):
+                for lane, record in items.items():
+                    (directory / f"{lane}.json").write_text(json.dumps(record))
+
+            marker = directory / "lane-integration.json"
+            for mutation in ("target", "duplicate", "missing", "case", "failed", "ignored", "features", "artifact",
+                             "exit", "stale", "incomplete", "all-omit"):
+                changed = copy.deepcopy(records)
+                core, rest = changed.values()
+                key = next(iter(core["executed"]))
+                result = core["executed"][key]
+                if mutation == "target":
+                    del rest["listing"][key]
+                elif mutation == "duplicate":
+                    rest["executed"][key] = result
+                elif mutation == "missing":
+                    del core["executed"][key]
+                elif mutation == "case":
+                    del result["statuses"]["case"]
+                elif mutation == "failed":
+                    result["statuses"]["case"] = "FAILED"
+                elif mutation == "ignored":
+                    result["statuses"]["slow"] = "ok"
+                elif mutation == "features":
+                    rest["listing"][key]["features"] = []
+                elif mutation == "artifact":
+                    result["binary"] = "wrong-test"
+                elif mutation == "exit":
+                    result["exit_code"] = 101
+                elif mutation == "stale":
+                    core["run_id"] = "old"
+                elif mutation == "incomplete":
+                    rest["complete"] = False
+                else:
+                    for record in changed.values():
+                        del record["listing"][key]
+                        record["executed"].pop(key, None)
+                write(changed)
+                with self.subTest(mutation=mutation), self.assertRaises(GateError):
+                    gate.verify_integrations(directory)
+                self.assertFalse(marker.exists())
+            write(records)
+            gate.verify_integrations(directory)
+            self.assertEqual(json.loads(marker.read_text()), dict(lane="integration", commit="source", run_id="run"))
+
     def test_receipts_require_same_inventory_identity_and_exact_assignment(self):
         names = sorted(f"module::case_{i}" for i in range(40))
         ignored = names[::7]

@@ -102,7 +102,8 @@ jobs:
           CORE_2_SHA: ${{ needs.rust-tests.outputs.core-2 }}
           CORE_3_SHA: ${{ needs.rust-tests.outputs.core-3 }}
           OTHER_SHA: ${{ needs.rust-tests.outputs.other }}
-          INTEGRATION_SHA: ${{ needs.rust-tests.outputs.integration }}
+          INTEGRATION_CORE_SHA: ${{ needs.rust-tests.outputs.integration-core }}
+          INTEGRATION_REST_SHA: ${{ needs.rust-tests.outputs.integration-rest }}
         run: |
           set -euo pipefail
           test "$PORTABLE_RESULT" = success
@@ -121,7 +122,8 @@ jobs:
             test "$CORE_2_SHA" = "$GITHUB_SHA"
             test "$CORE_3_SHA" = "$GITHUB_SHA"
             test "$OTHER_SHA" = "$GITHUB_SHA"
-            test "$INTEGRATION_SHA" = "$GITHUB_SHA"
+            test "$INTEGRATION_CORE_SHA" = "$GITHUB_SHA"
+            test "$INTEGRATION_REST_SHA" = "$GITHUB_SHA"
           fi
       - uses: actions/checkout@v4
         if: ${{ !github.event.repository.private }}
@@ -131,6 +133,11 @@ jobs:
           pattern: menrva-rust-receipt-*
           path: ${{ runner.temp }}/menrva-core-receipts
           merge-multiple: true
+      # Independently reconstruct the integration target set from this checkout. No compilation.
+      - uses: dtolnay/rust-toolchain@master
+        if: ${{ !github.event.repository.private }}
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
       - name: Require exact core coverage and all other test lanes
         if: ${{ !github.event.repository.private }}
         run: python3 -B tools/ci_rust_shards.py verify "${{ runner.temp }}/menrva-core-receipts"
@@ -157,7 +164,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [core-0, core-1, core-2, core-3, other, integration]
+        shard: [core-0, core-1, core-2, core-3, other, integration-core, integration-rest]
     # Only the matching matrix child emits each output, and only if both the
     # actual work and receipt upload succeeded and the final job is successful.
     # Empty outputs from nonmatching children do not overwrite these values.
@@ -167,7 +174,8 @@ jobs:
       core-2: ${{ matrix.shard == 'core-2' && job.status == 'success' && steps.core_cases.outcome == 'success' && steps.core_receipt.outcome == 'success' && github.sha || '' }}
       core-3: ${{ matrix.shard == 'core-3' && job.status == 'success' && steps.core_cases.outcome == 'success' && steps.core_receipt.outcome == 'success' && github.sha || '' }}
       other: ${{ matrix.shard == 'other' && job.status == 'success' && steps.complete_noncore.outcome == 'success' && steps.noncore_receipt.outcome == 'success' && github.sha || '' }}
-      integration: ${{ matrix.shard == 'integration' && job.status == 'success' && steps.complete_noncore.outcome == 'success' && steps.noncore_receipt.outcome == 'success' && github.sha || '' }}
+      integration-core: ${{ matrix.shard == 'integration-core' && job.status == 'success' && steps.integration_tests.outcome == 'success' && steps.integration_receipt.outcome == 'success' && github.sha || '' }}
+      integration-rest: ${{ matrix.shard == 'integration-rest' && job.status == 'success' && steps.integration_tests.outcome == 'success' && steps.integration_receipt.outcome == 'success' && github.sha || '' }}
     env:
       WGPU_BACKEND: vulkan
       PROCRAFT_REQUIRE_SOFTWARE_VULKAN: "1"
@@ -242,19 +250,33 @@ jobs:
         id: workspace_examples
         if: ${{ matrix.shard == 'other' && (success() || (failure() && (steps.focused_core.outcome == 'failure' || steps.other_units.outcome == 'failure' || steps.doc_tests.outcome == 'failure'))) }}
         run: cargo build --workspace --exclude menrva-web-view --locked --profile test --examples
+      # Both runners build and list the entire locked integration graph. Each
+      # executes only its own whole targets, with serial libtest and no fail-fast.
       - name: Workspace integration tests
         id: integration_tests
-        if: matrix.shard == 'integration'
-        run: cargo test --workspace --exclude menrva-web-view --locked --no-fail-fast --test '*'
+        if: startsWith(matrix.shard, 'integration-')
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: python3 -B tools/ci_rust_shards.py integration "$SHARD" "${{ runner.temp }}/menrva-core-receipts/$SHARD.json"
+      - name: Publish integration coverage including failures
+        id: integration_receipt
+        if: ${{ always() && startsWith(matrix.shard, 'integration-') && steps.integration_tests.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: menrva-rust-receipt-${{ matrix.shard }}
+          path: ${{ runner.temp }}/menrva-core-receipts/${{ matrix.shard }}.json
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 3
       - name: Record completed non-core lane
         id: complete_noncore
-        if: ${{ (matrix.shard == 'other' && steps.other_units.outcome == 'success' && steps.doc_tests.outcome == 'success' && steps.workspace_examples.outcome == 'success') || (matrix.shard == 'integration' && steps.integration_tests.outcome == 'success') }}
+        if: ${{ (matrix.shard == 'other' && steps.other_units.outcome == 'success' && steps.doc_tests.outcome == 'success' && steps.workspace_examples.outcome == 'success') }}
         env:
           SHARD: ${{ matrix.shard }}
         run: python3 -B tools/ci_rust_shards.py complete-lane "$SHARD" "${{ runner.temp }}/menrva-core-receipts/lane-$SHARD.json"
       - name: Publish non-core lane receipt
         id: noncore_receipt
-        if: matrix.shard == 'other' || matrix.shard == 'integration'
+        if: matrix.shard == 'other'
         uses: actions/upload-artifact@v4
         with:
           name: menrva-rust-receipt-${{ matrix.shard }}
