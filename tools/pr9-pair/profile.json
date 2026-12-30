@@ -1,0 +1,54 @@
+{
+  "manifest_constants": {
+    "schema": "menrva-hold-observer-100b7d09-v2",
+    "commit": "100b7d090a917ecea73a8ee61de86b30f31db98a",
+    "tree": "5a4d9f46178305a520776fe164c500c608f5cfcf",
+    "source_tree": "7c73059bdf88cd913acec80da4b38644b8024e8d",
+    "lock_sha256": "01e880099f43eaaf3e5e023bd1b7358d994c5268eeb3b7d9aa1e1a6da77475c9",
+    "patches": [
+      "e60049762fe4412296276fe922508b88d1689d4ff83dc535fe4f2ec3e33fe1b9",
+      "2e55e0d2debcb9770c6565a14ed8f3837e2fcb1f19b19b8e714e8302208deadf",
+      "6e7dfa14a0ec88ccf3b0f7b34e36830605553e92f4801a48ca198aeb9bbec998"
+    ],
+    "toolchain": "1.99.0",
+    "clock": "linux-std-instant-ns"
+  },
+  "unchanged_dynamic_fields": [
+    "adapter_sha256",
+    "children",
+    "core_sha256"
+  ],
+  "postimages": {
+    "crates/core/src/held.rs": "9baf831e91b0340c473455b8d89c73a4ff7eb46a55e20ef915fab1dd0e07a93d",
+    "crates/core/src/slow_gpu_hold_tests.rs": "a431b81ba09d06124b753d1f09bbb72636257a0abe1855bfc2a6ac3da400b549",
+    "crates/gpu/src/lib.rs": "23b54ae698918f15dbd1773257b8ff8245039ac5e307cf23f9b7c9a461ab6be5",
+    "crates/gpu/src/sent.rs": "4541b03dbbf98f5a3e18be5863415876fd2a29dd6f61975022b9d1a2181f6c7e",
+    "crates/gpu/src/canvas.rs": "39c51aa90bb253578647d91d14694f6c5c3cbf904fc81939d6284fc880115cb3",
+    "crates/core/src/studio.rs": "aad920a82e1c163df94973074d8b7db7507fcf954d50857f8e18b84337b8d205",
+    "crates/gpu/src/canvas/smudge.rs": "9ee7b434a9a237853c6a3b8fbe88f0e5d67e99a2b268176ecb1c6a53ea2a0517",
+    "crates/gpu/src/shaders/smudge.wgsl": "52a35c59c08da5314452af5d426b80607e48d3e24e32e7041c67ff4719227fcb",
+    "crates/gpu/src/shaders/smudge_compute.wgsl": "a6037e5c6c295f5f411b1303428f3bccc0ddb73164983bc4dd12d5ca9635342a",
+    "crates/gpu/src/shaders/smudge_frag.wgsl": "f84fb20a77ee720b4f918f6c76542871af433c2d2388ff8a7262fe9688136bb0",
+    "crates/gpu/src/shaders/smudge_resident.wgsl": "b82482abf9e21b78eed92f0ff0d4d67d8e23d5f332e0e1d12ae4cb6e7d9d63f2"
+  },
+  "helpers": {
+    "ci_core_observe.py": "d94033e567f4b9c2db4e4796614ac7959a792539c7de4c72d7cf5e771465f8f9",
+    "ci_rust_shards.py": "f9260d47ed508792e98254a92d31c633383377095c09fc665c2bc35674d340e2"
+  },
+  "companions": [
+    "canvas.rs:14144:30",
+    "canvas.rs:17175:30"
+  ],
+  "wait_sites": [
+    "layers.rs:608:30",
+    "transform.rs:1038:21"
+  ],
+  "product_patches": [
+    "21e9c18bfb6f7809c474e126d829e61d4e8b3a0a224c836899c35d73afa7563b",
+    "96b1644de11feabeed1b777a5cabc88ddfbdb0aa531c257450233d1a4f84e318",
+    "1f5b6d5ece63d22a2c1ce0cfe27c014c0ebd5e371642a89dab46d73e776540cf",
+    "42f6589dcc51a317ff6d1103e5cf10cfc84e7f9637145dfed679557393840bb0",
+    "b1b0c2672d69e54c7eef80dda3dc949c80307d092f538378a983652016222576",
+    "14472280165527b70fad4fc82e9eaa908ace17c05141e6e45994756352f8b116"
+  ]
+}

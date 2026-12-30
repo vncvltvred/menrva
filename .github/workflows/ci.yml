@@ -22,8 +22,9 @@ on:
           - pad-slider
           - pad-first-ink
           - autosave-studio-share
+          - pr9-pair
       expected_sha:
-        description: Required for a diagnostic only; exact reviewed PR9 head commit (40 lowercase hex characters)
+        description: Required for a diagnostic only; exact reviewed branch head (wrapper for pr9-pair) (40 lowercase hex characters)
         type: string
         default: ""
         required: false
@@ -59,8 +60,18 @@ jobs:
           OBSERVATION: ${{ inputs.observation }}
           EXPECTED_SHA: ${{ inputs.expected_sha }}
           PRIVATE: ${{ toJSON(github.event.repository.private) }}
+          VISIBILITY: ${{ github.event.repository.visibility }}
         run: |
           set -euo pipefail
+          pair_ref=refs/heads/bodo/diagnostic/pr9-100b7d09-pair
+          if [[ "$GITHUB_REF" == "$pair_ref" || "${OBSERVATION:-}" == pr9-pair ]]; then
+            [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == "$pair_ref" && "${OBSERVATION:-}" == pr9-pair ]] || exit 1
+            [[ "$GITHUB_REPOSITORY" == vncvltvred/menrva && "$PRIVATE" == false && "$VISIBILITY" == public ]] || exit 1
+            [[ "$GITHUB_RUN_ATTEMPT" == 1 && "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/ci.yml@$pair_ref" ]] || exit 1
+            [[ "${EXPECTED_SHA:-}" =~ ^[0-9a-f]{40}$ && "$EXPECTED_SHA" == "$GITHUB_SHA" && "$GITHUB_WORKFLOW_SHA" == "$GITHUB_SHA" ]] || exit 1
+            printf 'mode=pr9-pair\nobservation=pr9-pair\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           case "${OBSERVATION:-}" in
             ''|full)
               if [[ -n "${EXPECTED_SHA:-}" ]]; then
@@ -80,6 +91,247 @@ jobs:
               ;;
             *) echo "Unknown manual observation; select one listed option" >&2; exit 1 ;;
           esac
+
+  # Temporary diagnostic only. Unbound source or runner pins stop work before checkout.
+  manual_pair:
+    name: PR9 serial pair (diagnostic only)
+    needs: manual_mode
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/bodo/diagnostic/pr9-100b7d09-pair' && needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'pr9-pair' && needs.manual_mode.outputs.observation == 'pr9-pair' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    concurrency:
+      group: menrva-pr9-pair-${{ github.sha }}
+      cancel-in-progress: false
+    env:
+      PAIR_SOURCE: '3c2950dd464a3497a5c9c385e964133acc8be215'
+      PAIR_DRIVER: '14c837e8a72dc73dabdb241c77b4a14ee04e82ddd05cf7b040106679c338fd48'
+      PAIR_ARGS: '["collect","@source","@validator","@output","--validator-profile","@profile"]'
+      PAIR_FILES: '["build.stdout","build.stderr","manifest.json","supervisor.json","adapter.stdout","adapter.stderr","adapter.json","adapter_list.stdout","adapter_list.stderr","adapter_list.json","adapter_ignored.stdout","adapter_ignored.stderr","adapter_ignored.json","list.stdout","list.stderr","list.json","ignored.stdout","ignored.stderr","ignored.json","off.stdout","off.stderr","off.json","on.stdout","on.stderr","on.json","pad_off.stdout","pad_off.stderr","pad_off.json","pad_on.stdout","pad_on.stderr","pad_on.json"]'
+      EXPECTED_SHA: ${{ inputs.expected_sha }}
+      WGPU_BACKEND: vulkan
+      PROCRAFT_REQUIRE_SOFTWARE_VULKAN: '1'
+      RUST_TEST_THREADS: '1'
+      CARGO_BUILD_JOBS: '1'
+      RUSTUP_TOOLCHAIN: '1.99.0'
+    steps:
+      - name: Verify reviewed wrapper and immutable source before setup
+        shell: python3 -I -B {0}
+        run: |
+          import hashlib, json, os, re, stat, subprocess, sys
+          from pathlib import Path
+          e = os.environ
+          base = '100b7d090a917ecea73a8ee61de86b30f31db98a'
+          source, head = e['PAIR_SOURCE'], e['GITHUB_SHA']
+          root = Path(e['GITHUB_WORKSPACE'])
+          flow = '.github/workflows/ci.yml'
+          tools = 'tools/pr9-pair/'
+          pins = {
+              tools+'serial_core.py': e['PAIR_DRIVER'],
+              tools+'validator.zip': '8e140539da67d1f7b18ab8eedf9dea5950954225b6d61c7ceaac12cbe27a7401',
+              tools+'profile.json': 'b08a3311d51d6078af29f91647adfbb86a2f6368c677c6689b8b0dc89a930852',
+          }
+          def need(ok, why):
+              if not ok:
+                  print('HOLD: '+why, file=sys.stderr)
+                  sys.exit(2)
+          def sha(b):
+              return hashlib.sha256(b).hexdigest()
+          def oid(kind, b):
+              return hashlib.sha1(kind+b' '+str(len(b)).encode()+b'\0'+b).hexdigest()
+          def contract():
+              need(e['GITHUB_RUN_ATTEMPT']=='1' and e['GITHUB_EVENT_NAME']=='workflow_dispatch', 'event or attempt')
+              need(head==e['EXPECTED_SHA']==e['GITHUB_WORKFLOW_SHA'] and re.fullmatch('[0-9a-f]{40}',head), 'wrapper SHA')
+              need(re.fullmatch('[0-9a-f]{40}',source) and len({head,source,base})==3, 'unbound source')
+              need(re.fullmatch('[0-9a-f]{64}',e['PAIR_DRIVER']), 'unbound driver')
+              args,files = map(json.loads,(e['PAIR_ARGS'],e['PAIR_FILES']))
+              need(type(args) is list and args and all(type(x) is str and x for x in args), 'unreviewed runner arguments')
+              need(type(files) is list and len(files)==31 and all(type(x) is str and re.fullmatch(r'(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*',x) for x in files)
+                   and len(set(files))==31, 'unreviewed receipt names')
+          def git(repo,*args):
+              return subprocess.check_output(['git','--no-replace-objects','-C',str(repo),*args], timeout=180,
+                  env={'PATH':'/usr/bin:/bin','LC_ALL':'C','HOME':e['RUNNER_TEMP'],'GIT_TERMINAL_PROMPT':'0',
+                       'GIT_CONFIG_NOSYSTEM':'1','GIT_CONFIG_GLOBAL':'/dev/null','GIT_NO_LAZY_FETCH':'1','GIT_ALLOW_PROTOCOL':'https'})
+          def checkout(name,commit,depth):
+              path = root/name
+              path.mkdir()
+              git(path,'init','-q','--template=')
+              git(path,'fetch','-q','--no-tags','--no-recurse-submodules','--depth='+str(depth),'https://github.com/vncvltvred/menrva.git',commit)
+              git(path,'checkout','-q','--detach',commit)
+              need(git(path,'rev-parse','--verify','HEAD').strip().decode()==commit, 'checkout HEAD')
+              return path
+          def inspect(repo,commit,parent,tree=None):
+              raw = git(repo,'cat-file','commit',commit)
+              lines = raw.split(b'\n\n',1)[0].splitlines()
+              parents = [x[7:].decode() for x in lines if x.startswith(b'parent ')]
+              trees = [x[5:].decode() for x in lines if x.startswith(b'tree ')]
+              need(oid(b'commit',raw)==commit and (parent is None or parents==[parent]), 'commit or ancestry')
+              need(len(trees)==1 and (tree is None or trees==[tree]), 'tree mismatch')
+              rows = {}
+              for record in git(repo,'ls-tree','-rz','--full-tree',commit).split(b'\0')[:-1]:
+                  meta,k = record.split(b'\t',1)
+                  mode,kind,h = meta.decode().split()
+                  need(kind=='blob' and mode in ('100644','100755') and k not in rows, 'unexpected Git entry')
+                  rows[k] = (mode,h)
+              return rows
+          def check_files(repo,rows):
+              need(not git(repo,'status','--porcelain=v1','-z','--untracked-files=all','--ignored=matching'), 'dirty checkout')
+              seen = set()
+              for path in repo.rglob('*'):
+                  rel = path.relative_to(repo)
+                  if rel.parts[0]=='.git':
+                      continue
+                  meta = path.lstat()
+                  if stat.S_ISDIR(meta.st_mode):
+                      continue
+                  k = os.fsencode(rel)
+                  need(k in rows and stat.S_ISREG(meta.st_mode) and meta.st_nlink==1, 'untracked or irregular path')
+                  mode,h = rows[k]
+                  need(mode==('100755' if meta.st_mode & 0o111 else '100644'), 'mode')
+                  b = path.read_bytes()
+                  if k==b'android/gradlew.bat':
+                      need(sha(b)=='1d297e00bd21de3ace22b4d7f2de1f9dfa858883d66bbf7c1ccbecccec8f4f3b', 'CRLF checkout')
+                      b = b.replace(b'\r\n',b'\n')
+                      need(h=='db3a6ac207e507b0bc1635a9f2c18d3b174e682e', 'batch blob')
+                  need(oid(b'blob',b)==h, 'working bytes')
+                  seen.add(k)
+              need(seen==set(rows), 'incomplete checkout')
+          def delta(a,b):
+              return {x for x in a.keys()|b.keys() if a.get(x)!=b.get(x)}
+          def check_maps(b,s,w):
+              need(len(b)==len(s)==3094 and len(w)==3097, 'inventory size')
+              need(sha(b''.join(m.encode()+b' blob '+h.encode()+b'\t'+k+b'\0' for k,(m,h) in sorted(s.items())))==
+                   'f391173c7752e4e1ad14a8fa1f8f2e98d11cfe01aae47bdc0add493c4eb7c23f', 'source inventory')
+              need(delta(s,w)=={x.encode() for x in [flow,*pins]} and all(k.encode() not in s for k in pins), 'wrapper paths')
+              need(all(w[k.encode()][0]=='100644' for k in [flow,*pins]), 'wrapper modes')
+              need(s[flow.encode()]==('100644','5b32ff93d70527b48f914651f0816ec01104ad1e'), 'base workflow')
+          def main():
+              contract()
+              wdir = checkout('wrapper',head,3)
+              w = inspect(wdir,head,source)
+              s = inspect(wdir,source,base,'7c73059bdf88cd913acec80da4b38644b8024e8d')
+              b = inspect(wdir,base,None,'5a4d9f46178305a520776fe164c500c608f5cfcf')
+              check_maps(b,s,w)
+              check_files(wdir,w)
+              for name,d in pins.items():
+                  need(sha((wdir/name).read_bytes())==d, 'wrapper pin '+name)
+              profile = json.loads((wdir/tools/'profile.json').read_bytes())
+              paths = profile['postimages']
+              need(len(paths)==11 and delta(b,s)=={x.encode() for x in paths}, 'source paths')
+              sdir = checkout('source',source,2)
+              need(inspect(sdir,source,base,'7c73059bdf88cd913acec80da4b38644b8024e8d')==s, 'source mismatch')
+              check_files(sdir,s)
+              for name,d in {**paths,'Cargo.lock':profile['manifest_constants']['lock_sha256'],
+                             **{'tools/'+k:v for k,v in profile['helpers'].items()}}.items():
+                  need(s[name.encode()][0]=='100644' and sha((sdir/name).read_bytes())==d, 'source pin '+name)
+              print('Reviewed diagnostic inputs',head,source)
+          main()
+      - name: Prepare Rust 1.99.0 and CPU Vulkan
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.99.0 --profile minimal --no-self-update
+          test "$(rustc +1.99.0 -Vv | sed -n 's/^release: //p')" = 1.99.0
+          test "$(cargo +1.99.0 -V | cut -d' ' -f2)" = 1.99.0
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+          shopt -s nullglob
+          icd=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          [[ ${#icd[@]} == 1 && -f "${icd[0]}" ]]
+          runtime="$(mktemp -d "$RUNNER_TEMP/pair-xdg.XXXXXXXX")"
+          chmod 700 "$runtime"
+          printf 'XDG_RUNTIME_DIR=%s\nVK_DRIVER_FILES=%s\nVK_ICD_FILENAMES=%s\n' "$runtime" "${icd[0]}" "${icd[0]}" >> "$GITHUB_ENV"
+      - name: Run the reviewed serial supervisor once
+        id: pair
+        shell: python3 -I -B {0}
+        run: |
+          import hashlib, json, os, shutil, stat, subprocess, sys
+          from pathlib import Path
+          e = os.environ
+          root = Path(e['GITHUB_WORKSPACE'])
+          tmp = Path(e['RUNNER_TEMP'])
+          tools = root/'wrapper/tools/pr9-pair'
+          src = root/'source'
+          out = tmp/'pr9-pair-private'
+          public = tmp/'pr9-pair-public'
+          runner = tools/'serial_core.py'
+          def available():
+              return min(shutil.disk_usage(p).free for p in (root,tmp))//1048576
+          def seal(expected):
+              # Only direct allowlisted receipts; never traverse private build directories.
+              if not out.is_dir() or out.is_symlink() or len(set(expected))!=31:
+                  return 0
+              found = {}
+              private_dirs = {'target','runtime','tmp','witness','home','cargo'}
+              for p in out.iterdir():
+                  k = p.name
+                  info = p.lstat()
+                  if k in private_dirs and stat.S_ISDIR(info.st_mode):
+                      continue
+                  if k not in expected or not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or info.st_size>64*1048576:
+                      return 0
+                  found[k] = info.st_size
+              if not found or available()*1048576 < 4608*1048576+sum(found.values()):
+                  return 0
+              public.mkdir(mode=0o700)
+              for k,n in sorted(found.items()):
+                  fd = os.open(out/k,os.O_RDONLY|os.O_NOFOLLOW)
+                  with os.fdopen(fd,'rb') as f:
+                      info = os.fstat(f.fileno())
+                      if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or info.st_size!=n:
+                          raise ValueError('receipt changed')
+                      data = f.read(n+1)
+                  if len(data)!=n:
+                      raise ValueError('receipt length changed')
+                  with (public/k).open('xb') as f:
+                      f.write(data)
+              return len(found)
+          def supervise():
+              if available()<8192 or out.exists() or out.is_symlink() or public.exists() or public.is_symlink():
+                  return 2
+              if hashlib.sha256(runner.read_bytes()).hexdigest()!=e['PAIR_DRIVER']:
+                  return 2
+              paths = {'@source':src,'@output':out,'@validator':tools/'validator.zip','@profile':tools/'profile.json',
+                       '@target':tmp/'pr9-pair-target','@wrapper':root/'wrapper','@temp':tmp,'@commit':e['PAIR_SOURCE']}
+              argv = [str(paths.get(x,x)) for x in json.loads(e['PAIR_ARGS'])]
+              if any(x.startswith('@') for x in argv):
+                  return 2
+              env = {k:e[k] for k in ('HOME','PATH','RUSTUP_TOOLCHAIN','WGPU_BACKEND','PROCRAFT_REQUIRE_SOFTWARE_VULKAN',
+                                      'RUST_TEST_THREADS','CARGO_BUILD_JOBS','XDG_RUNTIME_DIR','VK_DRIVER_FILES','VK_ICD_FILENAMES')}
+              env.update(LC_ALL='C.UTF-8',CARGO_TARGET_DIR=str(paths['@target']),GIT_TERMINAL_PROMPT='0')
+              # The reviewed supervisor owns the 52-minute aggregate deadline, child process
+              # groups, per-child watchdogs and resource checks. The job has its own 60-min limit.
+              child = subprocess.run([sys.executable,'-I','-B',str(runner),*argv],cwd=src,env=env)
+              return child.returncode if child.returncode in (0,1,2,101) else 2
+          code = 2
+          try:
+              code = supervise()
+              count = seal(json.loads(e['PAIR_FILES']))
+              if count:
+                  with open(e['GITHUB_OUTPUT'],'a') as f:
+                      print('sealed=yes',file=f)
+                  print('Sealed allowlisted receipts',count,flush=True)
+              if count!=31:
+                  print('HOLD: incomplete or unexpected diagnostic inventory',file=sys.stderr)
+                  if code!=101:
+                      code = 2
+          except Exception as exc:
+              print('HOLD: supervisor or custody error',type(exc).__name__,file=sys.stderr)
+              if code!=101:
+                  code = 2
+          print('Diagnostic supervisor or custody exit',code,flush=True)
+          sys.exit(code)
+      # Explicitly approved public evidence: only the direct reviewed synthetic receipts.
+      - name: Preserve only the reviewed 31 synthetic receipts
+        if: ${{ !cancelled() && steps.pair.outputs.sealed == 'yes' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr9-pair-diagnostic-${{ github.run_id }}
+          path: ${{ runner.temp }}/pr9-pair-public/
+          retention-days: 1
+          if-no-files-found: error
+          include-hidden-files: false
 
   # Diagnostic only. These outputs are never consumed by qualification.
   manual_observe:
