@@ -30602,10 +30602,11 @@ impl Drop for LoopRunning {
             st.stop = true;
             self.shared.wake.notify_all();
         }
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
-        self.shared.lock().stop = false;
+        let mut st = match self.thread.take() {
+            Some(t) => self.shared.join_frame_thread(t),
+            None => self.shared.lock(),
+        };
+        st.stop = false;
     }
 }
 
@@ -31027,10 +31028,11 @@ impl Drop for SwapchainRunning {
             st.stop = true;
             self.shared.wake.notify_all();
         }
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
-        self.shared.lock().stop = false;
+        let mut st = match self.thread.take() {
+            Some(t) => self.shared.join_frame_thread(t),
+            None => self.shared.lock(),
+        };
+        st.stop = false;
     }
 }
 
