@@ -323,7 +323,8 @@ mod tests {
 
     #[test]
     fn native_paper_partition_same_source_nested_threshold_plateaux_reuse_exact_geometry_and_marker() {
-        use egui::{Color32, FullOutput, ImageData, Shape, TextureId};
+        use super::super::texture_receipts::ObservedFrame;
+        use egui::{Color32, ImageData, Shape, TextureId};
         let make = |field, raw: &[u8]| {
             let mut bytes = vec![];
             {
@@ -366,7 +367,7 @@ mod tests {
                 _ => false,
             }
         }
-        fn upload(out: &FullOutput, id: TextureId, mask: &[u8]) -> usize {
+        fn upload(out: &ObservedFrame, id: TextureId, mask: &[u8]) -> usize {
             let Some(deltas) = out.textures_delta.set.get(&id) else {
                 return 0;
             };
@@ -383,20 +384,24 @@ mod tests {
         let time = std::cell::Cell::new(0.);
         let frame_pair = |panels: &mut [SurfacePartitionPanel; 2], map: &Map| {
             time.set(time.get() + 1. / 60.);
-            let output: [FullOutput; 2] = std::array::from_fn(|i| {
+            let output: [ObservedFrame; 2] = std::array::from_fn(|i| {
                 let ctx = &contexts[i];
                 let raw = RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 1100.))),
                     time: Some(time.get()),
                     ..Default::default()
                 };
-                ctx.run_ui(raw, |ui| {
+                let out = ObservedFrame::take(ctx.run_ui(raw, |ui| {
                     if i == 0 {
                         panels[i].show_with_refresh(ui, map, former_refresh);
                     } else {
                         panels[i].show(ui, map);
                     }
-                })
+                }));
+                if time.get() == 1. / 60. {
+                    out.initial_atlas();
+                }
+                out
             });
             assert_eq!(output[0].shapes, output[1].shapes);
             let [old, now] = panels.each_ref().map(|p| p.ready.as_ref().unwrap());

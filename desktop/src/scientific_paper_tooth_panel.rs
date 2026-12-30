@@ -766,7 +766,61 @@ fn report(ui: &mut Ui, a: Totals, b: Totals) {
 }
 
 #[cfg(test)]
+mod texture_receipts {
+    // A painter-free fixture owns the actual upload/free commands alongside the
+    // shapes. Retain each ordered update, including the atlas and non-study textures.
+    #[derive(PartialEq)]
+    pub(super) struct TextureReceipt {
+        pub(super) set: std::collections::HashMap<egui::TextureId, Vec<egui::epaint::ImageDelta>>,
+        pub(super) free: std::collections::HashSet<egui::TextureId>,
+    }
+
+    impl std::fmt::Debug for TextureReceipt {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("TextureReceipt").field("uploads", &self.set.len()).field("free", &self.free).finish()
+        }
+    }
+
+    pub(super) struct ObservedFrame {
+        output: egui::FullOutput,
+        pub(super) textures_delta: TextureReceipt,
+    }
+
+    impl std::ops::Deref for ObservedFrame {
+        type Target = egui::FullOutput;
+
+        fn deref(&self) -> &Self::Target {
+            &self.output
+        }
+    }
+
+    impl ObservedFrame {
+        pub(super) fn take(mut output: egui::FullOutput) -> Self {
+            let set = std::mem::take(&mut output.textures_delta.set)
+                .into_iter()
+                .map(|(id, updates)| (id, updates.into_iter().collect()))
+                .collect();
+            let free = std::mem::take(&mut output.textures_delta.free).into_iter().collect();
+            assert!(output.textures_delta.is_empty());
+            let textures_delta = TextureReceipt { set, free };
+            assert!(textures_delta.set.values().all(|updates| !updates.is_empty()));
+            assert!(!textures_delta.free.contains(&egui::TextureId::default()));
+            Self { output, textures_delta }
+        }
+
+        pub(super) fn initial_atlas(&self) {
+            let updates = &self.textures_delta.set[&egui::TextureId::default()];
+            let first = &updates[0];
+            assert!(first.is_whole());
+            let egui::ImageData::Color(image) = &first.image;
+            assert_eq!(image.pixels.first(), Some(&egui::Color32::WHITE));
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::texture_receipts::ObservedFrame;
     use super::*;
     use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput};
     fn pointer(at: Pos2, pressed: bool) -> Vec<Event> {
@@ -872,7 +926,7 @@ mod tests {
         // Compare real installed texture contents, not the frequency of
         // uploads. Reconstruct retained images independently from each
         // context's actual native TextureDelta and maintain exact owners.
-        fn observe(&mut self, mut outputs: [&mut egui::FullOutput; 2], ready: &Ready) -> [[bool; 2]; 2] {
+        fn observe(&mut self, mut outputs: [&mut ObservedFrame; 2], ready: &Ready) -> [[bool; 2]; 2] {
             let mut uploads = [[false; 2]; 2];
             let ids = texture_ids(ready);
             let responses = [&ready.a, &ready.b];
@@ -939,7 +993,7 @@ mod tests {
             let ctx = &contexts[usize::from(!former)];
             reset_response_work();
             reset_plate_builds();
-            let out = ctx.run_ui(
+            let out = ObservedFrame::take(ctx.run_ui(
                 RawInput { screen_rect: Some(screen), time: Some(time.get()), events, ..Default::default() },
                 |ui| {
                     if former {
@@ -948,7 +1002,10 @@ mod tests {
                         panel.show(ui, &session);
                     }
                 },
-            );
+            ));
+            if time.get() == 1. / 60. {
+                out.initial_atlas();
+            }
             (out, response_work(), plate_builds())
         };
         let pair = |panels: &mut [PaperToothStudio; 2], events: Vec<Event>| {
@@ -1108,10 +1165,10 @@ mod tests {
         let retained = std::cell::RefCell::new(PlateEvidence::default());
         let pair = |panels: &mut [PaperToothStudio; 2], events: Vec<Event>| {
             time.set(time.get() + 1. / 60.);
-            let output: [(egui::FullOutput, [usize; 2], usize); 2] = std::array::from_fn(|i| {
+            let output: [(ObservedFrame, [usize; 2], usize); 2] = std::array::from_fn(|i| {
                 reset_response_work();
                 reset_plate_builds();
-                let out = contexts[i].run_ui(
+                let out = ObservedFrame::take(contexts[i].run_ui(
                     RawInput {
                         screen_rect: Some(screen),
                         time: Some(time.get()),
@@ -1125,7 +1182,10 @@ mod tests {
                             panels[i].show(ui, &session);
                         }
                     },
-                );
+                ));
+                if time.get() == 1. / 60. {
+                    out.initial_atlas();
+                }
                 (out, response_work(), plate_builds())
             });
             let [(mut old, old_response, old_builds), (mut now, new_response, new_builds)] = output;
@@ -1766,9 +1826,9 @@ mod tests {
         let time = std::cell::Cell::new(0.);
         let pair = |panels: &mut [PaperToothStudio; 2], width: f32| {
             time.set(time.get() + 1. / 60.);
-            let output: [(FullOutput, usize); 2] = std::array::from_fn(|i| {
+            let output: [(ObservedFrame, usize); 2] = std::array::from_fn(|i| {
                 FIBER_DIRECTION_BUILDS.with(|n| n.set(0));
-                let out = contexts[i].run_ui(
+                let out = ObservedFrame::take(contexts[i].run_ui(
                     RawInput {
                         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 1800.))),
                         time: Some(time.get()),
@@ -1790,7 +1850,10 @@ mod tests {
                             panels[i].map_fields(ui);
                         }
                     },
-                );
+                ));
+                if time.get() == 1. / 60. {
+                    out.initial_atlas();
+                }
                 (out, FIBER_DIRECTION_BUILDS.with(std::cell::Cell::get))
             });
             let [(old, a), (now, b)] = output;
@@ -1942,9 +2005,8 @@ mod tests {
 
     #[test]
     fn native_paper_map_scalar_hex_owner_preserves_current_source_tooltip_and_exact_warm_cards() {
-        use egui::FullOutput;
         struct Frame {
-            out: FullOutput,
+            out: ObservedFrame,
             formats: usize,
             passes: usize,
         }
@@ -1967,7 +2029,7 @@ mod tests {
             let ctx = &contexts[usize::from(!former)];
             let mut passes = 0;
             SCALAR_HEX_FORMATS.with(|work| work.set(0));
-            let out = ctx.run_ui(
+            let out = ObservedFrame::take(ctx.run_ui(
                 RawInput { screen_rect: Some(screen), time: Some(time.get()), events, ..Default::default() },
                 |ui| {
                     passes += 1;
@@ -1983,7 +2045,10 @@ mod tests {
                         panel.map_fields(ui);
                     }
                 },
-            );
+            ));
+            if time.get() == 1. / 60. {
+                out.initial_atlas();
+            }
             Frame { out, formats: SCALAR_HEX_FORMATS.with(std::cell::Cell::get), passes }
         };
         let pair = |panels: &mut [PaperToothStudio; 2], events: Vec<Event>| {
@@ -2078,7 +2143,7 @@ mod tests {
         }
         let field = Field::Absorption;
         let i = field_index(field);
-        let check_receipt = |p: &PaperToothStudio, output: &FullOutput, bytes: &[u8], value: u8| {
+        let check_receipt = |p: &PaperToothStudio, output: &ObservedFrame, bytes: &[u8], value: u8| {
             let map = p.maps.get(field);
             let slot = p.textures[i].as_ref().unwrap();
             assert!(map.pixels().iter().all(|&v| v == value));
