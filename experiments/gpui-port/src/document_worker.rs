@@ -754,6 +754,8 @@ impl<J: Send + 'static, D: Send + 'static> DocumentWorker<J, D> {
             }
             Command::Deselect(stamp, _)
             | Command::History(stamp, _)
+            | Command::Resume(stamp)
+            | Command::Commit(stamp, ..)
             | Command::ModelLayers(stamp, _)
             | Command::ModelLayerAction(stamp, _, _) => Some(*stamp),
             Command::SetViewStudy(request, _) => Some(request.stamp),
@@ -2218,6 +2220,23 @@ mod document_tests {
         Ok(())
     }
 
+    fn assert_expired_review_refused(worker: &mut Worker, stamp: Stamp) {
+        let ticket = worker.ticket();
+        assert_ne!(ticket.generation(), Some(stamp.token()));
+        assert!(matches!(
+            worker.submit(ticket, Command::Resume(stamp)),
+            Err((Refusal::Stale, Command::Resume(returned))) if returned == stamp
+        ));
+        let reopen = Command::Commit(stamp, Leave::OnlyIfClean, Next::Reopen, HostWork::Settled);
+        assert!(matches!(
+            worker.submit(ticket, reopen),
+            Err((Refusal::Stale, Command::Commit(returned, Leave::OnlyIfClean, Next::Reopen, HostWork::Settled)))
+                if returned == stamp
+        ));
+        assert_eq!(worker.ticket(), ticket);
+        assert_eq!(worker.pending(), 0);
+    }
+
     #[test]
     fn resumed_owner_rejects_obsolete_history_before_spending_a_fresh_ticket() -> Result<(), String> {
         let (_scratch, mut worker) = fixture()?;
@@ -2230,6 +2249,7 @@ mod document_tests {
             return Err("missing resumed owner".into());
         };
         assert_ne!(original, next);
+        assert_expired_review_refused(&mut worker, review_stamp);
         let ticket = worker.ticket();
         for action in [History::Undo, History::Redo] {
             assert!(matches!(
@@ -2704,6 +2724,7 @@ mod document_tests {
             };
             assert!(same.ptr_eq(&source));
             assert_ne!(next, stamp.token());
+            assert_expired_review_refused(&mut worker, stamp);
             assert!(matches!(
                 worker.submit(worker.ticket(), Command::History(stamp, History::Redo)),
                 Err((Refusal::Stale, _))
@@ -2753,6 +2774,7 @@ mod document_tests {
         assert_eq!(source.strong_count(), 0);
         assert_eq!(worker.ticket().generation(), Some(third));
         assert!(matches!(worker.submit(ticket, Command::Snapshot), Err((Refusal::Stale, _))));
+        assert_expired_review_refused(&mut worker, retained.stamp);
         assert!(matches!(
             worker.submit(worker.ticket(), Command::History(retained.stamp, History::Undo)),
             Err((Refusal::Stale, _))
