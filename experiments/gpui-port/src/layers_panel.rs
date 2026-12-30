@@ -141,6 +141,7 @@ pub enum Disabled {
     Locked,
     AlreadyCurrent,
     NoPicks,
+    AllSelected,
     Capacity,
     MaskExists,
     CoreMenu,
@@ -504,6 +505,8 @@ impl Snapshot {
         self.base()?;
         match action {
             PanelAction::AddPaint if !self.state.can_add => Err(Disabled::Capacity),
+            // Match CanvasSession::pick_all_layers, including collapsed descendants, groups and masks.
+            PanelAction::PickAll if self.state.rows.iter().all(|r| r.current || r.picked) => Err(Disabled::AllSelected),
             PanelAction::GroupPicked if !self.state.rows.iter().any(|r| r.picked) => Err(Disabled::NoPicks),
             PanelAction::Undo if !self.state.can_undo => Err(Disabled::NoHistory),
             PanelAction::Redo if !self.state.can_redo => Err(Disabled::NoHistory),
@@ -1315,6 +1318,34 @@ mod tests {
             assert_eq!(locked(&source.calls).last(), Some(&expected));
         }
         assert_eq!(locked(&source.calls).len(), 18);
+    }
+
+    #[test]
+    fn pick_all_counts_hidden_layers_and_stops_when_every_layer_is_selected() {
+        let source = Spy::new();
+        let mut panel = Inspector::new(&source).unwrap();
+        locked(&source.state).rows = vec![row(1, Kind::Paint, None, 0)];
+        let single = panel.refresh(Context::Ready).unwrap();
+        assert_eq!(single.panel_request(PanelAction::PickAll).err(), Some(Disabled::AllSelected));
+
+        let mut group = row(2, Kind::Group, None, 0);
+        group.collapsed = true;
+        group.picked = true;
+        locked(&source.state).rows = vec![group, row(3, Kind::Mask, Some(1), 1), row(1, Kind::Paint, Some(2), 1)];
+        let snap = panel.refresh(Context::Ready).unwrap();
+        assert!(snap.current_visible_row().is_none());
+        assert!(snap.rows().all(|row| row.selected));
+        // Only the hidden mask remains to pick.
+        let request = snap.panel_request(PanelAction::PickAll).unwrap();
+        assert_eq!(panel.execute(request, Context::Ready), Outcome::Applied);
+        assert_eq!(locked(&source.calls).as_slice(), &[CoreCall::PickAll]);
+
+        locked(&source.state).rows[1].picked = true;
+        let full = panel.refresh(Context::Ready).unwrap();
+        assert_eq!(full.panel_request(PanelAction::PickAll).err(), Some(Disabled::AllSelected));
+        assert!(full.panel_request(PanelAction::GroupPicked).is_ok());
+        let busy = panel.refresh(Context::Busy).unwrap();
+        assert_eq!(busy.panel_request(PanelAction::PickAll).err(), Some(Disabled::Busy));
     }
 
     #[test]

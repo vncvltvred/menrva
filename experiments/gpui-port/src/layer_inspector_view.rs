@@ -41,6 +41,7 @@ impl Disabled {
             Self::Artwork(A::Locked) | Self::Material(M::Locked) => "The layer is locked",
             Self::Artwork(A::AlreadyCurrent) => "This is already the current layer",
             Self::Artwork(A::NoPicks) => "Pick additional layers first",
+            Self::Artwork(A::AllSelected) => "All layers are already selected",
             Self::Artwork(A::Capacity) | Self::Material(M::Capacity) => "Layer capacity reached",
             Self::Artwork(A::MaskExists) | Self::Material(M::MaskExists) => "This layer already has a mask",
             Self::Artwork(A::CoreMenu | A::CoreRefused) | Self::Material(M::Core(_)) => "The core refused this action",
