@@ -3,6 +3,7 @@ package hex.vncvltvred.menrva.mini
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import hex.vncvltvred.menrva.brandFormatLabel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -21,7 +22,7 @@ class MiniShareTest {
             SHARE_SECTIONS[1].second.map { it.label },
         )
         // the gallery's Share offers the same stills, in the same order
-        assertEquals(GALLERY_SHARE_FORMATS, SHARE_SECTIONS[0].second.map { it.label })
+        assertEquals(GALLERY_SHARE_FORMATS.map(::brandFormatLabel), SHARE_SECTIONS[0].second.map { it.label })
         // Share Image's are the picture flattened; Share Layers' PDF and PNGs go a layer at a time
         assertTrue(SHARE_SECTIONS[0].second.all { it is ShareRow.Still && !it.kind.layers })
         val layers = SHARE_SECTIONS[1].second
