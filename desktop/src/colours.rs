@@ -3188,7 +3188,7 @@ mod tests {
         crate::look::install_fonts_now(&b_ctx);
         let geometry = |ctx: &egui::Context, colors: &[Option<u32>], old: bool| {
             let mut slots = Vec::new();
-            let output = ctx.clone().run_ui(
+            let mut output = ctx.clone().run_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 800.))),
                     ..Default::default()
@@ -3203,7 +3203,11 @@ mod tests {
                     }
                 },
             );
-            (output, slots)
+            // This fixture compares painter commands without a screen painter.
+            let uploads = std::mem::take(&mut output.textures_delta.set);
+            let frees = std::mem::take(&mut output.textures_delta.free);
+            assert!(output.textures_delta.is_empty());
+            (output, uploads, frees, slots)
         };
         for n in [0, 1, 9, 10, 12, 19, 20, 29, 30, 31, 40, 30] {
             let colors = &colors[..n];
@@ -3211,8 +3215,10 @@ mod tests {
             let compact = palette_card_filled(colors, false);
             assert!(compact.is_empty() && compact.capacity() == 0);
             assert_eq!(palette_card_filled(colors, true), old_filled, "named projection retains every original slot");
-            let (a, slots_a) = geometry(&a_ctx, colors, true);
-            let (b, slots_b) = geometry(&b_ctx, colors, false);
+            let (a, uploads_a, frees_a, slots_a) = geometry(&a_ctx, colors, true);
+            let (b, uploads_b, frees_b, slots_b) = geometry(&b_ctx, colors, false);
+            assert!(uploads_a == uploads_b, "actual grid texture upload commands");
+            assert_eq!(frees_a, frees_b, "actual grid texture free commands");
             assert_eq!(slots_a, slots_b, "all actual hit rectangles, colors and original slots");
             assert_eq!(slots_a.len(), n.min(30) / 10 * 10);
             assert_eq!(a.shapes, b.shapes);
@@ -3259,11 +3265,12 @@ mod tests {
         let mut look = Look::default();
         let body = Rect::from_min_size(pos2(80., 80.), vec2(PANEL_WIDTH, 600.));
         let visible_filled = authored.iter().map(|p| p.colors.iter().flatten().count()).sum::<usize>();
+        let mut list_texture_observations = Vec::new();
         for cards in [false, false, true, true, false] {
             current.palette_cards = cards;
             PALETTE_CARD_WORK.with(|work| work.set([0; 3]));
             let mut passes = 0;
-            let _ = ctx.clone().run_ui(
+            let mut output = ctx.clone().run_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 900.))),
                     ..Default::default()
@@ -3273,10 +3280,17 @@ mod tests {
                     current.palettes_view(ui, &mut look, &current_session, body, body.top(), 500.);
                 },
             );
+            list_texture_observations.push((
+                std::mem::take(&mut output.textures_delta.set),
+                std::mem::take(&mut output.textures_delta.free),
+            ));
+            assert!(output.textures_delta.is_empty());
             assert!(passes > 0);
             let expected = if cards { [90 * passes, visible_filled * passes, 0] } else { [0, 0, 9 * passes] };
             assert_eq!(PALETTE_CARD_WORK.with(std::cell::Cell::get), expected);
         }
+        assert_eq!(list_texture_observations.len(), 5);
+        assert!(list_texture_observations.iter().any(|(uploads, _)| !uploads.is_empty()));
         assert_eq!(std::fs::read_to_string(scratch.0.join("current.json")).unwrap(), original);
 
         // Old and current native grid with the exact swatch action/identity
@@ -3287,7 +3301,7 @@ mod tests {
         crate::look::install_fonts_now(&b_ctx);
         let draw = |ctx: &egui::Context, c: &mut Colours, session: &CanvasSession, old: bool, time, events| {
             let mut placed = Vec::new();
-            let output = ctx.clone().run_ui(
+            let mut output = ctx.clone().run_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 800.))),
                     time: Some(time),
@@ -3313,13 +3327,19 @@ mod tests {
                     );
                 },
             );
-            (output, placed)
+            // This fixture compares painter commands without a screen painter.
+            let uploads = std::mem::take(&mut output.textures_delta.set);
+            let frees = std::mem::take(&mut output.textures_delta.free);
+            assert!(output.textures_delta.is_empty());
+            (output, uploads, frees, placed)
         };
         let mut time = 0.;
         let mut pair = |former: &mut Colours, current: &mut Colours, events: Vec<Event>| {
             time += 1. / 60.;
-            let (a, ids_a) = draw(&a_ctx, former, &former_session, true, time, events.clone());
-            let (b, ids_b) = draw(&b_ctx, current, &current_session, false, time, events);
+            let (a, uploads_a, frees_a, ids_a) = draw(&a_ctx, former, &former_session, true, time, events.clone());
+            let (b, uploads_b, frees_b, ids_b) = draw(&b_ctx, current, &current_session, false, time, events);
+            assert!(uploads_a == uploads_b, "actual palette grid action texture upload commands");
+            assert_eq!(frees_a, frees_b, "actual palette grid action texture free commands");
             assert_eq!(ids_a, ids_b);
             assert_eq!(a.shapes, b.shapes);
             assert_eq!(former.rgb(), current.rgb());
@@ -4004,6 +4024,8 @@ mod tests {
         let ctx = egui::Context::default();
         let rect = Rect::from_min_size(pos2(100.0, 100.0), vec2(200.0, 200.0));
         let mut time = 0.0;
+        // No screen painter runs here. Observe the actual texture commands for every frame.
+        let texture_observations = std::cell::RefCell::new(Vec::new());
         let mut run = |pickers: &mut Pickers, hsv: &mut [f32; 3], events| {
             time += 1.0 / 60.0;
             let raw = RawInput {
@@ -4012,17 +4034,29 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            ctx.clone().run_ui(raw, |ui| {
+            let mut output = ctx.clone().run_ui(raw, |ui| {
                 ui.allocate_rect(rect, egui::Sense::hover());
                 pickers.disc(ui, hsv, rect);
-            })
+            });
+            let uploads = std::mem::take(&mut output.textures_delta.set);
+            let frees = std::mem::take(&mut output.textures_delta.free);
+            assert!(output.textures_delta.is_empty());
+            let mut observations = texture_observations.borrow_mut();
+            let frame = observations.len();
+            observations.push((uploads, frees));
+            frame
         };
         let mut picker = Pickers::default();
         let mut hsv = [0.65, 0.72, 0.86];
         let original = hsv;
-        run(&mut picker, &mut hsv, vec![]);
+        let initial = run(&mut picker, &mut hsv, vec![]);
         let ring = picker.ring.as_ref().unwrap().2.id();
         let disc = picker.disc.as_ref().unwrap().3.id();
+        {
+            let observations = texture_observations.borrow();
+            let (uploads, _) = observations.get(initial).unwrap();
+            assert!(uploads.contains_key(&ring) && uploads.contains_key(&disc));
+        }
         run(&mut picker, &mut hsv, vec![Event::PointerMoved(pos2(5.0, 5.0)), Event::Zoom(1.5)]);
         assert!(picker.disc_pinch.is_none());
         run(&mut picker, &mut hsv, vec![Event::PointerMoved(rect.center()), Event::Zoom(1.0)]);
@@ -4041,7 +4075,12 @@ mod tests {
         assert_eq!(now.shown.to_bits(), menrva_core::disc_pinch_scale(product).to_bits());
         assert_eq!(picker.ring.as_ref().unwrap().2.id(), ring);
         assert_eq!(picker.disc.as_ref().unwrap().3.id(), disc);
-        assert!(!out.textures_delta.set.contains_key(&disc) && !out.textures_delta.set.contains_key(&ring));
+        {
+            let observations = texture_observations.borrow();
+            let (uploads, frees) = observations.get(out).unwrap();
+            assert!(!uploads.contains_key(&disc) && !uploads.contains_key(&ring));
+            assert!(!frees.contains(&disc) && !frees.contains(&ring));
+        }
         picker.disc_pinch.as_mut().unwrap().last = Instant::now() + Duration::from_secs(5);
         run(&mut picker, &mut hsv, vec![]);
         assert_eq!(picker.disc_pinch.unwrap().fingers.unwrap().to_bits(), product.to_bits());
@@ -4076,6 +4115,7 @@ mod tests {
         );
         run(&mut picker, &mut hsv, vec![button(false)]);
         assert_eq!(hsv, original);
+        assert_eq!(texture_observations.borrow().len(), 10, "every actual frame observed");
     }
 
     /// Let go, the pinched disc springs to where it settles in about a third of a second, at any
