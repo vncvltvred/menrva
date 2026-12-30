@@ -8641,6 +8641,20 @@ impl Canvas {
         self.stroke_step.filter(|&(n, _)| n == number).map(|(_, step)| step)
     }
 
+    /// Name only the just-committed stroke's own undo step. A projection can
+    /// miss the model entirely, in which case no name may reach a later step.
+    pub fn name_stroke_step(&mut self, number: u64, name: &str) {
+        if number == self.strokes_ended()
+            && let Some(made) = self.step_of_stroke(number)
+            && let Some(step) = self.undo.last_mut()
+            && step.made == made
+            && step.name.is_none()
+        {
+            step.name = Some(name.to_owned());
+            self.keys.step_changed(made);
+        }
+    }
+
     /// Strokes redrawn whole as they end are laid whole again, as if none of their stamps had been
     /// laid: for tests comparing the two.
     #[doc(hidden)]

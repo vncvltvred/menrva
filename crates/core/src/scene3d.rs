@@ -6294,6 +6294,8 @@ impl State {
         let cumulative = view.carried_parts_shared();
         let reach = together(&cumulative);
         let within = if scene.ending { view.footprint(gpu, canvas.stroke_view(), reach) } else { None };
+        // Name the actual screen tool, even when its texture projection uses Laid.
+        let stroke_name = crate::stroke_step_name(screen.stroke_tool(), false);
         // each canvas's step made as the pen lifts, to be undone and redone together
         let made = |c: &mut Canvas, doc: &mut Document| {
             let before = c.steps_made();
@@ -6302,9 +6304,11 @@ impl State {
                 None => c.end_stroke(),
             }
             c.render(gpu, doc, None);
-            (c.steps_made() > before)
-                .then(|| c.undo_step().map(|made| JointChannelStep { canvas: c.id(), made }))
-                .flatten()
+            if c.steps_made() <= before {
+                return None;
+            }
+            c.name_stroke_step(c.strokes_ended(), stroke_name);
+            c.undo_step().map(|made| JointChannelStep { canvas: c.id(), made })
         };
         // the roughness and metalness take the colour's coverage as it is now, one after the
         // other through the stroke texture they share: each drawn there, then shown (or kept)

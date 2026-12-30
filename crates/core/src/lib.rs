@@ -2488,14 +2488,17 @@ fn close_stroke(
     second: Option<StrokeBuilder>,
     guide: &menrva_engine::guide::Guide,
 ) {
-    // what undo calls it
-    canvas.name_next_step(match canvas.stroke_tool() {
+    canvas.name_next_step(stroke_step_name(canvas.stroke_tool(), canvas.is_pencil()));
+    lay_stroke(canvas, builder, second, guide);
+}
+
+fn stroke_step_name(tool: Option<StrokeTool>, pencil: bool) -> &'static str {
+    match tool {
         Some(StrokeTool::Erase) => crate::message!("Erase stroke"),
         Some(StrokeTool::Smudge) => crate::message!("Smudge stroke"),
-        _ if canvas.is_pencil() => FILTER_STROKE,
+        _ if pencil => FILTER_STROKE,
         _ => crate::message!("Paint stroke"),
-    });
-    lay_stroke(canvas, builder, second, guide);
+    }
 }
 
 /// [`close_stroke`] unnamed: the step it makes is part of one named already.
