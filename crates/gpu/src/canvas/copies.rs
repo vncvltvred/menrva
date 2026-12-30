@@ -580,6 +580,212 @@ mod tests {
         assert_eq!(shown_at((3, 3), 3.0).copy((3, 3), 0, false), None);
     }
 
+    // CI must actually acquire the required device for each witness. Local
+    // headless absence is explicitly reported, not a native execution receipt.
+    fn native_copy_witness_gpu(witness: &str) -> Option<Gpu> {
+        let require_software = std::env::var_os("PROCRAFT_REQUIRE_SOFTWARE_VULKAN").is_some();
+        match Gpu::headless() {
+            Ok(gpu) => {
+                let info = gpu.adapter.get_info();
+                println!(
+                    "{witness} adapter: {} ({:?}, {:?}), {} {}",
+                    info.name, info.backend, info.device_type, info.driver, info.driver_info
+                );
+                if require_software {
+                    assert_eq!(info.backend, wgpu::Backend::Vulkan, "CI requires a real Vulkan device");
+                    assert_eq!(info.device_type, wgpu::DeviceType::Cpu, "CI requires the software GPU");
+                    assert_eq!(gpu.errors(), 0, "fresh CI device must have no validation errors");
+                }
+                Some(gpu)
+            }
+            Err(error) => {
+                println!("{witness}_SKIPPED_NO_HEADLESS_GPU: {error}");
+                assert!(!require_software, "CI software Vulkan device is unavailable: {error}");
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn native_copies_round_the_exact_encoded_area_once_and_repeat_the_odd_edges() {
+        use menrva_engine::document::Document;
+        let Some(gpu) = native_copy_witness_gpu("ENCODED_COPY_ROUNDING") else { return };
+        let size = (17u32, 13u32);
+        let (width, height) = size;
+        let mut doc = Document::new(width, height);
+        let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+        let mut layer = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                let v = ((x * 13 + y * 17) % 251) as u8;
+                layer.extend([v, v.wrapping_add(1), v.wrapping_add(7), 255]);
+            }
+        }
+        // The first 2x2 block has means 0.5, 1.5 and 8.5. Only 1.5 rounds up.
+        for (x, y, rgba) in
+            [(0, 0, [0, 1, 8, 255]), (1, 0, [0, 1, 9, 255]), (0, 1, [0, 1, 8, 255]), (1, 1, [2, 3, 9, 255])]
+        {
+            let i = ((y * width + x) * 4) as usize;
+            layer[i..i + 4].copy_from_slice(&rgba);
+        }
+        canvas.put_layer(doc.current(), layer.clone());
+        canvas.render_finished(&gpu, &mut doc);
+        let composite = canvas.read_composite(&gpu).unwrap();
+        assert_eq!(composite, layer);
+        for level in [1u8, 2] {
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            let mut uniforms = UniformData::default();
+            assert!(canvas.copy_made(&gpu, &mut encoder, &mut uniforms, level, false));
+            canvas.write_uniforms(&gpu, &uniforms);
+            gpu.queue.submit([encoder.finish()]);
+            let copy = canvas.copies.made[usize::from(level - 1)].as_ref().unwrap();
+            let (w, h) = copy_size(size, level);
+            let actual = super::super::read_texture(&gpu, &copy.texture, w, h).unwrap();
+            let n = 1u32 << level;
+            let mut expected = Vec::new();
+            for y in 0..h {
+                for x in 0..w {
+                    for channel in 0..4 {
+                        let mut sum = 0u32;
+                        for j in 0..n {
+                            for i in 0..n {
+                                let at = (((y * n + j).min(height - 1) * width + (x * n + i).min(width - 1)) * 4
+                                    + channel) as usize;
+                                sum += u32::from(composite[at]);
+                            }
+                        }
+                        // Independent quotient/remainder oracle for the exact mean.
+                        let count = n * n;
+                        let (whole, rest) = (sum / count, sum % count);
+                        let up = 2 * rest > count || (2 * rest == count && whole % 2 != 0);
+                        expected.push((whole + u32::from(up)) as u8);
+                    }
+                }
+            }
+            assert_eq!(actual, expected, "copy level {level}");
+            if level == 1 {
+                assert_eq!(&actual[..4], &[0, 2, 8, 255]);
+            }
+            // No new pixels or uniforms for an unchanged copy.
+            let made = canvas.copied_pixels();
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            let mut uniforms = UniformData::default();
+            assert!(canvas.copy_made(&gpu, &mut encoder, &mut uniforms, level, false));
+            assert_eq!(canvas.copied_pixels(), made);
+            assert!(uniforms.data.is_empty());
+        }
+        assert_eq!(gpu.errors(), 0);
+        println!("ENCODED_COPY_ROUNDING_NATIVE_GPU_RECEIPT_EXECUTED");
+    }
+
+    #[test]
+    fn native_transparent_copies_regenerate_only_the_changed_tile_and_keep_its_owner() {
+        use menrva_engine::document::Document;
+        let Some(gpu) = native_copy_witness_gpu("TRANSPARENT_COPY_DIRTY") else { return };
+        let size = (17u32, 13u32);
+        let (width, height) = size;
+        let mut doc = Document::new(width, height);
+        doc.background_visible = false;
+        let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+        canvas.show_from_fine_copies();
+        let owner = doc.current();
+        let mut layer = Vec::new();
+        let partial = [[0, 0, 0, 0], [1, 2, 3, 4], [2, 4, 6, 8], [3, 4, 7, 10]];
+        for y in 0..height {
+            for x in 0..width {
+                layer.extend(if x < 2 && y < 2 { [0; 4] } else { partial[(y % 2 * 2 + x % 2) as usize] });
+            }
+        }
+        canvas.put_layer(owner, layer.clone());
+        canvas.render_finished(&gpu, &mut doc);
+        assert_eq!(canvas.read_composite(&gpu).unwrap(), layer);
+        let expected = |source: &[u8], level: u8| {
+            let (w, h) = copy_size(size, level);
+            let n = 1u32 << level;
+            let mut result = Vec::new();
+            for y in 0..h {
+                for x in 0..w {
+                    for channel in 0..4 {
+                        let mut sum = 0u32;
+                        for j in 0..n {
+                            for i in 0..n {
+                                let at = (((y * n + j).min(height - 1) * width + (x * n + i).min(width - 1)) * 4
+                                    + channel) as usize;
+                                sum += u32::from(source[at]);
+                            }
+                        }
+                        let count = n * n;
+                        let (whole, rest) = (sum / count, sum % count);
+                        let up = 2 * rest > count || (2 * rest == count && whole % 2 != 0);
+                        result.push((whole + u32::from(up)) as u8);
+                    }
+                }
+            }
+            result
+        };
+        let read = |canvas: &mut Canvas, level| {
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            let mut uniforms = UniformData::default();
+            assert!(canvas.copy_made(&gpu, &mut encoder, &mut uniforms, level, false));
+            canvas.write_uniforms(&gpu, &uniforms);
+            gpu.queue.submit([encoder.finish()]);
+            let copy = canvas.copies.made[usize::from(level - 1)].as_ref().unwrap();
+            assert!(!copy.glass_only);
+            assert!(copy.stale.is_empty());
+            let (w, h) = copy_size(size, level);
+            let actual = super::super::read_texture(&gpu, &copy.texture, w, h).unwrap();
+            (copy.texture.clone(), actual)
+        };
+        let levels = [1u8, 2];
+        let mut kept = levels.map(|level| read(&mut canvas, level));
+        for (i, level) in levels.into_iter().enumerate() {
+            assert_eq!(kept[i].1, expected(&layer, level));
+        }
+        // Exact transparent and partial-alpha examples, including opposite half-byte ties.
+        assert_eq!(&kept[0].1[..8], &[0, 0, 0, 0, 2, 2, 4, 6]);
+        assert_eq!(&kept[1].1[..4], &[1, 2, 3, 4]);
+
+        // The interior change reaches one texel of each copy. Then repeat at the very last
+        // odd corner, where both copy levels must repeat the actual newly painted edge.
+        for (x, y, rgba, wanted) in [
+            (3, 3, [7, 12, 19, 26], [[2, 4, 7, 10], [1, 2, 4, 5]]),
+            (width - 1, height - 1, [19, 31, 43, 63], [[19, 31, 43, 63]; 2]),
+        ] {
+            let before = canvas.composites();
+            let dirty = IRect::new(x as i32, y as i32, x as i32 + 1, y as i32 + 1);
+            canvas.put_layer_region(owner, x, y, 1, 1, rgba.to_vec());
+            let at = ((y * width + x) * 4) as usize;
+            layer[at..at + 4].copy_from_slice(&rgba);
+            canvas.render_finished(&gpu, &mut doc);
+            assert!(canvas.composites() > before);
+            assert_eq!(canvas.last_composited_parts(), &[dirty]);
+            assert_eq!(canvas.read_composite(&gpu).unwrap(), layer);
+            for (i, level) in levels.into_iter().enumerate() {
+                let stale = &canvas.copies.made[i].as_ref().unwrap().stale;
+                assert_eq!(stale.as_slice(), &[dirty]);
+                let before = canvas.copied_pixels();
+                let (texture, actual) = read(&mut canvas, level);
+                assert_eq!(texture, kept[i].0);
+                assert_eq!(canvas.copied_pixels() - before, 1);
+                assert_eq!(actual, expected(&layer, level));
+                let (w, _) = copy_size(size, level);
+                let n = 1u32 << level;
+                let tile = (y / n * w + x / n) as usize;
+                for (j, (old, new)) in kept[i].1.chunks_exact(4).zip(actual.chunks_exact(4)).enumerate() {
+                    if j == tile {
+                        assert_ne!(old, new);
+                        assert_eq!(new, &wanted[i]);
+                    } else {
+                        assert_eq!(old, new, "untouched level {level} tile {j}");
+                    }
+                }
+                kept[i].1 = actual;
+            }
+        }
+        assert_eq!(gpu.errors(), 0);
+        println!("TRANSPARENT_COPY_DIRTY_NATIVE_GPU_RECEIPT_EXECUTED");
+    }
+
     /// A copy's size takes in each pixel the composite's side cuts, and the canvas reaches across
     /// it as far as its own pixels go.
     #[test]
