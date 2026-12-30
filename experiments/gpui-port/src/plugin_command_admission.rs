@@ -10,6 +10,7 @@ use crate::{
 use menrva_core::{CanvasSession, Plugins};
 use std::{
     marker::PhantomData,
+    panic::{RefUnwindSafe, UnwindSafe},
     rc::Rc,
     sync::{Arc, Weak},
 };
@@ -35,19 +36,52 @@ pub enum Refusal {
     Exhausted,
 }
 
+// End the exported auto-trait graph at the original receipt. Callers can
+// inspect its identity, but only dispatch can move it out for revalidation.
+// Keep the concrete receipt's thread and unwind guarantees at this boundary.
+trait RegisteredReceipt: Send + Sync + UnwindSafe + RefUnwindSafe {
+    fn identity(&self) -> &ActionIdentity;
+    fn into_bound(self: Box<Self>) -> BoundReceipt<SessionToken>;
+}
+
+impl RegisteredReceipt for BoundReceipt<SessionToken>
+where
+    Weak<CanvasSession>: Send,
+{
+    fn identity(&self) -> &ActionIdentity {
+        BoundReceipt::identity(self)
+    }
+
+    fn into_bound(self: Box<Self>) -> BoundReceipt<SessionToken> {
+        *self
+    }
+}
+
 /// This type cannot be constructed from a label, command name, user-provided
 /// script or manifest action. The inspector already consumed its UI ticket.
 ///
 /// The manager and both callback hosts reach the artwork through a weak
 /// session. Check that edge here so each `Send` proof can reuse it without
 /// expanding the session's GPU graph deep inside the receipt.
+///
+/// A separate crate can check the transfer without first naming a session.
+///
+/// ```
+/// use menrva_gpui_experiment::plugin_command_admission::Invocation;
+///
+/// fn assert_send<T: Send>() {}
+/// assert_send::<Invocation>();
+///
+/// fn assert_other_traits<T: Sync + Unpin + std::panic::UnwindSafe + std::panic::RefUnwindSafe + 'static>() {}
+/// assert_other_traits::<Invocation>();
+/// ```
 #[must_use]
 pub struct Invocation
 where
     Weak<CanvasSession>: Send,
 {
     reviewed: Stamp,
-    receipt: BoundReceipt<SessionToken>,
+    receipt: Box<dyn RegisteredReceipt>,
 }
 
 impl Invocation {
@@ -56,7 +90,7 @@ impl Invocation {
             return Err(Refusal::ForeignOwner);
         }
         registered_card(receipt.identity())?;
-        Ok(Self { reviewed, receipt })
+        Ok(Self { reviewed, receipt: Box::new(receipt) })
     }
 
     pub fn identity(&self) -> &ActionIdentity {
@@ -68,6 +102,7 @@ impl Invocation {
 // Send; no unsafe implementation or reconstructed transport is allowed.
 const _: fn() = || {
     fn assert_send<T: Send>() {}
+    assert_send::<BoundReceipt<SessionToken>>();
     assert_send::<Invocation>();
 };
 
@@ -239,7 +274,8 @@ impl Admission {
             Qualification::Ready => {}
         }
         let serial = self.serial.checked_add(1).ok_or(Refusal::Exhausted)?;
-        let owned = invocation.receipt.into_owned(self.owner, manager).map_err(|_| Refusal::StaleRegistration)?;
+        let owned =
+            invocation.receipt.into_bound().into_owned(self.owner, manager).map_err(|_| Refusal::StaleRegistration)?;
         // Claim the handoff barrier before the only actual runtime call.
         self.serial = serial;
         self.pending = Some(Pending { owner: self.owner, serial, identity });
