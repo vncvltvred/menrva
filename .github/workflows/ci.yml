@@ -21,6 +21,7 @@ on:
           - light-overlap
           - pad-slider
           - pad-first-ink
+          - autosave-studio-share
       expected_sha:
         description: Required for a diagnostic only; exact reviewed PR9 head commit (40 lowercase hex characters)
         type: string
@@ -68,7 +69,7 @@ jobs:
               fi
               printf 'mode=full\n' >> "$GITHUB_OUTPUT"
               ;;
-            animation|slow-hold|light-overlap|pad-slider|pad-first-ink)
+            animation|slow-hold|light-overlap|pad-slider|pad-first-ink|autosave-studio-share)
               [[ "$PRIVATE" == false ]] || { echo "Diagnostic requires the public repository" >&2; exit 1; }
               [[ "$GITHUB_REPOSITORY" == vncvltvred/menrva ]] || { echo "Wrong diagnostic repository" >&2; exit 1; }
               [[ "$GITHUB_REF" == refs/heads/bodo/fix/consolidated-implementation-ci ]] ||
