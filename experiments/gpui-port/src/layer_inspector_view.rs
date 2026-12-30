@@ -510,6 +510,14 @@ fn flat_row(
                 alpha.toggled = Some(data.alpha_lock);
                 block.controls.push(alpha);
             }
+            // The core offers Reference on non-filter paint, including locked,
+            // text and plugin layers. Only the current row owns this control.
+            if data.filter.is_none() {
+                let mut reference =
+                    action("reference", "Reference layer", "Toggle reference layer", flat::RowAction::Reference);
+                reference.toggled = Some(data.reference);
+                block.controls.push(reference);
+            }
             block.controls.push(action(
                 "mask",
                 "Add mask",
@@ -1629,6 +1637,64 @@ mod tests {
             assert_eq!(inspector.execute(request, flat::Context::Ready), flat::Outcome::Applied);
         }
         assert_eq!(*source.requests.lock().unwrap(), [flat::CoreCall::Lock(1, true), flat::CoreCall::Lock(1, false)]);
+    }
+
+    #[test]
+    fn reference_toggle_uses_only_the_current_non_filter_paint_ticket() {
+        let source = ArtworkSpy::new();
+        let mut inspector = flat::Inspector::new(&source).unwrap();
+        for marked in [false, true] {
+            let mut rows = sibling_rows();
+            rows[1].locked = true;
+            rows[1].text = true;
+            rows[1].reference = marked;
+            rows[2].reference = !marked;
+            source.state.lock().unwrap().rows = rows;
+            let snap = inspector.refresh(flat::Context::Ready).unwrap();
+            let mut view = artwork_view("dock", Geometry::new(300.0), snap);
+            let stack = &mut view.blocks[0].children;
+            assert_eq!(stack.iter().flat_map(|b| &b.controls).filter(|c| c.id.ends_with("-reference")).count(), 1);
+            let toggle = control_by(&mut stack[1], "-reference");
+            assert_eq!(toggle.accessible, "Toggle reference layer: Same");
+            assert_eq!(toggle.toggled, Some(marked));
+            let Some(Ticket::Artwork(ticket)) = toggle.take() else { panic!("missing reference ticket") };
+            assert!(toggle.take().is_none());
+            assert_eq!(inspector.execute(ticket, flat::Context::Ready), flat::Outcome::Applied);
+        }
+        assert_eq!(
+            *source.requests.lock().unwrap(),
+            [flat::CoreCall::Reference(1, true), flat::CoreCall::Reference(1, false)]
+        );
+        let mut rows = sibling_rows();
+        rows[1].filter = Some("Film grain".into());
+        source.state.lock().unwrap().rows = rows;
+        let view = artwork_view("dock", Geometry::new(300.0), inspector.refresh(flat::Context::Ready).unwrap());
+        assert!(!view.blocks[0].children.iter().flat_map(|b| &b.controls).any(|c| c.id.ends_with("-reference")));
+    }
+
+    #[cfg(feature = "core-adapter")]
+    #[test]
+    fn actual_reference_toggle_transfers_then_clears_the_reference_without_changing_selection() {
+        use menrva_core::{CanvasSession, LayerOption};
+        let session = CanvasSession::new(32, 32);
+        let bottom = session.layers().into_iter().find(|row| row.current).unwrap().id;
+        let top = session.add_layer();
+        assert!(session.set_layer_reference(bottom, true));
+        assert!(session.set_layer_locked(top, true));
+        let mut inspector = flat::Inspector::new(&session).unwrap();
+        for on in [true, false] {
+            let menu = session.layer_options(top).into_iter().find(|row| row.option == LayerOption::Reference).unwrap();
+            assert!(menu.enabled);
+            let snap = inspector.refresh(flat::Context::Ready).unwrap();
+            let mut view = artwork_view("dock", Geometry::new(300.0), snap);
+            let toggle = control_by(&mut view.blocks[0].children[0], "-reference");
+            assert_eq!(toggle.toggled, menu.switch_on);
+            let Some(Ticket::Artwork(ticket)) = toggle.take() else { panic!("missing reference ticket") };
+            assert_eq!(inspector.execute(ticket, flat::Context::Ready), flat::Outcome::Applied);
+            let rows = session.layers();
+            assert!(rows.iter().any(|row| row.id == top && row.current && row.locked));
+            assert!(rows.iter().all(|row| row.reference == (on && row.id == top)));
+        }
     }
 
     #[test]
