@@ -4608,19 +4608,67 @@ mod tests {
 
     type ThumbnailTexels = ([usize; 2], Vec<Color32>);
 
-    fn version_frame(run: &mut PanelRun) -> (egui::FullOutput, VersionMapWork) {
-        let output = run.frame_output(Vec::new());
+    // The panel alone cannot present queued canvas operations. Finish setup through
+    // the real canvas owner before testing idle thumbnail admission.
+    fn present_setup(session: &CanvasSession, gpu: &menrva_gpu::Gpu) {
+        if session.desktop_thumbnail_work_allowed() {
+            return;
+        }
+        use menrva_gpu::wgpu;
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("native layer setup completion"),
+            size: wgpu::Extent3d { width: 200, height: 200, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let until = Instant::now() + std::time::Duration::from_secs(30);
+        while !session.desktop_thumbnail_work_allowed() && Instant::now() < until {
+            session.draw(&view, format, (200, 200), menrva_engine::profile::Profile::Srgb, Instant::now());
+            gpu.flush();
+        }
+        assert!(session.desktop_thumbnail_work_allowed());
+    }
+
+    struct PanelTextures {
+        set: HashMap<egui::TextureId, Vec<egui::epaint::ImageDelta>>,
+        free: HashSet<egui::TextureId>,
+    }
+
+    struct PanelReceipt {
+        textures_delta: PanelTextures,
+        output: egui::FullOutput,
+    }
+
+    fn panel_receipt(run: &mut PanelRun) -> PanelReceipt {
+        let mut output = run.frame_output(Vec::new());
+        let set = std::mem::take(&mut output.textures_delta.set)
+            .into_iter()
+            .map(|(id, deltas)| (id, deltas.into_vec()))
+            .collect();
+        let free = std::mem::take(&mut output.textures_delta.free).into_iter().collect();
+        assert!(output.textures_delta.is_empty());
+        PanelReceipt { textures_delta: PanelTextures { set, free }, output }
+    }
+
+    fn version_frame(run: &mut PanelRun) -> (PanelReceipt, VersionMapWork) {
+        let output = panel_receipt(run);
         let work = std::mem::take(&mut run.layers.version_work);
         (output, work)
     }
 
     fn thumbnail_receipts(
         run: &PanelRun,
-        output: &egui::FullOutput,
+        output: &PanelReceipt,
         wanted: [u64; 2],
         images: &mut HashMap<u64, ThumbnailTexels>,
     ) {
-        thumbnail_receipts_from(run, |id| output.textures_delta.set.get(&id).map(|d| d.as_slice()), wanted, images);
+        thumbnail_receipts_from(run, |id| output.textures_delta.set.get(&id).map(Vec::as_slice), wanted, images);
     }
 
     fn thumbnail_receipts_from<'a>(
@@ -4906,12 +4954,13 @@ mod tests {
         assert!(session.fill_layer(owner));
         assert!(session.set_layer_alpha_lock(owner, true));
         gpu.flush();
+        present_setup(&session, &gpu);
         assert!(session.desktop_thumbnail_work_allowed());
         let mut former = PanelRun::unshown(std::sync::Arc::clone(&session));
         former.layers.former_mask_membership = true;
         let mut indexed = PanelRun::unshown(std::sync::Arc::clone(&session));
         let capture = |run: &mut PanelRun| {
-            let output = run.frame_output(Vec::new());
+            let output = panel_receipt(run);
             (output, run.layers.mask_membership_work)
         };
         let work = |old: MaskMembershipWork, new: MaskMembershipWork, rows, owners| {
@@ -4966,6 +5015,7 @@ mod tests {
         assert!(session.select_layer(mask));
         assert!(session.set_layer_visible(mask, false));
         gpu.flush();
+        present_setup(&session, &gpu);
         assert!(session.desktop_thumbnail_work_allowed());
         let paired = session.layers();
         let edits = session.edits();
@@ -5004,9 +5054,9 @@ mod tests {
             work(old_work, new_work, paired.len(), 2);
             assert_eq!(former.layers.last_rows, indexed.layers.last_rows);
             for (a, b) in old_texture.into_iter().zip(new_texture) {
-                let old_mesh = thumbnail_meshes(&old, a);
+                let old_mesh = thumbnail_meshes(&old.output, a);
                 assert!(!old_mesh.is_empty());
-                assert_eq!(thumbnail_meshes(&new, b), old_mesh);
+                assert_eq!(thumbnail_meshes(&new.output, b), old_mesh);
             }
         }
         assert_eq!(session.layers(), paired);
@@ -5019,6 +5069,7 @@ mod tests {
         // mask removal, nested-group mutation or a changed layer count.
         assert!(session.delete_layer(mask));
         gpu.flush();
+        present_setup(&session, &gpu);
         let (_, old) = capture(&mut former);
         let (_, new) = capture(&mut indexed);
         work(old, new, paired.len() - 1, 1);
@@ -5027,6 +5078,7 @@ mod tests {
         assert_eq!(indexed.row(owner).height(), ROW_HEIGHT);
         assert!(session.delete_layer(nested_mask));
         gpu.flush();
+        present_setup(&session, &gpu);
         let (_, old) = capture(&mut former);
         let (_, new) = capture(&mut indexed);
         work(old, new, paired.len() - 2, 0);
@@ -5063,6 +5115,7 @@ mod tests {
         assert!(session.select_layer(first));
         assert!(session.pick_layer(second));
         session.set_color(0.06, 0.88, 0.21);
+        present_setup(&session, &gpu);
         let originals = session.layers();
         let edits = session.edits();
         assert!(originals[0].current && originals[1].picked);
@@ -5159,9 +5212,11 @@ mod tests {
             for (a, b) in old_ids.into_iter().zip(new_ids) {
                 assert!(!old.textures_delta.set.contains_key(&a));
                 assert!(!new.textures_delta.set.contains_key(&b));
-                let before = thumbnail_meshes(&old, a);
+                assert!(!old.textures_delta.free.contains(&a));
+                assert!(!new.textures_delta.free.contains(&b));
+                let before = thumbnail_meshes(&old.output, a);
                 assert!(!before.is_empty(), "actual visible cached texture geometry");
-                assert_eq!(thumbnail_meshes(&new, b), before);
+                assert_eq!(thumbnail_meshes(&new.output, b), before);
             }
         }
         assert_eq!(session.layers(), originals, "no change to native current/picked layers");
@@ -5257,8 +5312,10 @@ mod tests {
         assert!(reused.layers.thumbnails.is_empty());
         assert_eq!(reused.layers.thumb_frame.versions.capacity(), 0);
         let mut other_images = HashMap::new();
+        let mut retired_count = 0;
         for _ in 0..12 {
             let (out, _) = version_frame(&mut reused);
+            retired_count += usize::from(out.textures_delta.free.contains(&retired));
             thumbnail_receipts(&reused, &out, wanted, &mut other_images);
             if other_images.contains_key(&first) {
                 break;
@@ -5266,6 +5323,7 @@ mod tests {
         }
         assert_eq!(reused.layers.thumb_frame.versions.len(), 1);
         assert_eq!(reused.layers.thumb_frame.versions.get(&first).copied(), Some(replacement_versions[0].version));
+        assert_eq!(retired_count, 1, "the previous artwork's tile was retired exactly once");
         assert_ne!(reused.layers.thumbnails[&first].1.id(), retired);
         assert_eq!(other_images[&first], actual_thumbnail_texels(&reused.session, first));
         assert_ne!(other_images[&first], new_images[&first]);
