@@ -313,8 +313,11 @@ def integration_id(package, target):
 
 
 def integration_lane(spec):
-    # Historical 25 core targets ~35 min, 18 engine/GPU targets ~33 min.
-    # Newly discovered targets follow their package, with no per-test filters.
+    # One consistently passing whole binary is assigned to core from the
+    # engine/GPU lane; the latest terminal cohort had spare time there.
+    # Other/new targets retain the package split, with no per-test filters.
+    if spec["package"] == "menrva-gpu" and spec["target"] == "layers":
+        return "integration-core"
     return "integration-core" if spec["package"] == "menrva-core" else "integration-rest"
 
 

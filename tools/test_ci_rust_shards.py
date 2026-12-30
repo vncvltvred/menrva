@@ -206,18 +206,26 @@ fn ignored_expected() { panic!("wrong text"); }
             base = gate.ROOT / name
             target = dict(kind=["test"], name="same_name", src_path=str(base / "tests/same_name.rs"),
                           test=True, doctest=False)
-            packages.append(dict(name=name, id=name, version="1", manifest_path=str(base / "Cargo.toml"), targets=[target]))
+            targets = [target]
+            if name == "menrva-gpu":
+                targets.append(dict(target, name="layers", src_path=str(base / "tests/layers.rs")))
+            packages.append(dict(name=name, id=name, version="1", manifest_path=str(base / "Cargo.toml"), targets=targets))
         metadata = dict(packages=packages, workspace_members=[p["id"] for p in packages])
         listing = {}
         for package in packages[:2]:
-            key, spec = gate.integration_id(package, package["targets"][0])
-            listing[key] = dict(spec=spec, features=["enabled"], profile=dict(test=True), binary="test-" + package["name"],
-                                inventory=["case", "slow"], ignored=["slow"])
-        records = {}
-        for lane, key in zip(("integration-core", "integration-rest"), listing):
+            for target in package["targets"]:
+                key, spec = gate.integration_id(package, target)
+                listing[key] = dict(spec=spec, features=["enabled"], profile=dict(test=True),
+                                    binary="test-" + package["name"] + "-" + target["name"],
+                                    inventory=["case", "slow"], ignored=["slow"])
+        records = {lane: dict(lane=lane, complete=True, errors=[], commit="source", run_id="run",
+                              listing=copy.deepcopy(listing), executed={}) for lane in gate.INTEGRATION}
+        assignments = {"menrva-core:same_name": "integration-core",
+                       "menrva-gpu:same_name": "integration-rest", "menrva-gpu:layers": "integration-core"}
+        for key, lane in assignments.items():
+            self.assertEqual(gate.integration_lane(listing[key]["spec"]), lane)
             result = dict(binary=listing[key]["binary"], sha256="a" * 64, exit_code=0, statuses=dict(case="ok", slow="ignored"))
-            records[lane] = dict(lane=lane, complete=True, errors=[], commit="source", run_id="run",
-                                 listing=copy.deepcopy(listing), executed={key: result})
+            records[lane]["executed"][key] = result
         with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, GITHUB_SHA="source", GITHUB_RUN_ID="run"), \
                 patch.object(gate, "workspace", return_value=(metadata, {})):
             directory = Path(temporary)
@@ -263,9 +271,36 @@ fn ignored_expected() { panic!("wrong text"); }
                 with self.subTest(mutation=mutation), self.assertRaises(GateError):
                     gate.verify_integrations(directory)
                 self.assertFalse(marker.exists())
+            moved = "menrva-gpu:layers"
+            for mutation in ("old-placement", "duplicate-moved", "missing-moved", "ignored-moved", "failed-moved"):
+                changed = copy.deepcopy(records)
+                core, rest = changed.values()
+                if mutation in ("old-placement", "missing-moved"):
+                    result = core["executed"].pop(moved)
+                    if mutation == "old-placement":
+                        rest["executed"][moved] = result
+                elif mutation == "duplicate-moved":
+                    rest["executed"][moved] = copy.deepcopy(core["executed"][moved])
+                elif mutation == "ignored-moved":
+                    core["executed"][moved]["statuses"]["case"] = "ignored"
+                elif mutation == "failed-moved":
+                    core["executed"][moved]["statuses"]["case"] = "FAILED"
+                write(changed)
+                with self.subTest(mutation=mutation), self.assertRaises(GateError):
+                    gate.verify_integrations(directory)
+                self.assertFalse(marker.exists())
             write(records)
             gate.verify_integrations(directory)
             self.assertEqual(json.loads(marker.read_text()), dict(lane="integration", commit="source", run_id="run"))
+
+    def test_named_integration_override_is_exact(self):
+        import ci_rust_shards as gate
+
+        self.assertEqual(gate.integration_lane({"package": "menrva-gpu", "target": "layers"}), "integration-core")
+        for package, target in [("menrva-gpu", "layers_renamed"), ("menrva-gpu", "layers2"),
+                                ("menrva-engine", "layers"), ("menrva-gpu-new", "layers")]:
+            self.assertEqual(gate.integration_lane({"package": package, "target": target}), "integration-rest")
+        self.assertEqual(gate.integration_lane({"package": "menrva-core", "target": "new_test"}), "integration-core")
 
     def test_receipts_require_same_inventory_identity_and_exact_assignment(self):
         moved = "tests::panel_pictures_and_strokes_come_out_alike_where_copies_start_at_multiples_of_512_bytes"
