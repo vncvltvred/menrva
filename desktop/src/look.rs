@@ -1830,12 +1830,29 @@ mod tests {
             h.finish()
         };
 
+        // Keep upload data for the texel oracle and account for every free
+        // across cache replacements, font installs and density changes.
+        let mut live = std::collections::HashSet::new();
+        let mut observe = |mut output: egui::FullOutput| {
+            let uploads = std::mem::take(&mut output.textures_delta.set);
+            let frees = std::mem::take(&mut output.textures_delta.free);
+            assert!(output.textures_delta.is_empty());
+            for (&id, updates) in &uploads {
+                assert!(live.contains(&id) || updates.first().is_some_and(|d| d.is_whole()));
+                live.insert(id);
+            }
+            for id in frees {
+                assert!(live.remove(&id));
+            }
+            uploads
+        };
         let mut regular_widths = Vec::new();
         for (definitions, density) in [(definitions, 1.0), (remapped.clone(), 1.0), (remapped, 1.5)] {
             ctx.set_fonts(definitions);
             ctx.set_pixels_per_point(density);
             // Admit a font install/density change before comparing actual layouts.
-            ctx.clone().run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+            let admission = observe(ctx.clone().run_ui(egui::RawInput::default(), |_| {}));
+            assert!(admission.values().all(|updates| !updates.is_empty()));
             let mut pairs: Vec<(TextureHandle, TextureHandle)> = Vec::new();
             let mut plain = 0usize;
             let mut shaped = 0usize;
@@ -1902,9 +1919,10 @@ mod tests {
                     }
                 }
             });
+            let uploads = observe(output);
             assert!(plain >= 3 && shaped >= 3, "actual ordinary and complex-script owners");
             let texels = |id: TextureId| {
-                let delta = output.textures_delta.set.get(&id).expect("actual independently drawn native text");
+                let delta = uploads.get(&id).expect("actual independently drawn native text");
                 assert_eq!(delta.len(), 1);
                 assert!(delta[0].is_whole());
                 let egui::ImageData::Color(image) = &delta[0].image;
