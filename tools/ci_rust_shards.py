@@ -116,9 +116,13 @@ def build_units():
 def unit_process(artifact, env, args):
     package, _, binary = artifact
     directory = Path(package["manifest_path"]).parent
+    # Preserve strict inventory parsing. During execution, direct stderr writes
+    # (e.g. GPU flight traces) can split a pretty status between its name and result.
+    # Inherit stderr so diagnostics stay visible without entering the stdout parser.
+    stderr = subprocess.STDOUT if "--list" in args else None
     return subprocess.Popen([str(binary), *args], cwd=directory,
                             env=dict(env, CARGO_MANIFEST_DIR=str(directory)), stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True, bufsize=1)
+                            stderr=stderr, text=True, bufsize=1)
 
 
 def inventory(artifact, env, ignored=False):

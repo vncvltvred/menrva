@@ -36,6 +36,35 @@ class ShardGateTest(unittest.TestCase):
             with self.subTest(changed=changed), self.assertRaises(GateError):
                 test_statuses(changed, ["a", "b"], {"b"}, 6)
 
+    def test_gpu_trace_cannot_split_or_supply_a_pretty_result(self):
+        import sys
+        from ci_rust_shards import require_success, unit_process
+
+        name = "sent::tests::flight_trace_rows_keep_guarded_and_free_samples_distinct"
+        row = f"test {name} ... "
+        trace = ("FLIGHT TRACE trace fixture guarded=true MarkerRegister: calls=2 total_ms=9.000 "
+                 "max_ms=7.000 jobs_ge_5ms=1 max_at=crates/gpu/src/sent.rs:1009\n")
+        summary = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"
+
+        def replay(prefix, diagnostic, result, code=0):
+            # Write to real file descriptors in the same order as the hosted GPU fixture.
+            writes = [(1, "running 1 test\n" + prefix), (2, diagnostic), (1, result + "\n" + summary)]
+            child = "import os\n" + "".join(f"os.write({fd}, {part.encode()!r})\n" for fd, part in writes)
+            artifact = ({"manifest_path": __file__}, {}, sys.executable)
+            process = unit_process(artifact, os.environ, ["-c", child + f"raise SystemExit({code})"])
+            output, _ = process.communicate()
+            return test_statuses(output, [name], set(), 1), process.returncode
+
+        statuses, code = replay(row, trace, "ok")
+        self.assertEqual(statuses, {name: "ok"})
+        require_success(statuses, code)
+        with self.assertRaisesRegex(GateError, "missing test result"):
+            replay(row, "ok\n", "")
+        with self.assertRaisesRegex(GateError, "missing test result"):
+            replay(row + trace, "", "ok")
+        with self.assertRaisesRegex(GateError, "exit 7"):
+            require_success(*replay(row, trace, "ok", 7))
+
     def test_real_libtest_panic_inventory_and_results(self):
         import subprocess
         from ci_rust_shards import inventory, require_success
