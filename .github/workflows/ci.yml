@@ -415,7 +415,7 @@ jobs:
   # Private manual runs retain one heavy native runner, instead of multiplying
   # paid compilation/setup across the public matrix. Portable gate stays mandatory.
   rust-serial:
-    name: ${{ (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && 'Rust tests (private manual, serial)' || 'CI diagnostic - deferred rust-serial' }}
+    name: Rust tests (private manual, serial)
     needs: manual_mode
     if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || (needs.manual_mode.result == 'success' && needs.manual_mode.outputs.mode == 'full')) && (github.event.repository.private && github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-24.04
