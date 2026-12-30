@@ -145,6 +145,9 @@ pub(super) fn native_pixels(
     size_points: egui::Vec2,
 ) -> ([u32; 2], Vec<u8>) {
     use menrva_gpu::wgpu;
+    let sets = std::mem::take(&mut out.textures_delta.set);
+    let frees = std::mem::take(&mut out.textures_delta.free);
+    assert!(out.textures_delta.is_empty());
     let ppp = out.pixels_per_point;
     let size = [(size_points.x * ppp).round() as u32, (size_points.y * ppp).round() as u32];
     let format = wgpu::TextureFormat::Rgba8Unorm;
@@ -159,7 +162,7 @@ pub(super) fn native_pixels(
         view_formats: &[],
     });
     let mut renderer = egui_wgpu::Renderer::new(&gpu.device, format, egui_wgpu::RendererOptions::default());
-    for (id, deltas) in std::mem::take(&mut out.textures_delta.set) {
+    for (id, deltas) in sets {
         for delta in &deltas {
             crate::interface_pass::upload(&mut renderer, gpu, id, delta);
         }
@@ -180,5 +183,8 @@ pub(super) fn native_pixels(
     .expect("native interface mesh rendering"); // i18n: literal — native test diagnostic.
     gpu.queue.submit(uploads.into_iter().chain([encoder.finish()]));
     let pixels = menrva_gpu::read_texture(gpu, &target, size[0], size[1]).unwrap();
+    for id in frees {
+        renderer.free_texture(&id);
+    }
     (size, pixels)
 }
