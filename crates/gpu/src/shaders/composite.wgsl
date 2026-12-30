@@ -359,6 +359,14 @@ fn fs_layer(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     return layer_color(vec2<i32>(pos.xy));
 }
 
+// Only a trace's already composited source with the plain-layer uniform.
+// Same source texel and opacity multiplication as layer_color; the normal
+// fixed-function over blend and attachment format are unchanged.
+@fragment
+fn fs_trace_fade(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    return textureLoad(layer_tex, vec2<i32>(pos.xy), 0) * lu.opacity;
+}
+
 // other modes: read what is below and write the result. In a clipping group a layer blends onto
 // the base as if that were opaque and shows as much as the base does, the base's alpha kept (as
 // alpha lock paints); the base itself is written as it is.

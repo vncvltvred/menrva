@@ -2575,6 +2575,20 @@ impl Default for LayerUniform {
     }
 }
 
+/// A trace fades an already composited RGBA8 picture, not an editable layer.
+/// Only the plain-source case has the same result without the layer's other work.
+fn trace_fade_eligible(u: &LayerUniform) -> bool {
+    (0.0..=1.0).contains(&u.opacity)
+        && u.blend == BlendMode::Normal.id()
+        && u.stroke_mode == STROKE_NONE
+        && u.stroke_opacity == 0.0
+        && u.stroke_on_mask == 0.0
+        && u.masked == 0.0
+        && u.clipped == CLIP_NONE
+        && u.clip_masked == 0.0
+        && u.tint == [0.0; 4]
+}
+
 /// An onion skin's colour as a layer's tint: its pixels take the colour, as covering as they
 /// were; black (the colours' start) leaves the frame in its own colours.
 fn onion_tint(color: [f32; 3]) -> [f32; 4] {
@@ -5029,6 +5043,8 @@ pub(crate) struct Pipelines {
     compute: Option<ComputePipelines>,
     fragments: Option<fragments::FragmentPipelines>,
     layer: wgpu::RenderPipeline,
+    /// A trace's already composited source, with no stroke, tint, clip or mask applied again.
+    trace_fade: wgpu::RenderPipeline,
     /// A normal layer clipped to its base, drawn onto it in their clipping group.
     layer_atop: wgpu::RenderPipeline,
     blend: wgpu::RenderPipeline,
@@ -10889,15 +10905,15 @@ impl Canvas {
             let faded_bind = self.quad_masked(gpu, [&self.composite_view, blank, blank, blank], blank, blank);
             {
                 // Both draws write the same scissor of the trace, and neither
-                // samples it. Keep their original shaders and fixed-function
-                // blend, without storing and reloading the attachment between.
+                // samples it. Keep the fixed-function blends and only specialize
+                // the plain-source fade, without storing and reloading between.
                 let mut pass = render_pass(encoder, "trace background and fade", &trace.view, wgpu::LoadOp::Load);
                 scissor(&mut pass, rect);
                 pass.set_pipeline(&self.pipelines.solid);
                 pass.set_bind_group(0, background_bind, &[]);
                 pass.set_bind_group(1, &self.uniform_bind, &[background_offset]);
                 pass.draw(0..3, 0..1);
-                pass.set_pipeline(&self.pipelines.layer);
+                pass.set_pipeline(self.pipelines.trace_faded_layer(&faded));
                 pass.set_bind_group(0, &faded_bind, &[]);
                 pass.set_bind_group(1, &self.uniform_bind, &[faded_offset]);
                 pass.draw(0..3, 0..1);
@@ -20503,6 +20519,10 @@ pub fn textures_bytes(textures: &[wgpu::Texture]) -> u64 {
 }
 
 impl Pipelines {
+    fn trace_faded_layer(&self, uniform: &LayerUniform) -> &wgpu::RenderPipeline {
+        if trace_fade_eligible(uniform) { &self.trace_fade } else { &self.layer }
+    }
+
     /// Goes without the compute passes, the fragment passes made in their place, as on a GPU
     /// without them: where the device's smudge windows came out wrong (see `window_check.rs`),
     /// found as these were made.
@@ -21325,6 +21345,7 @@ impl Pipelines {
         };
         Pipelines {
             layer: full("layer", "fs_layer", Some(PREMULTIPLIED_OVER)),
+            trace_fade: full("trace fade", "fs_trace_fade", Some(PREMULTIPLIED_OVER)),
             layer_atop: full("layer atop", "fs_layer", Some(ATOP)),
             blend: full("blend", "fs_blend", None),
             filter_layer: full("filter layer", "fs_filter", None),
@@ -24261,6 +24282,129 @@ fn start_reading_part_in(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn trace_fade_specialization_is_reserved_for_a_plain_composite() {
+        use super::{CLIP_BY_BASE, LayerUniform, STROKE_PAINT, trace_fade_eligible};
+        use menrva_engine::document::BlendMode;
+        let base = LayerUniform::default();
+        for opacity in [0.0, 1.0 / 255.0, 0.3, 0.5, 254.0 / 255.0, 1.0] {
+            assert!(trace_fade_eligible(&LayerUniform { opacity, ..base }));
+        }
+        for u in [
+            LayerUniform { opacity: f32::NAN, ..base },
+            LayerUniform { opacity: f32::INFINITY, ..base },
+            LayerUniform { opacity: -0.01, ..base },
+            LayerUniform { opacity: 1.01, ..base },
+            LayerUniform { blend: BlendMode::Multiply.id(), ..base },
+            LayerUniform { stroke_mode: STROKE_PAINT, ..base },
+            LayerUniform { stroke_opacity: 0.5, ..base },
+            LayerUniform { stroke_on_mask: 1.0, ..base },
+            LayerUniform { masked: 1.0, ..base },
+            LayerUniform { clipped: CLIP_BY_BASE, ..base },
+            LayerUniform { clip_masked: 1.0, ..base },
+            LayerUniform { tint: [0.2, 0.4, 0.6, 0.7], ..base },
+        ] {
+            assert!(!trace_fade_eligible(&u));
+        }
+    }
+
+    #[test]
+    fn native_trace_fade_matches_the_generic_layer_at_all_opacities_and_scissors() {
+        use super::{
+            Canvas, IRect, LAYER_FORMAT, LayerUniform, UniformData, render_pass, scissor, start_reading, texture,
+        };
+        use crate::{Gpu, wgpu};
+        use menrva_engine::document::Document;
+        let require_software = std::env::var_os("PROCRAFT_REQUIRE_SOFTWARE_VULKAN").is_some();
+        let gpu = match Gpu::headless() {
+            Ok(gpu) => gpu,
+            Err(error) => {
+                assert!(!require_software, "CI software Vulkan device is unavailable: {error}");
+                eprintln!("skipped: trace fade witness needs a headless GPU: {error}");
+                return;
+            }
+        };
+        if require_software {
+            let info = gpu.adapter.get_info();
+            assert_eq!(info.backend, wgpu::Backend::Vulkan);
+            assert_eq!(info.device_type, wgpu::DeviceType::Cpu);
+        }
+        let (w, h) = (19u32, 11u32);
+        let mut doc = Document::new(w, h);
+        let id = doc.current();
+        let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+        let rgba: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let a = [0u8, 1, 127, 128, 254, 255][i as usize % 6];
+                [a, a / 3, a.saturating_sub(1), a]
+            })
+            .collect();
+        canvas.put_layer(id, rgba.clone());
+        canvas.render(&gpu, &mut doc, None);
+        assert_eq!(canvas.read_layer(&gpu, id).unwrap(), rgba);
+        let source = &canvas.layers.get(&id).unwrap().view;
+        let blank = &canvas.stroke_view;
+        let bind = canvas.quad_masked(&gpu, [source, blank, blank, blank], blank, blank);
+        let full = IRect::from_size(w, h);
+        let draw = |uniform: LayerUniform,
+                    background: wgpu::Color,
+                    rect: IRect,
+                    pipeline: &wgpu::RenderPipeline,
+                    binding: &wgpu::BindGroup| {
+            let target = texture(&gpu, "trace fade witness", w, h, LAYER_FORMAT);
+            let view = target.create_view(&Default::default());
+            let mut uniforms = UniformData::default();
+            let offset = uniforms.push(&uniform);
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            {
+                let mut pass = render_pass(&mut encoder, "trace fade witness", &view, wgpu::LoadOp::Clear(background));
+                scissor(&mut pass, rect);
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, binding, &[]);
+                pass.set_bind_group(1, &canvas.uniform_bind, &[offset]);
+                pass.draw(0..3, 0..1);
+            }
+            canvas.write_uniforms(&gpu, &uniforms);
+            gpu.queue.submit([encoder.finish()]);
+            start_reading(&gpu, &target, w, h).pixels().unwrap()
+        };
+        for opacity in [0.0, 1.0 / 255.0, 0.3, 0.5, 0.7, 254.0 / 255.0, 1.0] {
+            let uniform = LayerUniform { opacity, ..Default::default() };
+            let chosen = canvas.pipelines.trace_faded_layer(&uniform);
+            assert!(std::ptr::eq(chosen, &canvas.pipelines.trace_fade));
+            for background in
+                [wgpu::Color::TRANSPARENT, wgpu::Color::WHITE, wgpu::Color { r: 0.125, g: 0.25, b: 0.375, a: 0.5 }]
+            {
+                for rect in [full, IRect::new(3, 4, 17, 9)] {
+                    let generic = draw(uniform, background, rect, &canvas.pipelines.layer, &bind);
+                    let faded = draw(uniform, background, rect, chosen, &bind);
+                    assert_eq!(generic, faded, "trace fade: {opacity}, {background:?}, {rect:?}");
+                    if opacity == 1.0 && rect == full && background == wgpu::Color::TRANSPARENT {
+                        assert_eq!(faded, rgba);
+                    }
+                }
+            }
+        }
+        // Force nontrivial input for every disallowed layer operation. Their
+        // actual chosen pipeline remains generic; a wrongly selected fade
+        // would produce a visibly different answer in this disposable fixture.
+        let rich = canvas.quad_masked(&gpu, [source, source, source, blank], source, source);
+        for u in [
+            LayerUniform { opacity: 0.5, masked: 1.0, ..Default::default() },
+            LayerUniform { opacity: 0.5, clipped: super::CLIP_BY_BASE, ..Default::default() },
+            LayerUniform { opacity: 0.5, stroke_mode: super::STROKE_PAINT, stroke_opacity: 1.0, ..Default::default() },
+            LayerUniform { opacity: 0.5, tint: [0.2, 0.4, 0.6, 0.7], ..Default::default() },
+        ] {
+            let chosen = canvas.pipelines.trace_faded_layer(&u);
+            assert!(std::ptr::eq(chosen, &canvas.pipelines.layer));
+            let generic = draw(u, wgpu::Color::TRANSPARENT, full, &canvas.pipelines.layer, &rich);
+            assert_eq!(draw(u, wgpu::Color::TRANSPARENT, full, chosen, &rich), generic);
+            assert_ne!(draw(u, wgpu::Color::TRANSPARENT, full, &canvas.pipelines.trace_fade, &rich), generic);
+        }
+        assert_eq!(canvas.read_layer(&gpu, id).unwrap(), rgba);
+        assert_eq!(gpu.errors(), 0);
+    }
+
     #[test]
     fn row_end_region_keeps_both_edges_and_the_last_short_stretch() {
         use super::{IRect, row_end_region};
