@@ -248,6 +248,14 @@ impl FlightProbeBook {
         Self { thread, rows: Vec::new(), native_sites: Vec::new(), longest_share: None }
     }
 
+    fn read_native_totals(&self) -> [(u64, u64); READ_NATIVE_STAGES.len()] {
+        READ_NATIVE_STAGES.map(|kind| {
+            self.rows.iter().filter(|row| row.kind == kind).fold((0u64, 0u64), |(calls, us), row| {
+                (calls.saturating_add(row.calls), us.saturating_add(row.total_us))
+            })
+        })
+    }
+
     fn guarded_submit_us(&self) -> u64 {
         self.rows.iter().find(|r| r.guarded && r.kind == FlightProbeKind::NativeSubmit).map_or(0, |r| r.total_us)
     }
@@ -375,6 +383,157 @@ impl Drop for FlightProbeBook {
 
 thread_local! {
     static FLIGHT_PROBE_BOOK: std::cell::RefCell<Option<FlightProbeBook>> = const { std::cell::RefCell::new(None) };
+}
+
+// A separate numeric-only observer: readback stages never enter the generic
+// flight book or create a thread label or source-location row.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ReadStage {
+    Layer,
+    Buffer,
+    Allocate,
+    Encode,
+    Submit,
+    Scope,
+    Map,
+}
+
+const READ_STAGES: [ReadStage; 7] = [
+    ReadStage::Layer,
+    ReadStage::Buffer,
+    ReadStage::Allocate,
+    ReadStage::Encode,
+    ReadStage::Submit,
+    ReadStage::Scope,
+    ReadStage::Map,
+];
+const READ_NATIVE_STAGES: [FlightProbeKind; 5] = [
+    FlightProbeKind::NativeSubmit,
+    FlightProbeKind::ModelQueue,
+    FlightProbeKind::PublishBook,
+    FlightProbeKind::MarkerRegister,
+    FlightProbeKind::ThrottleWall,
+];
+type ReadTotals = [(u64, u64); READ_STAGES.len()];
+type ReadNativeTotals = [(u64, u64); READ_NATIVE_STAGES.len()];
+
+struct ReadLot {
+    prior: Duration,
+    body: Duration,
+    candidates: usize,
+    reads: usize,
+    totals: ReadTotals,
+    native: ReadNativeTotals,
+}
+
+struct ReadLotBook {
+    active: Option<ReadTotals>,
+    longest: Option<ReadLot>,
+}
+
+impl Drop for ReadLotBook {
+    fn drop(&mut self) {
+        use std::fmt::Write as _;
+        use std::io::Write as _;
+        let Some(lot) = &self.longest else { return };
+        let mut message = format!(
+            "FLIGHT READ LOT prior_ns={} body_ns={} candidates={} reads={}",
+            lot.prior.as_nanos(),
+            lot.body.as_nanos(),
+            lot.candidates,
+            lot.reads
+        );
+        for (kind, (calls, us)) in READ_STAGES.into_iter().zip(lot.totals) {
+            let _ = write!(message, " Read{kind:?}={calls}/{us}");
+        }
+        for (kind, (calls, us)) in READ_NATIVE_STAGES.into_iter().zip(lot.native) {
+            let _ = write!(message, " {kind:?}={calls}/{us}");
+        }
+        message.push('\n');
+        let _ = std::io::stderr().lock().write_all(message.as_bytes());
+    }
+}
+
+thread_local! {
+    static READ_LOT_BOOK: std::cell::RefCell<ReadLotBook> = const {
+        std::cell::RefCell::new(ReadLotBook { active: None, longest: None })
+    };
+}
+
+fn native_read_totals() -> Option<ReadNativeTotals> {
+    // Read only the existing generic book, never create it for this observer.
+    FLIGHT_PROBE_BOOK
+        .try_with(|slot| {
+            let slot = slot.try_borrow().ok()?;
+            Some(slot.as_ref().map_or([(0, 0); READ_NATIVE_STAGES.len()], FlightProbeBook::read_native_totals))
+        })
+        .ok()?
+}
+
+pub(crate) struct ReadStageProbe {
+    kind: ReadStage,
+    began: Option<Instant>,
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+pub(crate) fn read_stage(kind: ReadStage) -> ReadStageProbe {
+    let active = flight_enabled()
+        && READ_LOT_BOOK.try_with(|slot| slot.try_borrow().is_ok_and(|book| book.active.is_some())).unwrap_or(false);
+    ReadStageProbe { kind, began: active.then(Instant::now), _thread: std::marker::PhantomData }
+}
+
+impl Drop for ReadStageProbe {
+    fn drop(&mut self) {
+        let Some(began) = self.began else { return };
+        let us = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let _ = READ_LOT_BOOK.try_with(|slot| {
+            let Ok(mut book) = slot.try_borrow_mut() else { return };
+            let Some((calls, total)) = book.active.as_mut().and_then(|totals| totals.get_mut(self.kind as usize))
+            else {
+                return;
+            };
+            *calls = calls.saturating_add(1);
+            *total = total.saturating_add(us);
+        });
+    }
+}
+
+struct ReadLotScope {
+    before: ReadNativeTotals,
+    active: bool,
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl ReadLotScope {
+    fn finish(mut self, prior: Duration, body: Duration, candidates: usize, reads: usize) {
+        let Some(mut native) = native_read_totals() else { return };
+        for ((calls, us), (n, t)) in native.iter_mut().zip(self.before) {
+            *calls = calls.saturating_sub(n);
+            *us = us.saturating_sub(t);
+        }
+        let _ = READ_LOT_BOOK.try_with(|slot| {
+            let Ok(mut book) = slot.try_borrow_mut() else { return };
+            let Some(totals) = book.active.take() else { return };
+            self.active = false;
+            if book.longest.as_ref().is_some_and(|lot| lot.prior.saturating_add(lot.body) >= prior.saturating_add(body))
+            {
+                return;
+            }
+            book.longest = Some(ReadLot { prior, body, candidates, reads, totals, native });
+        });
+    }
+}
+
+impl Drop for ReadLotScope {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = READ_LOT_BOOK.try_with(|slot| {
+                if let Ok(mut book) = slot.try_borrow_mut() {
+                    book.active = None;
+                }
+            });
+        }
+    }
 }
 
 pub(crate) struct FlightProbeSpan {
@@ -625,6 +784,31 @@ pub struct Queue {
 }
 
 impl Queue {
+    /// Test observer for a changed-layer lot. Report on its original thread
+    /// after releasing the canvas; a dropped reporter cancels observation.
+    #[doc(hidden)]
+    pub fn read_lot_probe() -> Option<impl FnOnce(Duration, Duration, usize, usize)> {
+        if !flight_enabled() || std::thread::current().name() != Some("autosave") {
+            return None;
+        }
+        let before = native_read_totals()?;
+        let active = READ_LOT_BOOK
+            .try_with(|slot| {
+                let Ok(mut book) = slot.try_borrow_mut() else { return false };
+                if book.active.is_some() {
+                    return false;
+                }
+                book.active = Some([(0, 0); READ_STAGES.len()]);
+                true
+            })
+            .ok()?;
+        if !active {
+            return None;
+        }
+        let scope = ReadLotScope { before, active, _thread: std::marker::PhantomData };
+        Some(move |prior, body, candidates, reads| scope.finish(prior, body, candidates, reads))
+    }
+
     pub(crate) fn new(queue: wgpu::Queue, device: wgpu::Device, steps: Steps, lost: Arc<AtomicBool>) -> Queue {
         Queue { queue, device, in_flight: Arc::default(), lost, notes: Arc::default(), steps, refuses: Arc::default() }
     }

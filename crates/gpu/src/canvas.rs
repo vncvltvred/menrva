@@ -20024,6 +20024,7 @@ impl Canvas {
 
     /// Starts reading a layer's pixels back (premultiplied RGBA8): see [`Readback`].
     pub fn start_reading_layer(&self, gpu: &Gpu, id: LayerId) -> Result<Readback, GpuError> {
+        let _layer = crate::sent::read_stage(crate::sent::ReadStage::Layer);
         // a parked layer's compressed rows taken as they are, decoded once the pixels are waited for
         if let Some(parked) = self.parked.get(&id).filter(|_| !self.layers.contains_key(&id)) {
             return Ok(Readback::Packed(Packed { parked: parked.clone(), width: self.width, height: self.height }));
@@ -24271,7 +24272,10 @@ fn start_reading_part_in(
     let row = width as usize * 4;
     let padded = usize::try_from(padded_row(width)).unwrap_or(usize::MAX);
     let size = padded_row(width).saturating_mul(u64::from(height));
+    let checkout = crate::sent::read_stage(crate::sent::ReadStage::Buffer);
     let buffer = gpu.readback_buffer(size);
+    drop(checkout);
+    let encode = crate::sent::read_stage(crate::sent::ReadStage::Encode);
     // a texture there was no memory for (or one its device let go) copies nothing, and the buffer
     // would give back what it held before, another layer's pixels perhaps: the read fails instead
     let invalid = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -24296,10 +24300,16 @@ fn start_reading_part_in(
         let _ = pollster::block_on(invalid.pop());
         return Readback::Failed("no room for a render completion proof".into());
     }
+    drop(encode);
+    let submit = crate::sent::read_stage(crate::sent::ReadStage::Submit);
     gpu.queue.submit([encoder.finish()]);
+    drop(submit);
+    let validation = crate::sent::read_stage(crate::sent::ReadStage::Scope);
     if let Some(e) = pollster::block_on(invalid.pop()) {
         return Readback::Failed(e.to_string());
     }
+    drop(validation);
+    let _map = crate::sent::read_stage(crate::sent::ReadStage::Map);
     Readback::started(gpu, buffer, size, row, padded, mark)
 }
 

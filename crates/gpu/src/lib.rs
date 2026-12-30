@@ -1452,6 +1452,7 @@ impl Gpu {
             return kept.swap_remove(i);
         }
         drop(kept);
+        let _allocate = sent::read_stage(sent::ReadStage::Allocate);
         self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("readback"),
             size,

@@ -1981,9 +1981,17 @@ impl CanvasSession {
             if !ahead.await_lot(&self.shared) {
                 return Ok(());
             }
+            #[cfg(test)]
+            let trace;
             let reads = {
                 let st = self.shared.lock();
                 let Some(canvas) = st.canvas.as_ref() else { return Ok(()) };
+                // The lock records its holder before draining queued input. Include that
+                // time separately, then restrict the flight counters to this lot.
+                #[cfg(test)]
+                let probe = menrva_gpu::Queue::read_lot_probe().and_then(|report| {
+                    self.shared.holder.taken_ago().map(|prior| (report, prior, std::time::Instant::now()))
+                });
                 let mut reads = Vec::new();
                 for &id in lot {
                     // The material edit may have begun since the first look.
@@ -2000,8 +2008,16 @@ impl CanvasSession {
                     let Ok(read) = canvas.start_reading_layer(&gpu, id) else { continue };
                     reads.push((id, on, version, read));
                 }
+                #[cfg(test)]
+                {
+                    trace = probe.map(|(report, prior, began)| (report, prior, began.elapsed()));
+                }
                 reads
             };
+            #[cfg(test)]
+            if let Some((report, prior, body)) = trace {
+                report(prior, body, lot.len(), reads.len());
+            }
             for (id, canvas, version, read) in reads {
                 let rgba = read.pixels().map_err(|e| file_error(crate::message!("reading a layer"), e))?;
                 let hash = pixels_hash(&rgba);
