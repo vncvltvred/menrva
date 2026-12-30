@@ -887,6 +887,9 @@ mod tests {
         assert!(state.second_refusal.is_none());
         assert_eq!(state.second.len(), 64);
         assert!(state.copy.is_none(), "corrected new exact source still requires Calculate");
+        // Calculate was registered disabled before the editor accepted the correction.
+        // Publish its enabled widget for egui's next-pass pointer hit test.
+        let _ = frame(&mut state, vec![]);
         let _ = click!(calculate);
         let p = state.plan.as_ref().unwrap();
         assert_eq!(p.key.second, Some(next_second));
