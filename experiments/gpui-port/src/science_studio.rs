@@ -588,19 +588,44 @@ pub enum Reading {
     Cell(Box<Material>),
 }
 
+// A refusal has no Reading to identify its source. Keep the original
+// typed request and its outcome together across worker delivery.
+#[derive(Clone, Debug)]
+struct Completion {
+    study: Study,
+    result: Result<Reading, String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Publication {
     edition: Edition,
     inbox: Weak<OnceLock<Request>>,
     available: Available,
-    result: Option<Result<Reading, String>>,
+    completed: Option<Completion>,
 }
 impl Publication {
     pub fn available(&self) -> &Available {
         &self.available
     }
     pub fn result(&self) -> Option<Result<&Reading, &str>> {
-        self.result.as_ref().map(|r| r.as_ref().map_err(String::as_str))
+        self.completed.as_ref().map(|c| c.result.as_ref().map_err(String::as_str))
+    }
+    fn refusal_label(&self) -> Option<String> {
+        let Completion { study, result: Err(reason) } = self.completed.as_ref()? else {
+            return None;
+        };
+        let name = match *study {
+            Study::Regions { source, areas, ground } => {
+                format!("Value and contrast · {} · {} · {}", source_name(source), areas.label(), ground.label())
+            }
+            Study::Palette { source, areas, ground, part } => {
+                format!("Palette {part:?} · {} · {} · {}", source_name(source), areas.label(), ground.label())
+            }
+            Study::Shadow { light, percent } => format!("Shadow · atlas index {light} · {percent}% light"),
+            Study::NeutralShadow { light } => format!("Shadow · atlas index {light} · N 8/ to N 5/"),
+            Study::Cell([x, y]) => format!("Spectral cell · x {x} y {y}"),
+        };
+        Some(format!("Last request · {name}\n{reason}"))
     }
     pub fn number(&self) -> u64 {
         self.edition.number
@@ -650,7 +675,7 @@ impl Host {
             port: Arc::downgrade(&lease),
             cell: None,
         };
-        let published = Publication { edition, inbox: Arc::downgrade(&host.inbox), available, result: None };
+        let published = Publication { edition, inbox: Arc::downgrade(&host.inbox), available, completed: None };
         (host, Port { _lease: lease, published, pending: false })
     }
 
@@ -681,23 +706,25 @@ impl Host {
     fn publish(
         &mut self,
         input: Inputs<'_>,
-        mut result: Option<Result<Reading, String>>,
+        mut completed: Option<Completion>,
         cell: Option<CapturedCell>,
     ) -> Result<Publication, HostError> {
         let target = input.session.native_atlas_target();
         let available = Available::read(input);
-        if matches!(result, Some(Ok(_)))
+        if let Some(c) = &mut completed
+            && c.result.is_ok()
             && (self.target != target
                 || self.available != available
                 || cell.as_ref().is_some_and(|c| !input.session.wet_optical_capture_current(c))
                 || !input_settled(input.session))
         {
-            result = Some(Err("The document or study source changed. Sample again.".into()));
+            c.result = Err("The document or study source changed. Sample again.".into());
         }
         self.edition = self.edition.next().ok_or(HostError::Exhausted)?;
         self.target = target;
         self.available = available;
-        self.cell = if matches!(result, Some(Ok(Reading::Cell(_)))) { cell } else { None };
+        self.cell =
+            if matches!(&completed, Some(Completion { result: Ok(Reading::Cell(_)), .. })) { cell } else { None };
         // A reset can reach the port before the old wake reaches the host.
         // Even a send racing this reset can fill only the previous edition's slot.
         self.inbox = Arc::new(OnceLock::new());
@@ -705,7 +732,7 @@ impl Host {
             edition: self.edition.clone(),
             inbox: Arc::downgrade(&self.inbox),
             available: self.available.clone(),
-            result,
+            completed,
         })
     }
 
@@ -727,6 +754,7 @@ impl Host {
             self.inbox = Arc::default();
             return Err(HostError::Exhausted);
         }
+        let study = request.study;
         let session = input.session;
         let mut capture = None;
         let result = if !settled || !input_settled(session) {
@@ -734,9 +762,9 @@ impl Host {
         } else if self.target != session.native_atlas_target() || self.available != Available::read(input) {
             Err("The study source changed. Review the new source and sample again.".into())
         } else {
-            self.measure(session, request.study, &mut capture)
+            self.measure(session, study, &mut capture)
         };
-        self.publish(input, Some(result), capture).map(Some)
+        self.publish(input, Some(Completion { study, result }), capture).map(Some)
     }
 
     fn measure(
@@ -2435,13 +2463,13 @@ impl ScienceStudio {
         if self.port.pending() {
             let waiting = "Waiting for a settled sample…";
             panel = panel.child(self.note(waiting).id("study-status").role(Role::Status).aria_label(waiting));
-        } else if let Some(reason) = self.notice.or_else(|| self.port.published.result().and_then(Result::err)) {
+        } else if let Some(reason) = self.notice.map(str::to_owned).or_else(|| self.port.published.refusal_label()) {
             panel = panel.child(
-                self.note(reason.to_owned())
+                self.note(reason.clone())
                     .text_color(rgb(self.colors.error))
                     .id("study-status")
                     .role(Role::Status)
-                    .aria_label(reason.to_owned()),
+                    .aria_label(reason),
             );
         }
         panel
@@ -2651,6 +2679,7 @@ mod session_tests {
         let later = host.invalidate(input).map_err(|e| format!("{e:?}"))?;
         assert!(port.request(cell).is_err() && !port.pending());
         assert!(port.acknowledge(later));
+        assert!(port.published().refusal_label().is_none());
         port.request(cell)?;
         assert!(port.pending());
         drop(port);
@@ -2697,6 +2726,25 @@ mod session_tests {
         assert!(matches!(changed.result(), Some(Err(_))));
         assert!(port.acknowledge(changed));
         let before = (session.color(), session.edits(), session.reference_picture());
+        // A one-row proxy gives the same core refusal for both visible
+        // requests. A later change of layout or ground cannot identify it.
+        let source = ScientificSource::Reference(0);
+        let areas = Areas::TopBottom;
+        let ground = Ground::White;
+        let reason = menrva_core::scientific_analysis::AnalysisError::InvalidRegion.to_string();
+        for (study, operation) in [
+            (Study::Regions { source, areas, ground }, "Value and contrast"),
+            (Study::Palette { source, areas, ground, part: PalettePart::B }, "Palette B"),
+        ] {
+            port.request(study)?;
+            let denied = host.poll(input, true).map_err(|e| format!("{e:?}"))?.ok_or("missing split refusal")?;
+            assert!(matches!(denied.result(), Some(Err(e)) if e == reason.as_str()));
+            assert!(host.current(input, &denied) && port.acknowledge(denied));
+            assert_eq!(
+                port.published().refusal_label(),
+                Some(format!("Last request · {operation} · Stored reference 1 · Top / bottom · White\n{reason}"))
+            );
+        }
         port.request(ask)?;
         let next = host.poll(input, true).map_err(|e| format!("{e:?}"))?.ok_or("no result")?;
         assert!(host.current(input, &next));
@@ -2706,6 +2754,7 @@ mod session_tests {
         assert_eq!(stamp.source, ScientificSource::Reference(0));
         assert_eq!((sample.pixels, sample.a.1.included), ([3, 1], 1));
         assert!(port.acknowledge(next));
+        assert!(port.published().refusal_label().is_none());
         assert_eq!(before, (session.color(), session.edits(), session.reference_picture()));
         let palette = Study::Palette {
             source: ScientificSource::Reference(0),
