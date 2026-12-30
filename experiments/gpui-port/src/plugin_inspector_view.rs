@@ -1345,14 +1345,16 @@ impl<Owner: Copy + Eq> Gate<Owner> {
         context: Context<Owner>,
         host: &impl Host<Owner>,
     ) -> Result<Accepted<Owner>, Error> {
-        if self.current != Some(ticket.stamp)
-            || context.owner != ticket.stamp.owner
+        if self.current != Some(ticket.stamp) {
+            return Err(Error::Stale);
+        }
+        self.current = None;
+        if context.owner != ticket.stamp.owner
             || context.generation != ticket.stamp.generation
             || inventory.generation != ticket.stamp.generation
         {
             return Err(Error::Stale);
         }
-        self.current = None;
         let p = inventory.plugin(&ticket.identity.plugin).ok_or(Error::Missing)?;
         if p.info.version != ticket.identity.version {
             return Err(Error::Stale);
@@ -2559,10 +2561,24 @@ mod tests {
         let old = ticket(&first)?;
         let fresh = gate.project(&inventory, &mut state, projection()?, &host())?;
         assert!(matches!(gate.admit(old, &inventory, ctx(), &host()), Err(Error::Stale)));
-        let t = ticket(&fresh)?;
-        let mut foreign = ctx();
-        foreign.owner = 8;
-        assert!(matches!(gate.admit(t.clone(), &inventory, foreign, &host()), Err(Error::Stale)));
+        gate.admit(ticket(&fresh)?, &inventory, ctx(), &host())?;
+
+        let mut updated = input();
+        updated.before += 1;
+        updated.after = updated.before;
+        let updated = Inventory::from_readout(updated)?;
+        for (current, context) in [
+            (&inventory, Context { owner: 8, ..ctx() }),
+            (&inventory, Context { generation: updated.generation(), ..ctx() }),
+            (&updated, ctx()),
+        ] {
+            let view = gate.project(&inventory, &mut state, projection()?, &host())?;
+            let t = ticket(&view)?;
+            assert!(matches!(gate.admit(t.clone(), current, context, &host()), Err(Error::Stale)));
+            assert!(matches!(gate.admit(t, &inventory, ctx(), &host()), Err(Error::Stale)));
+        }
+
+        let t = ticket(&gate.project(&inventory, &mut state, projection()?, &host())?)?;
         let mut raw = input();
         let row = raw.live.iter_mut().find(|r| r.description.key == "art.alpha.stroke").ok_or(Error::Missing)?;
         row.evidence = Evidence::Registered(Registration { menu: 99, command: 99 });
