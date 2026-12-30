@@ -284,15 +284,24 @@ mod tests {
         let ids = ["5G 5/2", "N 8/", "5R 5/2"].map(|v| lookup_notation(v).unwrap());
         let mut state = State { open: true, pattern: Pattern::Columns, pitch: Pitch::Medium, ..Default::default() };
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(420., 640.));
-        let _ = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut texture_frames = Vec::new();
+        let mut observe = |out: &mut egui::FullOutput| {
+            let set = std::mem::take(&mut out.textures_delta.set);
+            let free = std::mem::take(&mut out.textures_delta.free);
+            texture_frames.push((set, free));
+            assert!(out.textures_delta.is_empty());
+        };
+        let mut initial = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             state.show(ui, 300., Id::unique("native weave clipping"), ids)
         });
+        observe(&mut initial);
         let clip = Rect::from_min_max(pos2(0., state.hits.plates.unwrap()[0].center().y), screen.max);
         let source = study(ids, state.pattern, state.pitch).unwrap().receipt();
-        let clipped = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut clipped = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             ui.set_clip_rect(clip);
             state.show(ui, 300., Id::unique("native weave clipping"), ids);
         });
+        observe(&mut clipped);
         // There must be no source-color grid mesh at all, not merely a
         // missing test handle on a cropped stimulus.
         let mut clipped_fills = Vec::new();
@@ -302,13 +311,15 @@ mod tests {
         let codes = study(ids, state.pattern, state.pitch).unwrap().rgb().map(|c| srgb(of_hex(c)));
         assert!(clipped_fills.iter().all(|(_, c)| !codes.contains(c)));
         assert!(state.hits.plates.is_none());
-        let _ = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut narrow = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             state.show(ui, 30., Id::unique("native weave clipping"), ids)
         });
+        observe(&mut narrow);
         assert!(state.hits.plates.is_none());
-        let out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             state.show(ui, 300., Id::unique("native weave clipping"), ids)
         });
+        observe(&mut out);
         assert!(state.hits.plates.is_some());
         let mut fills = Vec::new();
         for shape in &out.shapes {
@@ -316,6 +327,14 @@ mod tests {
         }
         assert!(!fills.is_empty());
         assert_eq!(study(ids, state.pattern, state.pitch).unwrap().receipt(), source);
+        assert_eq!(texture_frames.len(), 4);
+        let atlas = egui::TextureId::default();
+        let initial = texture_frames.first().and_then(|(set, _)| set.get(&atlas)).unwrap();
+        let upload = initial.first().unwrap();
+        assert!(upload.is_whole());
+        let egui::ImageData::Color(image) = &upload.image;
+        assert_eq!(image.pixels.first(), Some(&egui::Color32::WHITE));
+        assert!(texture_frames.iter().all(|(_, free)| !free.contains(&atlas)));
         eprintln!("NATIVE PATTERNED SURROUND PARTIAL AND TOO-SMALL REFUSAL AND RESTORATION EXECUTED");
     }
 
@@ -326,9 +345,10 @@ mod tests {
         crate::look::install_fonts(&ctx);
         let ids = ["5G 5/2", "N 8/", "5R 5/2"].map(|v| lookup_notation(v).unwrap());
         let mut turn = 0;
+        let mut texture_frames = Vec::new();
         let mut frame = |s: &mut State, ids, events| {
             turn += 1;
-            ctx.run_ui(
+            let mut out = ctx.run_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(650., 800.))),
                     time: Some(f64::from(turn) / 60.),
@@ -336,7 +356,13 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| s.show(ui, 300., Id::unique("native weave"), ids),
-            )
+            );
+            // Keep the texture commands for each input frame alongside the shapes and clipboard evidence.
+            let set = std::mem::take(&mut out.textures_delta.set);
+            let free = std::mem::take(&mut out.textures_delta.free);
+            texture_frames.push((set, free));
+            assert!(out.textures_delta.is_empty());
+            out
         };
         let pointer = |at, pressed| {
             vec![
@@ -402,6 +428,15 @@ mod tests {
         let _ = frame(&mut s, ids, vec![]);
         assert!(s.hits.plates.is_some());
         assert_eq!((s.pattern, s.pitch), (Pattern::Checker, Pitch::Coarse));
+        // Warmup, four press/release pairs, two inspections, refusal and recovery.
+        assert_eq!(texture_frames.len(), 13);
+        let atlas = egui::TextureId::default();
+        let initial = texture_frames.first().and_then(|(set, _)| set.get(&atlas)).unwrap();
+        let upload = initial.first().unwrap();
+        assert!(upload.is_whole());
+        let egui::ImageData::Color(image) = &upload.image;
+        assert_eq!(image.pixels.first(), Some(&egui::Color32::WHITE));
+        assert!(texture_frames.iter().all(|(_, free)| !free.contains(&atlas)));
         eprintln!("NATIVE PATTERNED SURROUND ACTUAL PLATES, INPUT AND COPY EXECUTED");
     }
 }

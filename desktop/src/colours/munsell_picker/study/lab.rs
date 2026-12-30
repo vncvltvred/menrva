@@ -729,7 +729,15 @@ mod tests {
                     picker.context_lab(ui, width, Id::unique("native circular device phase"), id, 0x35547B);
                 })
             };
+            let take_textures = |out: &mut egui::FullOutput| {
+                let set = std::mem::take(&mut out.textures_delta.set);
+                let free = std::mem::take(&mut out.textures_delta.free);
+                assert!(out.textures_delta.is_empty());
+                (set, free)
+            };
             let mut out = frame(&mut picker, None);
+            // Keep the real commands safe across geometry checks, then submit the complete frame.
+            let (mut uploads, mut frees) = take_textures(&mut out);
             let original = picker.study.context.hits.circles.expect("initial complete actual field pair");
             let mut viewport = None;
             if compact {
@@ -738,8 +746,11 @@ mod tests {
                 let clip = Rect::from_min_size(pos2(0., original.row.top() - 1.), vec2(drawing.x, 104.));
                 let mut delta = std::mem::take(&mut out.textures_delta);
                 out = frame(&mut picker, Some(clip));
+                delta.set = uploads;
+                delta.free = frees;
                 delta.append(std::mem::take(&mut out.textures_delta));
                 out.textures_delta = delta;
+                (uploads, frees) = take_textures(&mut out);
                 viewport = Some(clip);
             }
             assert_eq!(out.pixels_per_point, ppp);
@@ -788,6 +799,11 @@ mod tests {
                         .any(|(p, r, c)| *p == at && (*r / radius - size.ratio()).abs() < 1e-5 && *c == sample)
                 );
             }
+            let atlas = egui::TextureId::default();
+            let first = uploads.get(&atlas).and_then(|deltas| deltas.first()).unwrap();
+            assert!(first.is_whole());
+            out.textures_delta.set = uploads;
+            out.textures_delta.free = frees;
             let (screen, pixels) = native_pixels(&gpu, &ctx, out, drawing);
             let pixel = |p: Pos2, dx: i32, dy: i32| {
                 let x = p.x.floor() as i32 + dx;
@@ -840,15 +856,21 @@ mod tests {
             // Context must remove those now-incomplete stimuli entirely,
             // rather than display one unfairly clipped comparison.
             let clip = Rect::from_min_size(pos2(0., pair.row.center().y), vec2(drawing.x, 104.));
-            let cut = frame(&mut picker, Some(clip));
+            let mut cut = frame(&mut picker, Some(clip));
+            let cut_textures = take_textures(&mut cut);
             assert!(picker.study.context.hits.circles.is_none());
             let mut circles = Vec::new();
             for s in &cut.shapes {
                 collect(&s.shape, &mut circles);
             }
             assert!(circles.is_empty());
-            let _ = frame(&mut picker, None);
+            let mut restored = frame(&mut picker, None);
+            let restored_textures = take_textures(&mut restored);
             assert!(picker.study.context.hits.circles.is_some());
+            for (set, free) in [cut_textures, restored_textures] {
+                assert!(set.values().all(|changes| !changes.is_empty()));
+                assert!(!free.contains(&atlas));
+            }
         }
         assert_eq!(gpu.errors(), 0);
         eprintln!("NATIVE CONTEXT CIRCLES ACTUAL WGPU PHASE, AA, COMPACT FIT AND CLIPPING EXECUTED");

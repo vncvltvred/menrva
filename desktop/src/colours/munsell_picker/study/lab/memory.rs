@@ -415,9 +415,10 @@ mod tests {
         colours.munsell.sync(current);
         colours.munsell.candidate = Some(candidate);
         let mut turn = 0;
+        let mut texture_frames = Vec::new();
         let mut frame = |colours: &mut Colours, events| {
             turn += 1;
-            ctx.run_ui(
+            let mut out = ctx.run_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(700., 1200.))),
                     time: Some(f64::from(turn) / 60.),
@@ -425,7 +426,13 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| colours.munsell.context_lab(ui, 300., Id::unique("familiar shape context"), candidate, current),
-            )
+            );
+            // Keep the texture commands for each input frame alongside the shapes and clipboard evidence.
+            let set = std::mem::take(&mut out.textures_delta.set);
+            let free = std::mem::take(&mut out.textures_delta.free);
+            texture_frames.push((set, free));
+            assert!(out.textures_delta.is_empty());
+            out
         };
         let pointer = |at, pressed| {
             vec![
@@ -497,6 +504,15 @@ mod tests {
             (session.color(), session.info().opacity, colours.history.colours(), colours.palettes.list()),
             before
         );
+        // One warmup and 43 press/release pairs.
+        assert_eq!(texture_frames.len(), 87);
+        let atlas = egui::TextureId::default();
+        let initial = texture_frames.first().and_then(|(set, _)| set.get(&atlas)).unwrap();
+        let upload = initial.first().unwrap();
+        assert!(upload.is_whole());
+        let egui::ImageData::Color(image) = &upload.image;
+        assert_eq!(image.pixels.first(), Some(&egui::Color32::WHITE));
+        assert!(texture_frames.iter().all(|(_, free)| !free.contains(&atlas)));
         eprintln!("NATIVE CONTEXT FAMILIAR SHAPE ACTUAL INPUT, EXACT PLATES, COPY AND NONCOMMIT EXECUTED");
     }
 }
