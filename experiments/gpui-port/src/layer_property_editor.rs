@@ -719,6 +719,11 @@ pub fn material(namespace: &str, snap: &model::Snapshot) -> Result<PropertyPlan,
 }
 
 fn checked_name(value: &str, before: &str) -> Result<String, Refusal> {
+    // Preserve the original bytes of an untouched artwork or material draft.
+    // Trimming a legacy name here could otherwise create a rename on confirm.
+    if value == before {
+        return Err(Refusal::NoChange);
+    }
     let name = value.trim();
     if name.is_empty() {
         return Err(Refusal::EmptyName);
@@ -764,12 +769,6 @@ impl ArtworkRename {
         let row = snap.rows().find(|row| row.key == self.target).ok_or(Refusal::Missing)?;
         if !row.data.current || row.data.name != self.initial {
             return Err(Refusal::WrongSelection);
-        }
-        // A legacy name can contain leading/trailing whitespace. Opening
-        // and explicitly committing an unchanged editor must not turn
-        // the core's normal rename trimming into an unintended edit.
-        if text == self.initial {
-            return Err(Refusal::NoChange);
         }
         checked_name(text, &self.initial)
     }
@@ -2102,6 +2101,27 @@ mod tests {
         let Ticket::Artwork(ticket) = lease.commit(snap, "Changed name").unwrap() else { panic!("wrong domain") };
         assert_eq!(owner.execute(ticket, flat::Context::Ready), flat::Outcome::Applied);
         assert_eq!(source.calls.lock().unwrap().as_slice(), &[flat::CoreCall::Rename(1, "Changed name".into())]);
+    }
+
+    #[test]
+    fn unchanged_material_rename_preserves_original_whitespace_and_lease() {
+        let source = Model::new();
+        source.state.lock().unwrap().layers[0].name = "  Legacy name  ".into();
+        let mut owner = model::Inspector::new(&source).unwrap();
+        let snap = owner.refresh(flat::Context::Ready).unwrap();
+        let key = snap.current_visible_row().unwrap().0;
+        let lease = MaterialRename::begin(snap, key).unwrap();
+        assert_eq!(lease.initial(), "  Legacy name  ");
+        assert_eq!(lease.commit("  Legacy name  ").err(), Some(Refusal::NoChange));
+        assert!(source.calls.lock().unwrap().is_empty());
+
+        let lease = MaterialRename::begin(snap, key).unwrap();
+        let Ticket::Material(ticket) = lease.commit("  Changed  ").unwrap() else { panic!("wrong domain") };
+        assert_eq!(owner.execute(ticket, flat::Context::Ready), model::Outcome::Applied);
+        assert_eq!(
+            *source.calls.lock().unwrap(),
+            [model::ModelCall::Layer(flat::CoreCall::Rename(1, "Changed".into()))]
+        );
     }
 
     #[test]
