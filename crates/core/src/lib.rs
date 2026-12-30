@@ -3202,11 +3202,16 @@ impl Shared {
     fn drop_queued_input(&self) {
         if self.input_waiting() {
             use std::sync::atomic::Ordering;
-            *self.queued.lock() = QueuedInput::default();
+            // Retire the flags with this batch. A producer can publish another lift as soon as we unlock.
+            let mut queued = self.queued.lock();
+            let discarded = std::mem::take(&mut *queued);
             self.input_queued.store(false, Ordering::Release);
             self.turn_queued.store(false, Ordering::Release);
-            // (an end that waited among it is no longer waited for)
-            let _ = self.lift.compare_exchange(LIFT_WAITS, LIFT_ENDED, Ordering::AcqRel, Ordering::Acquire);
+            // A lift already taken for processing belongs to that consumer.
+            if discarded.ends() {
+                let _ = self.lift.compare_exchange(LIFT_WAITS, LIFT_ENDED, Ordering::AcqRel, Ordering::Acquire);
+            }
+            drop(queued);
         }
     }
 
