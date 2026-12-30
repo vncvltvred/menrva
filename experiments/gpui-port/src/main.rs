@@ -2879,6 +2879,14 @@ pub mod native {
                 return false;
             }
             link.review = Some((stamp, current));
+            // Settings can start a preference save while the worker drains.
+            // Resume this exact review before asking for permission to discard.
+            if self.save.is_some() {
+                self.message = Some("Finish the active operation before closing");
+                link.host.resume(stamp);
+                cx.notify();
+                return true;
+            }
             let Ok(request) = self.services.request_exit(window, cx, current, Exit::CloseWindow) else {
                 link.host.resume(stamp);
                 return true;
