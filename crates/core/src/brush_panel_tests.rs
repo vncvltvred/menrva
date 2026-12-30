@@ -1223,6 +1223,10 @@ fn pad_live(gpu: &Gpu, s: &Arc<CanvasSession>, pad: &Arc<CanvasSession>, key: &s
     };
     let frames_slept = || pad.shared.pad_sync.lock().unwrap().frames_slept;
     let frames_slept_before = frames_slept();
+    let trace = matches!(std::env::var("PROCRAFT_PAD_REPLAY_TRACE").as_deref(), Ok("1"));
+    if trace {
+        pad.shared.pad_sync.lock().unwrap().replay_trace = Some(crate::studio::pad_trace::Trace::new());
+    }
     let start = s.studio_settings(vec![key.to_owned()])[0];
     let set = |v: f32| s.set_studio_setting(key.to_owned(), v.clamp(0.0, 1.0));
     // one step
@@ -1293,6 +1297,15 @@ fn pad_live(gpu: &Gpu, s: &Arc<CanvasSession>, pad: &Arc<CanvasSession>, key: &s
     let under_way = !pad_drawn(pad);
     let (tried, _, ink) = pad_stroke_watched(pad, w, h, 4);
     pad_await_drawn(pad, "after a stroke begun meanwhile");
+    if trace {
+        let (report, a_frame) = {
+            let mut sync = pad.shared.pad_sync.lock().unwrap();
+            (sync.replay_trace.take(), sync.a_share_a_frame)
+        };
+        if let Some(report) = report {
+            report.report(a_frame, ask, base, last_step);
+        }
+    }
     PadLive {
         first,
         settled,
