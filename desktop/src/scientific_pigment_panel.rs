@@ -1480,9 +1480,9 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1100., 2600.));
         let pair = |panels: &mut [PigmentPanel; 2], events: Vec<Event>| {
             time.set(time.get() + 1. / 60.);
-            let out: [(egui::FullOutput, [usize; 2]); 2] = std::array::from_fn(|i| {
+            let out: [(egui::FullOutput, _, _, [usize; 2]); 2] = std::array::from_fn(|i| {
                 DRAFT_PROTOCOL_OWNERS.with(|n| n.set([0, 0]));
-                let output = contexts[i].run_ui(
+                let mut output = contexts[i].run_ui(
                     RawInput {
                         screen_rect: Some(screen),
                         time: Some(time.get()),
@@ -1491,11 +1491,16 @@ mod tests {
                     },
                     |ui| assert_eq!(panels[i].show(ui, true), None),
                 );
-                (output, DRAFT_PROTOCOL_OWNERS.with(std::cell::Cell::get))
+                // Compare the real painter commands without a screen painter.
+                let uploads = std::mem::take(&mut output.textures_delta.set);
+                let frees = std::mem::take(&mut output.textures_delta.free);
+                assert!(output.textures_delta.is_empty());
+                (output, uploads, frees, DRAFT_PROTOCOL_OWNERS.with(std::cell::Cell::get))
             });
-            let [(old, old_work), (current, now)] = out;
+            let [(old, old_uploads, old_frees, old_work), (current, uploads, frees, now)] = out;
             assert_eq!(old.shapes, current.shapes);
-            assert_eq!(old.textures_delta, current.textures_delta);
+            assert!(old_uploads == uploads, "actual pigment protocol texture upload commands");
+            assert_eq!(old_frees, frees, "actual pigment protocol texture free commands");
             assert_eq!(old.platform_output.commands, current.platform_output.commands);
             let [a, b] = panels.each_ref();
             assert_eq!(a.protocol, b.protocol);
