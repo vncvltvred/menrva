@@ -13,7 +13,8 @@ private var thumbRim: Color { Look.shared.light ? Color(argb: 0xFFBE_BEBE) : Col
 private let swipePillGap: CGFloat = 3
 private let swipePillLeast: CGFloat = 74
 private let swipePillHeight: CGFloat = 55
-private var swipePillFill: Color { Look.shared.light ? Color(argb: 0xFFF5_F5F5) : Color(argb: 0xDB1C_1C1C) }
+// Solid when glass is unavailable or inaccessible, so artwork behind a control cannot reduce contrast.
+private var swipePillFill: Color { Look.shared.light ? Color(argb: 0xFFF5_F5F5) : Color(argb: 0xFF1C_1C1C) }
 private var swipePillInk: Color { Look.shared.light ? Color(argb: 0xFF57_5757) : Color(argb: 0xFFA9_A9A9) }
 private let swipeDeleteFill = Color(argb: 0xFFFE_604D)
 /// How far a swiped artwork fades back under its actions.
@@ -359,11 +360,13 @@ struct GalleryView: View {
                 } label: {
                     Text(verbatim: tr("Earlier copy"))
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(swipePillInk)
                         .lineLimit(1).minimumScaleFactor(0.7)
                         .padding(.horizontal, 8)
                         .frame(maxWidth: min(cell.pitch * 0.8, 148), minHeight: 32)
-                        .background(RoundedRectangle(cornerRadius: 8).fill(swipePillFill))
+                        .gallerySwipeControlSurface(
+                            in: RoundedRectangle(cornerRadius: 8), enabled: !model.earlierCopyBusy,
+                            fallbackInk: swipePillInk, fallbackFill: swipePillFill
+                        )
                 }
                 .buttonStyle(.plain).disabled(model.earlierCopyBusy)
                 .padding(.top, 3)
@@ -1184,8 +1187,7 @@ private struct HeaderCapsule: View {
         }
         // its edge outside the buttons: 208 round Select, Import and Photo, as measured
         .padding(.horizontal, 1)
-        .background(Capsule().fill(Pc.capsule))
-        .overlay(Capsule().strokeBorder(Pc.capsuleEdge, lineWidth: 1))
+        .galleryControlSurface(in: Capsule(), outline: true, interactive: false)
     }
 }
 
@@ -1210,7 +1212,8 @@ private struct GalleryHeader: View {
                 let ink = backLit ? Pc.accent : Pc.galleryTitle
                 HStack(spacing: 0) {
                     PcIconView(PcIcons.chevronLeft, size: 28, color: ink)
-                        .frame(width: 40)
+                        .frame(width: 40, height: 41)
+                        .galleryControlSurface(in: Circle(), accent: backLit, interactive: false, filledFallback: false)
                     GalleryTitle(text: stack, ink: ink, fit: fit)
                 }
                 .frame(height: 41)
@@ -1238,16 +1241,15 @@ private struct GalleryHeader: View {
                 Spacer()
                 HeaderCapsule(fit: fit, ink: Pc.galleryText, onAction: onAction)
                 // as measured: a circle 44 across
-                ZStack {
-                    Circle().fill(Pc.capsule).frame(width: 44, height: 44)
-                    Circle().strokeBorder(Pc.capsuleEdge, lineWidth: 1).frame(width: 44, height: 44)
-                    PcIconView(PcIcons.add, size: 40, color: Pc.galleryText)
-                }
-                .frame(width: 44, height: 45)
-                .contentShape(Rectangle())
-                .onTapGesture(perform: onNew)
-                .padding(.leading, 12)
+                PcIconView(PcIcons.add, size: 40, color: Pc.galleryText)
+                    .frame(width: 44, height: 44)
+                    .galleryControlSurface(in: Circle(), outline: true)
+                    .frame(width: 44, height: 45)
+                    .contentShape(Rectangle())
+                    .onTapGesture(perform: onNew)
+                    .padding(.leading, 12)
             }
+            .galleryControlGroup()
             .padding(.top, 10)
             .padding(.trailing, 20)
         }
@@ -1282,6 +1284,7 @@ private struct SelectHeader: View {
                     .onTapGesture(perform: onDone)
                     .padding(.leading, 13)
             }
+            .galleryControlGroup()
             .padding(.top, 10)
             .padding(.trailing, 20)
         }
@@ -1302,10 +1305,13 @@ private struct SwipeActions: View {
     private func pill(_ label: String, delete: Bool = false, action: @escaping () -> Void) -> some View {
         Text(verbatim: label)
             .font(.system(size: 13, weight: .bold))
-            .foregroundStyle(delete ? Color.white : swipePillInk)
             .lineLimit(1)
             .frame(width: width, height: swipePillHeight)
-            .background(RoundedRectangle(cornerRadius: 12, style: .circular).fill(delete ? swipeDeleteFill : swipePillFill))
+            .gallerySwipeControlSurface(
+                in: RoundedRectangle(cornerRadius: 12, style: .circular), destructive: delete,
+                fallbackInk: delete ? Color.white : swipePillInk,
+                fallbackFill: delete ? swipeDeleteFill : swipePillFill
+            )
             .contentShape(Rectangle())
             .onTapGesture(perform: action)
     }
@@ -1324,6 +1330,7 @@ private struct SwipeActions: View {
             pill(tr("Delete"), delete: true, action: onDelete)
         }
         .frame(width: width * 3 + swipePillGap * 2)
+        .galleryControlGroup()
     }
 }
 

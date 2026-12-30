@@ -75,22 +75,24 @@ struct MiniGalleryToolbar: View {
                 HStack(spacing: metrics.gap) {
                     ForEach(Array(list[first ..< min(first + count, list.count)]), id: \.self) { command in
                         let accent = command == .done
+                        let enabled = canAct(command)
                         Button { action(command) } label: {
                             Image(systemName: command.glyph)
                                 .font(.system(size: 22 * metrics.unit, weight: .medium))
-                                .foregroundStyle(accent ? Color.white : canAct(command) ? Pc.galleryTitle : Pc.gallerySize)
+                                .foregroundStyle(accent ? Color.white : enabled ? Pc.galleryTitle : Pc.gallerySize)
                                 .frame(width: metrics.target, height: metrics.target)
-                                .background(Circle().fill(accent ? Pc.accent : Pc.capsule))
+                                .galleryControlSurface(in: Circle(), accent: accent, enabled: enabled)
                                 .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
-                        .disabled(!canAct(command))
+                        .disabled(!enabled)
                         .accessibilityLabel(command.title)
                         .accessibilityIdentifier("pocket.gallery.\(command.rawValue)")
                     }
                 }
             }
         }
+        .galleryControlGroup()
         .padding(.horizontal, metrics.margin)
         .padding(.vertical, metrics.gap)
         .frame(maxWidth: .infinity, alignment: .trailing)
@@ -115,6 +117,7 @@ struct MiniGalleryHeader: View {
                         Image(systemName: "chevron.left")
                             .font(.system(size: 20 * metrics.unit, weight: .semibold))
                             .frame(width: metrics.target, height: metrics.target)
+                            .galleryControlSurface(in: Circle(), accent: backLit, interactive: false, filledFallback: false)
                         Text(verbatim: stack)
                             .font(.system(size: 25 * metrics.unit, weight: .bold))
                             .lineLimit(1)
@@ -147,6 +150,7 @@ struct MiniGalleryHeader: View {
                         .font(.system(size: 24 * metrics.unit))
                         .foregroundStyle(Pc.galleryTitle)
                         .frame(width: metrics.target, height: metrics.target)
+                        .galleryControlSurface(in: Circle(), filledFallback: false)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -168,13 +172,22 @@ struct MiniGalleryCellActions: View {
     var onEarlier: (() -> Void)?
     var earlierBusy = false
 
+    // These controls sit over the dimmed thumbnail; keep the non-glass face opaque.
+    private var neutralSwipeFill: Color {
+        Color(argb: Look.shared.light ? 0xFFF7_F7F7 : 0xFF1C_1C1C)
+    }
+
     private func action(_ name: String, glyph: String, destructive: Bool = false, enabled: Bool = true, performed: @escaping () -> Void) -> some View {
         Button(action: performed) {
             Image(systemName: glyph)
                 .font(.system(size: 20 * unit, weight: .medium))
-                .foregroundStyle(destructive ? Color.white : Pc.galleryTitle)
                 .frame(width: 44 * unit, height: 44 * unit)
-                .background(RoundedRectangle(cornerRadius: 9 * unit).fill(destructive ? Color.red : Pc.capsule))
+                .gallerySwipeControlSurface(
+                    in: RoundedRectangle(cornerRadius: 9 * unit),
+                    destructive: destructive, enabled: enabled,
+                    fallbackInk: destructive ? Color.white : Pc.galleryTitle,
+                    fallbackFill: destructive ? Color.red : neutralSwipeFill
+                )
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -195,6 +208,7 @@ struct MiniGalleryCellActions: View {
                 action(tr("Delete"), glyph: "trash", destructive: true, performed: onDelete)
             }
         }
+        .galleryControlGroup()
     }
 }
 
@@ -228,10 +242,12 @@ struct MiniGallerySheet<Content: View>: View {
                         .lineLimit(2)
                     Spacer(minLength: 2 * unit)
                     Button(action: onClose) {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 23 * unit))
-                            .foregroundStyle(Pc.panelTitle)
-                            .frame(width: 44 * unit, height: 44 * unit)
+                        GalleryDismissFace(diameter: 44 * unit, symbolSize: 17 * unit) {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 23 * unit))
+                                .foregroundStyle(Pc.panelTitle)
+                                .frame(width: 44 * unit, height: 44 * unit)
+                        }
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(tr("Close"))

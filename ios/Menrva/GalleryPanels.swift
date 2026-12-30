@@ -361,17 +361,20 @@ struct AboutApp: View {
     }
 
     private var closeButton: some View {
-        Canvas { context, size in
-            var cross = Path()
-            cross.move(to: .zero)
-            cross.addLine(to: CGPoint(x: size.width, y: size.height))
-            cross.move(to: CGPoint(x: size.width, y: 0))
-            cross.addLine(to: CGPoint(x: 0, y: size.height))
-            context.stroke(cross, with: .color(aboutCloseInk), style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
+        // This veil is always dark, including when the rest of the interface is light.
+        GalleryDismissFace(diameter: 22.5, symbolSize: 10, scheme: .dark) {
+            Canvas { context, size in
+                var cross = Path()
+                cross.move(to: .zero)
+                cross.addLine(to: CGPoint(x: size.width, y: size.height))
+                cross.move(to: CGPoint(x: size.width, y: 0))
+                cross.addLine(to: CGPoint(x: 0, y: size.height))
+                context.stroke(cross, with: .color(aboutCloseInk), style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
+            }
+            .frame(width: 8, height: 8)
+            .frame(width: 22.5, height: 22.5)
+            .background(Circle().fill(aboutClose))
         }
-        .frame(width: 8, height: 8)
-        .frame(width: 22.5, height: 22.5)
-        .background(Circle().fill(aboutClose))
         // more to touch than to see
         .padding(10)
         .contentShape(Rectangle())

@@ -124,6 +124,8 @@ struct Popover<Content: View>: View {
     var fill: Color?
     var corner: CGFloat = Pc.popoverCorner
     var side: ArrowSide = .top
+    /// A toolbar menu can supply its own material around this same body and arrow.
+    var drawsBackground = true
     @ViewBuilder let content: () -> Content
     @Environment(\.hang) private var hang
     @Environment(\.floatWindow) private var floatWindow
@@ -178,7 +180,6 @@ struct Popover<Content: View>: View {
         let arrowX = moved?.arrow ?? self.arrowX
         let shape = PopoverShape(side: side, arrowX: arrowX, corner: corner)
         let sideways = side == .left || side == .right
-        let shadow = Pc.popoverShadow
         VStack(spacing: 0) {
             content()
         }
@@ -189,7 +190,12 @@ struct Popover<Content: View>: View {
         .padding(.leading, side == .left ? Pc.arrowHeight : 0)
         .padding(.trailing, side == .right ? Pc.arrowHeight : 0)
         .frame(width: sideways ? width + Pc.arrowHeight : width)
-        .background {
+        .background { hangingBackground(shape) }
+    }
+
+    @ViewBuilder private func hangingBackground(_ shape: PopoverShape) -> some View {
+        if drawsBackground {
+            let shadow = Pc.popoverShadow
             ZStack {
                 // the shadow only around the panel: none of it shows through
                 shape.fill(Color.black)

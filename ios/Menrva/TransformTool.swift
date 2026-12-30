@@ -466,6 +466,7 @@ struct TransformToolbar: View {
         let popup = tool.popup
         FloatingToolbar(
             layout: ToolbarLayout(screenWidth: screenWidth, count: 7, roomy: buttonRoomy, narrow: buttonNarrow),
+            menuOpen: popup != .none,
             onBackground: { tool.popup = .none }
         ) {
             ToolbarSegment(icon: PcIcons.freeform, label: tr("Freeform"), selected: tool.kind == .freeform, iconSize: 43) { tool.choose(.freeform) }

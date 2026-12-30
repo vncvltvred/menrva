@@ -1,4 +1,5 @@
 import XCTest
+import UIKit
 
 /// Native iPhone simulator journeys through the actual SwiftUI Mini edition. Each launch
 /// uses the app's existing DEBUG GalleryModel-backed seeded capture route, not a mock gallery.
@@ -38,9 +39,18 @@ final class MiniGalleryUITests: XCTestCase {
         reach("pocket.gallery.about")
         reach("pocket.gallery.select", tap: true)
         reach("pocket.gallery.done")
+        let selectingActions = ["preview", "share", "duplicate", "delete"].map { "pocket.gallery.\($0)" }
+        for id in selectingActions {
+            let button = app.buttons[id]
+            XCTAssertTrue(button.waitForExistence(timeout: 5), id)
+            XCTAssertFalse(button.isEnabled, id)
+        }
         let artwork = app.buttons.matching(identifier: "pocket.gallery.artwork").firstMatch
         XCTAssertTrue(artwork.waitForExistence(timeout: 10))
         artwork.tap()
+        for id in selectingActions {
+            XCTAssertTrue(app.buttons[id].isEnabled, id)
+        }
         reach("pocket.gallery.preview")
         reach("pocket.gallery.share")
         reach("pocket.gallery.duplicate")
@@ -68,6 +78,26 @@ final class MiniGalleryUITests: XCTestCase {
         XCUIDevice.shared.orientation = .portrait
     }
 
+    func testNewCanvasSheetCloseIsOneAccessibleDismissal() {
+        launch()
+        let closeID = "pocket.gallery.sheet.close"
+        let close = app.buttons[closeID]
+        let screen = app.buttons["pocket.gallery.new.screen"]
+        for _ in 0 ..< 2 {
+            reach("pocket.gallery.new", tap: true)
+            reach(closeID)
+            XCTAssertEqual(app.buttons.matching(identifier: closeID).count, 1)
+            XCTAssertEqual(close.label, "Close")
+            XCTAssertTrue(close.isEnabled)
+            XCTAssertTrue(screen.exists)
+            // A point within the existing label's face, not just its center.
+            close.coordinate(withNormalizedOffset: CGVector(dx: 0.26, dy: 0.5)).tap()
+            reach("pocket.gallery.new")
+            XCTAssertFalse(close.exists)
+            XCTAssertFalse(screen.exists)
+        }
+    }
+
     func testShareFormatsScrollToTailAndCloseWithoutExport() {
         launch("gallery-formats")
         reach("pocket.gallery.sheet.close")
@@ -82,9 +112,44 @@ final class MiniGalleryUITests: XCTestCase {
         let tail = app.buttons["pocket.gallery.format.Animated HEVC"]
         for _ in 0 ..< 6 where !tail.isHittable { list.swipeUp() }
         XCTAssertTrue(tail.exists && tail.isHittable)
-        reach("pocket.gallery.sheet.close", tap: true)
+        let closeID = "pocket.gallery.sheet.close"
+        reach(closeID)
+        XCTAssertEqual(app.buttons.matching(identifier: closeID).count, 1)
+        XCTAssertEqual(app.buttons[closeID].label, "Close")
+        reach(closeID, tap: true)
         reach("pocket.gallery.done")
+        XCTAssertFalse(app.buttons[closeID].exists)
         XCUIDevice.shared.orientation = .portrait
+    }
+
+    func testArtworkSwipeActionTargetsAndShareSheetWithoutExport() {
+        launch()
+        let artwork = app.buttons.matching(identifier: "pocket.gallery.artwork").firstMatch
+        XCTAssertTrue(artwork.waitForExistence(timeout: 10))
+        XCTAssertTrue(artwork.isHittable)
+        artwork.swipeLeft()
+        let names = ["Share", "Duplicate", "Earlier copy", "Delete"]
+        var frames: [CGRect] = []
+        for name in names {
+            let matches = app.buttons.matching(NSPredicate(format: "label == %@", name))
+            let button = matches.firstMatch
+            XCTAssertTrue(button.waitForExistence(timeout: 5), name)
+            XCTAssertEqual(matches.count, 1, name)
+            XCTAssertTrue(button.isHittable && button.isEnabled, name)
+            XCTAssertGreaterThanOrEqual(button.frame.width, 44 - 1, name)
+            XCTAssertGreaterThanOrEqual(button.frame.height, 44 - 1, name)
+            for earlier in frames {
+                XCTAssertTrue(earlier.intersection(button.frame).isEmpty, name)
+            }
+            frames.append(button.frame)
+        }
+        app.buttons.matching(NSPredicate(format: "label == %@", "Share")).firstMatch.tap()
+        reach("pocket.gallery.sheet.close")
+        XCTAssertTrue(app.buttons["pocket.gallery.format.PNG"].exists)
+        // No format is selected, so neither an export nor a destructive action is invoked.
+        reach("pocket.gallery.sheet.close", tap: true)
+        reach("pocket.gallery.new")
+        XCTAssertFalse(app.buttons["pocket.gallery.sheet.close"].exists)
     }
 
     func testNativeFilesAndPhotosPickersCancelWithoutImport() {
@@ -113,10 +178,34 @@ final class MiniGalleryUITests: XCTestCase {
 
     func testActualStackRouteAndBack() {
         launch("gallery-stack")
-        reach("pocket.gallery.back", tap: true)
+        reach("pocket.gallery.back")
+        let back = app.buttons["pocket.gallery.back"]
+        XCTAssertTrue(back.label.hasPrefix("Back, "))
+        // The stack-name portion remains part of the same tap target as the chevron.
+        back.coordinate(withNormalizedOffset: CGVector(dx: 0.75, dy: 0.5)).tap()
         reach("pocket.gallery.new")
         let wordmark = app.staticTexts["pocket.gallery.wordmark"]
         XCTAssertTrue(wordmark.exists)
         XCTAssertEqual(wordmark.label, "Menrva Mini")
+        reach("pocket.gallery.about")
+        XCTAssertFalse(back.exists)
+    }
+
+    func testAboutHeaderOpensAndClosesInBothOrientations() {
+        launch()
+        let about = app.buttons["pocket.gallery.about"]
+        let close = app.buttons["pocket.gallery.sheet.close"]
+        for orientation in [UIDeviceOrientation.portrait, .landscapeLeft] {
+            XCUIDevice.shared.orientation = orientation
+            reach("pocket.gallery.about")
+            XCTAssertEqual(about.label, "About Menrva")
+            about.tap()
+            reach("pocket.gallery.sheet.close")
+            XCTAssertTrue(app.buttons["Start Gallery Recovery"].exists)
+            close.tap()
+            reach("pocket.gallery.about")
+            XCTAssertFalse(close.exists)
+        }
+        XCUIDevice.shared.orientation = .portrait
     }
 }

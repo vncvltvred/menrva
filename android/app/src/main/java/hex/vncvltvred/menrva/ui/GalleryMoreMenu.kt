@@ -117,15 +117,16 @@ private fun MoreOptions(
     interactive: Boolean,
     onPick: (MoreRow) -> Unit,
 ) {
+    val chrome = galleryMoreChrome()
     val semantics = if (interactive) Modifier else Modifier.clearAndSetSemantics {}
-    Popover(250.dp, arrowX, modifier.then(semantics), fill = Pc.GalleryPopover, takingPresses = interactive) {
-        Text(tr("More Options"), color = Pc.PanelTitle, fontSize = 24.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 24.dp, top = 14.dp, bottom = 12.dp))
-        Column(Modifier.padding(start = 10.dp, end = 10.dp, bottom = 12.dp).clip(RoundedCornerShape(18.dp)).background(Pc.ActionsGroup)) {
+    Popover(250.dp, arrowX, modifier.then(semantics), fill = chrome.surface, takingPresses = interactive) {
+        Text(tr("More Options"), color = chrome.titleInk, fontSize = 24.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 24.dp, top = 14.dp, bottom = 12.dp))
+        Column(Modifier.padding(start = 10.dp, end = 10.dp, bottom = 12.dp).clip(RoundedCornerShape(18.dp)).background(chrome.rowGroup)) {
             for ((i, row) in rows.withIndex()) {
-                if (i > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.ActionsSeparator))
+                if (i > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(chrome.separator))
                 val touch = if (interactive) Modifier.clickable(enabled = row.enabled) { onPick(row) } else Modifier
                 Box(Modifier.fillMaxWidth().height(44.dp).then(touch).padding(start = 16.dp), contentAlignment = Alignment.CenterStart) {
-                    Text(row.label, color = if (row.enabled) Pc.PanelTitle else Pc.ActionsDisabled, fontSize = 17.sp)
+                    Text(row.label, color = if (row.enabled) chrome.rowInk else chrome.disabledInk, fontSize = 17.sp)
                 }
             }
         }
