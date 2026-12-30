@@ -562,9 +562,13 @@ mod tests {
         let second = lookup_notation("7.5PB 1/38").unwrap();
         state.second = "7.5PB 1/38".into();
         let mut time = 0.;
+        // This fixture has no painter. Retain each frame's actual texture commands alongside the input checks.
+        let mut texture_observations = Vec::new();
+        let mut frame_count = 0usize;
         let mut run = |s: &mut ShadowState, events| {
+            frame_count += 1;
             time += 1. / 60.;
-            ctx.run_ui(
+            let mut out = ctx.run_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600., 2000.))),
                     time: Some(time),
@@ -572,7 +576,11 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| s.show(ui, first),
-            )
+            );
+            texture_observations
+                .push((std::mem::take(&mut out.textures_delta.set), std::mem::take(&mut out.textures_delta.free)));
+            assert!(out.textures_delta.is_empty());
+            out
         };
         let pointer = |at, pressed| {
             vec![
@@ -702,6 +710,8 @@ mod tests {
         assert!(
             out.platform_output.commands.iter().any(|c| matches!(c,egui::OutputCommand::CopyText(t) if t==&receipt))
         );
+        assert_eq!(texture_observations.len(), frame_count, "every frame's texture commands observed");
+        assert!(texture_observations.iter().any(|(set, _)| !set.is_empty()), "actual texture updates observed");
         eprintln!("NATIVE SHADOW EXACT NUMERIC SOURCE RECEIPT AND UNCLIPPED DISPLAY ADMISSION EXECUTED");
     }
 
@@ -790,9 +800,11 @@ mod tests {
         let next_second = lookup_notation("5R 5/2").unwrap();
         state.second = "5R 6/8".into();
         let mut turn = 0;
+        // This fixture has no painter. Retain each frame's actual texture commands alongside the input checks.
+        let mut texture_observations = Vec::new();
         let mut frame = |state: &mut ShadowState, events| {
             turn += 1;
-            ctx.run_ui(
+            let mut out = ctx.run_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480., 1600.))),
                     time: Some(f64::from(turn) / 60.),
@@ -800,7 +812,11 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| state.show(ui, first),
-            )
+            );
+            texture_observations
+                .push((std::mem::take(&mut out.textures_delta.set), std::mem::take(&mut out.textures_delta.free)));
+            assert!(out.textures_delta.is_empty());
+            out
         };
         let pointer = |at, pressed| {
             vec![
@@ -880,6 +896,8 @@ mod tests {
         assert!(
             out.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t == &receipt))
         );
+        assert_eq!(texture_observations.len(), turn as usize, "every frame's texture commands observed");
+        assert!(texture_observations.iter().any(|(set, _)| !set.is_empty()), "actual texture updates observed");
         eprintln!("NATIVE SHADOW SECOND LIGHT COMPLETE INPUT, REFUSED STALE PLAN AND EXACT COPY EXECUTED");
     }
 }
