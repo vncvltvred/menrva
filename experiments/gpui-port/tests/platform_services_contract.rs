@@ -383,8 +383,10 @@ mod core_boundary {
         assert!(!session.info().can_undo);
         let picture = bind(&mut gate, canvas.document(), clipboard_payload(&root)?)?;
         let edits = session.edits();
-        assert!(matches!(canvas.paste_external(picture)?, Placement::Layer(_)));
+        let placed = canvas.paste_external(picture)?;
+        assert!(matches!(placed, Placement::Layer(_)));
         assert_ne!(session.edits(), edits);
+        assert_eq!(session.layers().into_iter().find(|l| l.current).map(|l| Placement::Layer(l.id)), Some(placed));
         // The initial paste queues the write and its undo step. Reading the canvas
         // can lay that step, advancing edits even though copy does not add an edit.
         // Keep the original lease's revision check: no stale bytes are deliverable.
@@ -396,6 +398,11 @@ mod core_boundary {
         assert_eq!(first.check(&settled), if before_copy == settled { Ok(()) } else { Err(Stale) });
         drop(first);
         assert!(!gate.busy());
+        if before_copy != settled {
+            let stale = bind(&mut gate, before_copy, CopySource::Canvas)?;
+            assert!(matches!(canvas.copy_png(stale), Err(Error::Stale)));
+            assert!(!gate.busy());
+        }
 
         // A new admission and real encoding from the settled document, never
         // a stale payload with a replacement revision or an OS clipboard submission.
@@ -407,6 +414,13 @@ mod core_boundary {
         drop(copy); // No OS clipboard submission.
         assert!(!gate.busy());
         assert!(session.info().can_undo);
+
+        // Also exercise the desktop placement path on the real pasted layer.
+        // Cancel the transform without committing a separate move to history.
+        assert!(session.transform_begin().is_some());
+        assert!(session.transform_open());
+        let _ = session.transform_end(false);
+        assert!(!session.transform_open());
         for cancel in [true, false] {
             let now = canvas.document();
             let destination = bind(&mut gate, now, Destination::new(target.clone())?)?;
@@ -441,14 +455,25 @@ mod core_boundary {
         assert!(tail.is_empty());
         assert_eq!((layer.width, layer.height, painted.len()), (64, 64, 64 * 64));
         assert!(painted.iter().any(|px| px[3] != 0));
+        let before_undo = canvas.document();
         assert!(session.undo().is_some());
         let undone = session.copy_layer().ok_or(Error::NoImage)?;
         let (clear, tail) = undone.rgba.as_chunks::<4>();
         assert!(tail.is_empty());
         assert_eq!((undone.width, undone.height, clear.len()), (64, 64, 64 * 64));
-        assert!(clear.iter().all(|px| px[3] == 0));
+        assert!(clear.iter().all(|px| *px == [0; 4]));
         assert!(!session.info().can_undo);
         assert!(session.info().can_redo);
+        assert_ne!(canvas.document(), before_undo);
+        let stale = bind(&mut gate, before_undo, CopySource::Canvas)?;
+        assert!(matches!(canvas.copy_png(stale), Err(Error::Stale)));
+        assert!(!gate.busy());
+        assert!(session.redo().is_some());
+        let redone = session.copy_layer().ok_or(Error::NoImage)?;
+        assert_eq!((redone.width, redone.height), (layer.width, layer.height));
+        assert_eq!(redone.rgba, layer.rgba);
+        assert!(session.info().can_undo);
+        assert!(!session.info().can_redo);
         detach(&mut owner, token, &session)?;
         session.release_canvas();
         Ok(())
