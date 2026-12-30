@@ -1350,6 +1350,12 @@ pub mod settings {
                 Ok(None) => PreferenceFeedback::Quiet,
                 Err(error) => PreferenceFeedback::saved(Err(&error)),
             };
+            // Theme and size saves preserve unknown selection keys. Keep their
+            // fallback notice unless the save itself needs attention.
+            let feedback = match feedback {
+                PreferenceFeedback::Quiet => PreferenceFeedback::restored(Ok(self.owner.status())),
+                warning => warning,
+            };
             (self.owner, feedback)
         }
     }
@@ -1535,11 +1541,21 @@ mod settings_tests {
         assert!(offered(&model));
         assert_eq!(fs::read(&file)?, original);
         assert!(model.apply(Edit::Theme(Theme::NeutralLight), &plan));
-        let (prefs, _) = model.publish(Field::Theme, shell).ok_or("theme")?.execute();
-        assert_eq!(prefs.status(), RestoreStatus::Fallback);
-        model.returned(prefs);
+        let target =
+            plan.slots().iter().find_map(|s| if let Slot::Dock(t) = s.slot { Some(t) } else { None }).ok_or("dock")?;
+        assert!(model.apply(Edit::Resize(target, Step::Grow), &plan));
+        for field in [Field::Theme, Field::Sizes] {
+            let (prefs, feedback) = model.publish(field, shell).ok_or("customization")?.execute();
+            assert_eq!(prefs.status(), RestoreStatus::Fallback);
+            assert!(matches!(
+                feedback,
+                PreferenceFeedback::RestoredFallback | PreferenceFeedback::DurabilityUnconfirmed
+            ));
+            model.returned(prefs);
+        }
         assert!(offered(&model));
-        let (prefs, _) = model.publish(Field::Selection, shell).ok_or("adopt")?.execute();
+        let (prefs, feedback) = model.publish(Field::Selection, shell).ok_or("adopt")?.execute();
+        assert!(matches!(feedback, PreferenceFeedback::Quiet | PreferenceFeedback::DurabilityUnconfirmed));
         assert_eq!(prefs.status(), RestoreStatus::Exact);
         model.returned(prefs);
         assert!(!offered(&model));
