@@ -117,7 +117,10 @@ impl ActionView {
     /// by the corresponding real lift or cancellation.
     pub fn set_cursor(&mut self, token: SessionToken, policy: CursorPolicy) -> bool {
         let Ok(mut slot) = self.0.try_lock() else { return false };
-        let Some(active) = slot.attached.as_mut().filter(|a| a.token == token) else { return false };
+        let Some(_host) = slot.host.upgrade() else { return false };
+        let Some(active) = slot.attached.as_mut().filter(|a| a.token == token && a.source.strong_count() != 0) else {
+            return false;
+        };
         if !policy.valid() || active.latest.as_ref().is_some_and(|s| s.cursor_visible) {
             return false;
         }
@@ -496,6 +499,34 @@ mod tests {
         for command in [StrokeEnded, CursorGone, Fit, BrushChanged, ViewMoved, ViewSettles, StrokeTool { tool: None }] {
             assert!(eligible(&command));
         }
+    }
+
+    #[test]
+    fn cursor_policy_requires_a_live_host_and_canvas() -> Result<(), String> {
+        for drop_host in [true, false] {
+            let (factory, mut view) = channel();
+            let host = factory.host();
+            let session = CanvasSession::new(20, 18);
+            let source = Arc::downgrade(&session);
+            let (owner, token) = CanvasInputOwner::new(session, 2, 2).map_err(|e| format!("{e:?}"))?;
+            let policy = CursorPolicy::Contrast {
+                pixels_per_point: 1.,
+                painting: true,
+                hovering: true,
+                pressing_from_afar: false,
+            };
+            assert!(view.attach(token, &source, CursorPolicy::Hidden));
+            assert!(view.set_cursor(token, policy));
+            // No input submitted. Expire just one side of the attachment.
+            if drop_host {
+                drop(host);
+            } else {
+                drop(owner);
+            }
+            assert_eq!(source.strong_count() != 0, drop_host);
+            assert!(!view.set_cursor(token, CursorPolicy::Hidden), "drop_host={drop_host}");
+        }
+        Ok(())
     }
 
     #[test]
