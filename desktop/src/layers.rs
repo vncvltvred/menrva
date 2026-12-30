@@ -4610,9 +4610,18 @@ mod tests {
         wanted: [u64; 2],
         images: &mut HashMap<u64, ThumbnailTexels>,
     ) {
+        thumbnail_receipts_from(run, |id| output.textures_delta.set.get(&id).map(|d| d.as_slice()), wanted, images);
+    }
+
+    fn thumbnail_receipts_from<'a>(
+        run: &PanelRun,
+        uploads: impl Fn(egui::TextureId) -> Option<&'a [egui::epaint::ImageDelta]>,
+        wanted: [u64; 2],
+        images: &mut HashMap<u64, ThumbnailTexels>,
+    ) {
         for id in wanted {
             let Some((_, texture)) = run.layers.thumbnails.get(&id) else { continue };
-            let Some(deltas) = output.textures_delta.set.get(&texture.id()) else { continue };
+            let Some(deltas) = uploads(texture.id()) else { continue };
             assert_eq!(deltas.len(), 1);
             assert!(deltas[0].is_whole());
             assert_eq!(deltas[0].options, TextureOptions::NEAREST);
@@ -4702,9 +4711,35 @@ mod tests {
         assert!(session.set_group_collapsed(outer, true));
         assert!(session.select_layer(owner));
         assert!(session.pick_layer(picked));
+        // The layer edits above are queued canvas operations, not submitted GPU
+        // writes. PanelRun only draws UI, so give the genuine canvas owner its
+        // normal rendering opportunity before observing the thumbnail budget.
+        use menrva_gpu::wgpu;
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("native closed group miniature owner completion"),
+            size: wgpu::Extent3d { width: 200, height: 200, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let rows_before = session.layers();
+        let until = Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            session.draw(&view, format, (200, 200), menrva_engine::profile::Profile::Srgb, Instant::now());
+            gpu.flush();
+            if session.desktop_thumbnail_work_allowed() || Instant::now() >= until {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(session.layers(), rows_before);
         let originals = session.layers();
         let edits = session.edits();
-        gpu.flush();
         assert!(session.desktop_thumbnail_work_allowed());
 
         // Ordered ancestry independently checked using actual layer IDs.
@@ -4738,19 +4773,25 @@ mod tests {
         let mut borrowed = PanelRun::unshown(std::sync::Arc::clone(&session));
         let wanted = [mask, owner];
         let (mut old_images, mut new_images) = (HashMap::new(), HashMap::new());
-        let frame = |run: &mut PanelRun| {
-            let output = run.frame_output(Vec::new());
+        let mut texture_frames = Vec::new();
+        let frame = |run: &mut PanelRun, events| {
+            let mut output = run.frame_output(events);
+            let uploads = std::mem::take(&mut output.textures_delta.set);
+            let frees = std::mem::take(&mut output.textures_delta.free);
+            assert!(output.textures_delta.is_empty());
             (
                 output,
+                (uploads, frees),
                 std::mem::take(&mut run.layers.closed_contents_work),
                 std::mem::take(&mut run.layers.miniature_trace),
             )
         };
         for _ in 0..16 {
-            let (old, _, _) = frame(&mut former);
-            let (new, _, _) = frame(&mut borrowed);
-            thumbnail_receipts(&former, &old, wanted, &mut old_images);
-            thumbnail_receipts(&borrowed, &new, wanted, &mut new_images);
+            let (_, old, _, _) = frame(&mut former, Vec::new());
+            let (_, new, _, _) = frame(&mut borrowed, Vec::new());
+            thumbnail_receipts_from(&former, |id| old.0.get(&id).map(|d| d.as_slice()), wanted, &mut old_images);
+            thumbnail_receipts_from(&borrowed, |id| new.0.get(&id).map(|d| d.as_slice()), wanted, &mut new_images);
+            texture_frames.extend([old, new]);
         }
         for id in wanted {
             let exact = actual_thumbnail_texels(&session, id);
@@ -4760,8 +4801,8 @@ mod tests {
         let old_ids = wanted.map(|id| former.layers.thumbnails[&id].1.id());
         let new_ids = wanted.map(|id| borrowed.layers.thumbnails[&id].1.id());
         for _ in 0..6 {
-            let (old, old_work, old_trace) = frame(&mut former);
-            let (new, new_work, new_trace) = frame(&mut borrowed);
+            let (old, old_receipts, old_work, old_trace) = frame(&mut former, Vec::new());
+            let (new, new_receipts, new_work, new_trace) = frame(&mut borrowed, Vec::new());
             assert!(former.layers.thumb_frame.ready && borrowed.layers.thumb_frame.ready);
             assert_eq!(old_work.prepared, prepared);
             assert_eq!(old_work.prepared_clones, prepared);
@@ -4782,11 +4823,12 @@ mod tests {
             assert_eq!(former.layers.thumb_frame.attempted, 0);
             assert_eq!(borrowed.layers.thumb_frame.attempted, 0);
             for (a, b) in old_ids.into_iter().zip(new_ids) {
-                assert!(!old.textures_delta.set.contains_key(&a) && !new.textures_delta.set.contains_key(&b));
+                assert!(!old_receipts.0.contains_key(&a) && !new_receipts.0.contains_key(&b));
                 let old_mesh = thumbnail_meshes(&old, a);
                 assert!(!old_mesh.is_empty());
                 assert_eq!(thumbnail_meshes(&new, b), old_mesh);
             }
+            texture_frames.extend([old_receipts, new_receipts]);
         }
         assert_eq!(session.layers(), originals);
         assert_eq!(session.edits(), edits);
@@ -4796,13 +4838,36 @@ mod tests {
         let row = borrowed.row(outer);
         assert!(row.is_positive());
         assert_eq!(borrowed.row(owner), Rect::NOTHING);
-        borrowed.tap(pos2(row.left() + 25.0, row.center().y));
+        let mut tap = |run: &mut PanelRun, at: Pos2| {
+            for pressed in [true, false] {
+                let (_, receipts, _, _) = frame(
+                    run,
+                    vec![
+                        Event::PointerMoved(at),
+                        Event::PointerButton {
+                            pos: at,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                );
+                texture_frames.push(receipts);
+            }
+            for _ in 0..2 {
+                let (_, receipts, _, _) = frame(run, vec![Event::PointerMoved(at)]);
+                texture_frames.push(receipts);
+            }
+        };
+        tap(&mut borrowed, pos2(row.left() + 25.0, row.center().y));
         assert!(session.layers().iter().any(|l| l.id == outer && l.current));
         let row = borrowed.row(outer);
-        borrowed.tap(pos2(row.right() - 66.0, row.center().y));
+        tap(&mut borrowed, pos2(row.right() - 66.0, row.center().y));
         for _ in 0..12 {
-            borrowed.frame(Vec::new());
+            let (_, receipts, _, _) = frame(&mut borrowed, Vec::new());
+            texture_frames.push(receipts);
         }
+        assert_eq!(texture_frames.len(), 64);
         let after = session.layers();
         assert!(after.iter().any(|l| l.id == outer && !l.collapsed));
         assert!(after.iter().any(|l| l.id == closed_inner && l.collapsed));
