@@ -184,7 +184,9 @@ abstract class UniffiBindgen : DefaultTask() {
 
 android {
     namespace = "hex.vncvltvred.menrva"
-    compileSdk = 37
+    compileSdk {
+        version = release(37) { minorApiLevel = 1 }
+    }
     sourceSets["main"].res.directories.add("src/main/locale-res")
     ndkVersion = "29.0.14206865"
 

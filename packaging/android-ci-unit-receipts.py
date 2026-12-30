@@ -157,6 +157,10 @@ APP = {
         "controlledComposeListingReplacementRequiresFreshVisiblePickBeforeAction",
         "actualFullGalleryPublicationAndAllSelectedActionRoutesUseTheSameExactOwner",
     ), sdk=35),
+    UI + "StationaryBatchDeliveryTest": Required((
+        "injectedBatchesKeepTimesAndLocalCoordinatesOnBothPasses",
+        "offsetBatchKeepsPointerIdsAndHistoriesInAscendingIdOrder",
+    ), sdk=35),
     UI + "DiscSnapTest": Required((
         "firstTapMustBeShortStationaryAndActuallyLifted",
         "gapDistanceAndPlatformMinimumAllMatter",
@@ -434,6 +438,17 @@ def self_test():
     refuse(path, Report(xml(cls, [f"{m}[34]" for m in methods]), started + 1))
     refuse(path, Report(xml(cls, methods + [f"{methods[0]}[35]"]), started + 1))
     assert check_suite(Report(xml(cls, methods), started + 1), cls, APP[cls], started) == methods
+    # The shared stationary batch observer must execute in BOTH app variants,
+    # with its two unique SDK-35 methods and fresh independent XML.
+    cls = UI + "StationaryBatchDeliveryTest"
+    methods = APP[cls].methods
+    for task in (":app:testFullDebugUnitTest", ":app:testMiniDebugUnitTest"):
+        path = root / TASKS[task][0] / f"TEST-{cls}.xml"
+        good = reports[path]
+        refuse(path, Report(good.data, started - 1))
+        refuse(path, Report(xml(cls, [f"{m}[34]" for m in methods]), started + 1))
+        refuse(path, Report(xml(cls, [*methods, f"{methods[0]}[35]"]), started + 1))
+        assert check_suite(Report(xml(cls, methods), started + 1), cls, APP[cls], started) == list(methods)
     print(f"Unit receipt verifier synthetic fixtures passed ({want} required cases across three task roots).")
 
 

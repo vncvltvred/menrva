@@ -11,7 +11,9 @@ plugins {
 // nothing here may belong to one app (no app ID, launcher, version or signing).
 android {
     namespace = "hex.vncvltvred.menrva.mini"
-    compileSdk = 37
+    compileSdk {
+        version = release(37) { minorApiLevel = 1 }
+    }
 
     defaultConfig {
         minSdk = 26

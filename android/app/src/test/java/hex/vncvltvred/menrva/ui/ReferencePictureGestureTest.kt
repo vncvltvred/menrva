@@ -14,7 +14,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
-import androidx.compose.ui.test.performTouchInput
+import hex.vncvltvred.menrva.ui.history.performTouchInput
 import androidx.compose.ui.unit.dp
 import java.io.File
 import org.junit.Assert.assertEquals

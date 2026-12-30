@@ -53,8 +53,29 @@ class Fixture:
         self.properties.write_text(f"Pkg.Revision = {NDK}\r\n")
         self.older = self.toolset("35.0.0")
         self.latest = self.toolset("37.0.0")
+        self.platform("37.0")
+        self.platform("37.1")
+        self.platform_marker = base / "sdkplatform"
         self.manager = executable(self.sdk / "cmdline-tools/latest/bin/sdkmanager", """#!/usr/bin/env bash
 set -eu
+if [[ "${2:-}" == "platforms;android-"* ]]; then
+    printf '%s\n' "$@" >>"$SDKPLATFORM_MARKER"
+    [[ $# == 3 && "$1" == --install && "$3" == --channel=0 ]]
+    api="${2#platforms;android-}"
+    [[ "$api" == 37.0 || "$api" == 37.1 ]]
+    # No license input is allowed; the stub never performs real installation.
+    if read -r answer; then exit 93; fi
+    case "$REPAIR_PLATFORM" in
+        repair) directory="$ANDROID_HOME/platforms/android-$api"
+                mkdir -p "$directory"
+                printf 'stub jar' >"$directory/android.jar"
+                printf '<repository><localPackage path="platforms;android-%s"><type-details><api-level>%s</api-level><codename/></type-details></localPackage></repository>' "$api" "$api" >"$directory/package.xml" ;;
+        noop) ;;
+        fail) exit 19 ;;
+        *) exit 91 ;;
+    esac
+    exit 0
+fi
 printf '%s\n' "$@" >"$SDKMANAGER_MARKER"
 [[ $# == 2 && "$1" == --install && "$2" == "ndk;$NDK_VERSION" ]]
 case "$REPAIR_NDK" in
@@ -102,6 +123,8 @@ exec /usr/bin/awk "$@"
             "GITHUB_STEP_SUMMARY": str(base / "summary"),
             "GITHUB_OUTPUT": str(base / "output"),
             "SDKMANAGER_MARKER": str(self.sdkmanager_marker),
+            "SDKPLATFORM_MARKER": str(self.platform_marker),
+            "REPAIR_PLATFORM": "noop",
             "MOCK_READELF": str(self.readelf),
             "MOCK_CLANG": str(self.clang),
             "REPAIR_NDK": "noop",
@@ -109,6 +132,16 @@ exec /usr/bin/awk "$@"
             "VERSION": "1.2.3-beta.2", "BUILD": "1020301",
             "MINI_VERSION": "0.2.3", "MINI_BUILD": "20399",
         }
+
+    def platform(self, api):
+        directory = self.sdk / "platforms" / f"android-{api}"
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "android.jar").write_text("stub jar")
+        (directory / "package.xml").write_text(
+            f'<repository><localPackage path="platforms;android-{api}">'
+            f'<type-details><api-level>{api}</api-level><codename/></type-details>'
+            '</localPackage></repository>')
+        return directory
 
     def toolset(self, version):
         directory = self.sdk / "build-tools" / version
@@ -253,6 +286,57 @@ def main():
         # A later higher installation must not change the selected tools.
         (f.sdk / "build-tools/38.0.0").mkdir()
         f.check_assembly(want=True)
+
+        # Both release and CI must use the exact compile SDK minors, without
+        # upgrading runtime SDKs or accepting licenses in another subprocess.
+        for ci in (False, True):
+            prefix = "ci" if ci else "release"
+            f = fixture(prefix + "-platforms-complete")
+            f.prepare(ci=ci)
+            assert not f.platform_marker.exists()
+            f.check_assembly(want=True, ci=ci)
+
+            for api in ("37.0", "37.1"):
+                for mode in ("repair", "noop", "fail", "manager-missing"):
+                    f = fixture(prefix + "-platform-" + api + "-" + mode)
+                    shutil.rmtree(f.sdk / "platforms" / f"android-{api}")
+                    f.platform("37.2")
+                    f.env["REPAIR_PLATFORM"] = mode
+                    if mode == "manager-missing":
+                        f.manager.unlink()
+                    f.prepare(want=(mode == "repair"), ci=ci)
+                    if mode != "manager-missing":
+                        assert f.platform_marker.read_text().splitlines() == [
+                            "--install", f"platforms;android-{api}", "--channel=0"]
+                    else:
+                        assert not f.platform_marker.exists()
+                    assert not f.sdkmanager_marker.exists()
+                    f.check_assembly(want=(mode == "repair"), ci=ci)
+
+                for mode in ("vanished", "empty-jar", "wrong-id", "wrong-api",
+                             "preview", "malformed"):
+                    f = fixture(prefix + "-platform-check-" + api + "-" + mode)
+                    f.prepare(ci=ci)
+                    directory = f.sdk / "platforms" / f"android-{api}"
+                    metadata = directory / "package.xml"
+                    other = "37.1" if api == "37.0" else "37.0"
+                    if mode == "vanished":
+                        shutil.rmtree(directory)
+                    elif mode == "empty-jar":
+                        (directory / "android.jar").write_text("")
+                    elif mode == "wrong-id":
+                        metadata.write_text(metadata.read_text().replace(
+                            f"platforms;android-{api}", f"platforms;android-{other}"))
+                    elif mode == "wrong-api":
+                        metadata.write_text(metadata.read_text().replace(
+                            f"<api-level>{api}</api-level>", f"<api-level>{other}</api-level>"))
+                    elif mode == "preview":
+                        metadata.write_text(metadata.read_text().replace(
+                            "<codename/>", "<codename>Preview</codename>"))
+                    else:
+                        metadata.write_text("<malformed")
+                    f.check_assembly(want=False, ci=ci)
+                    assert not f.platform_marker.exists(), "check phase attempted installation"
 
         # Missing or non-executable tools in the selected SDK/NDK fail
         # preparation even if a lower SDK Build-Tools directory is complete.
@@ -403,7 +487,7 @@ def main():
         f.check_assembly(want=False, ci=True)
 
     # Release still requires all exact native/package verifiers; CI now uses
-    # only the compiler receipt and keeps standalone verifier self-tests.
+    # only the compiler receipt (and exact compile SDKs), keeping standalone verifier self-tests.
     release = (ROOT / ".github/workflows/release.yml").read_text()
     ci = (ROOT / ".github/workflows/ci.yml").read_text()
     assert "run: bash packaging/android-tools.sh prepare\n" in release
