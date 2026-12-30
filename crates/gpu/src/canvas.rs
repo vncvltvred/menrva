@@ -10543,6 +10543,10 @@ impl Canvas {
     /// composite made around pictures of them) until needed again. 0 keeps every layer on the GPU.
     pub fn set_resident_budget(&mut self, bytes: u64) {
         self.resident_budget = bytes;
+        // A budget change can arrive without another frame. Keep the trace itself.
+        if self.trace.is_some() && self.low_memory() {
+            self.kept_view.let_go();
+        }
         self.set_cache_composites(bytes > 0);
     }
 
@@ -10888,7 +10892,13 @@ impl Canvas {
         let (dim, id) = shows;
         let trace = match self.trace.take() {
             Some(t) => t,
-            None => Trace::new(gpu, &self.pipelines.sampled_layout, self.width, self.height),
+            None => {
+                // Release the window picture before allocating a trace on a low-memory device.
+                if self.low_memory() {
+                    self.kept_view.let_go();
+                }
+                Trace::new(gpu, &self.pipelines.sampled_layout, self.width, self.height)
+            }
         };
         let rect = if trace.shows == Some(shows) { rect.intersect(self.full()) } else { self.full() };
         if !rect.is_empty() {
@@ -13847,6 +13857,13 @@ impl Canvas {
             self.draw_trace(gpu, doc, &mut encoder, &mut uniforms, dirty);
             if self.trace.as_ref().and_then(|t| t.shows) != was {
                 self.frost_stale = self.full();
+                // Entering, leaving or changing the trace redraws its entire source, even
+                // without a target or a dirty composite. Retire the picture's contents too.
+                if self.trace.is_none() {
+                    self.kept_view.let_go();
+                } else {
+                    self.kept_view.forget();
+                }
             }
         }
 
@@ -18281,6 +18298,7 @@ impl Canvas {
         // the images a predicted tail reads, if they are a brush file's own
         let own_images =
             self.active.filter(|_| !predicted.is_empty()).and_then(|a| self.full_grain_bind(device, &a.style));
+        let low_memory_trace = self.trace.is_some() && self.low_memory();
         let ScreenPipelines {
             display,
             surround: surround_pipelines,
@@ -18416,7 +18434,12 @@ impl Canvas {
             surround: target.surround,
             grid: target.grid,
         };
-        let ours = target.traced && self.trace.is_none() && !crisp;
+        // The trace changes within the same union of dirty rectangles as the composite.
+        // Only extend the picture's bounded sampling reach to checked viewport similarities.
+        let ours = target.traced
+            && !crisp
+            && !low_memory_trace
+            && (self.trace.is_none() || menrva_engine::view::signed::SignedMap::checked(target.to_screen).is_some());
         let plan = self
             .kept_view
             .plan(through, size, target.to_screen, ours)

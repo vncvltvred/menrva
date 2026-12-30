@@ -188,7 +188,7 @@ impl KeptView {
         self.fresh = self.fresh.union(rect);
     }
 
-    /// What the picture was made of is no more (the surround's picture is another): the next frame
+    /// The surround picture or the traced source changed identity. The next window frame
     /// draws the canvas itself.
     pub(super) fn forget(&mut self) {
         self.through = None;
@@ -213,7 +213,7 @@ impl KeptView {
 
     /// How a frame showing a canvas of `canvas` pixels by `to_screen` through `through` takes it
     /// from the picture; none where it draws the canvas itself. `ours` false: a target whose
-    /// canvas isn't the window's own as it is (a second display's, or traced).
+    /// canvas is shown directly (a second display, a crisp view or an ineligible trace).
     pub(super) fn plan(&mut self, through: Through, canvas: (u32, u32), to_screen: Affine, ours: bool) -> Option<Plan> {
         let size = through.size;
         let taps = through.average.taps();
@@ -431,6 +431,117 @@ mod tests {
             surround: [0.2; 3],
             grid: None,
         }
+    }
+
+    /// Changing the actual residency policy must release a traced picture before another display.
+    /// The same low budget must still allow ordinary plain views to keep their picture.
+    #[test]
+    fn a_low_resident_budget_releases_only_the_traced_picture_and_recovers() {
+        use super::super::LOW_MEMORY_BUDGET;
+        use menrva_engine::document::Document;
+
+        let required = std::env::var_os("PROCRAFT_REQUIRE_SOFTWARE_VULKAN").is_some();
+        let gpu = match Gpu::headless() {
+            Ok(gpu) => gpu,
+            Err(error) => {
+                assert!(!required, "CI software Vulkan unavailable: {error}");
+                eprintln!("skipped: kept trace needs a headless device: {error}");
+                return;
+            }
+        };
+        if required {
+            let info = gpu.adapter.get_info();
+            assert_eq!(info.backend, wgpu::Backend::Vulkan);
+            assert_eq!(info.device_type, wgpu::DeviceType::Cpu);
+        }
+        let mut doc = Document::new(384, 256);
+        let under = doc.current();
+        let over = doc.add_layer();
+        let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+        canvas.put_layer(under, [220, 20, 40, 255].repeat(384 * 256));
+        canvas.put_layer(over, [0, 40, 128, 128].repeat(384 * 256));
+        let (w, h) = (200, 134);
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let screen = texture(&gpu, "trace budget target", w, h, format);
+        let view = screen.create_view(&Default::default());
+        let show = |canvas: &mut Canvas, doc: &mut Document| {
+            let target = Target {
+                view: &view,
+                format,
+                size: (w, h),
+                to_screen: Affine::scale(0.52),
+                surround: [0.2; 3],
+                grid: None,
+                selection: None,
+                backdrop: None,
+                convert: None,
+                lut: None,
+                crisp_from: f32::INFINITY,
+                look: None,
+                study: crate::ViewStudy::Off,
+                traced: true,
+            };
+            canvas.render(&gpu, doc, Some(target));
+            read_texture(&gpu, &screen, w, h).unwrap()
+        };
+        let settle = |canvas: &mut Canvas, doc: &mut Document| {
+            let pixels = show(canvas, doc);
+            assert_eq!(canvas.last_shown_cost().kept, 0);
+            for _ in 0..2 {
+                assert!(show(canvas, doc) == pixels);
+            }
+            assert!(canvas.last_shown_cost().kept > 0);
+            assert!(canvas.kept_view.texture().is_some());
+            pixels
+        };
+
+        // Zero is the existing unbudgeted mode. Capture the original direct image first.
+        assert_eq!(canvas.resident_budget(), 0);
+        assert!(!canvas.low_memory());
+        canvas.set_dim_others(0.7);
+        let traced = settle(&mut canvas, &mut doc);
+        assert!(canvas.traced());
+        let composite = canvas.read_composite(&gpu).unwrap();
+        let direct = |canvas: &mut Canvas, doc: &mut Document| {
+            for _ in 0..4 {
+                assert!(show(canvas, doc) == traced);
+                let cost = canvas.last_shown_cost();
+                assert!(canvas.traced() && cost.direct > 0 && cost.kept == 0 && cost.made == 0);
+                assert!(canvas.kept_view.texture().is_none());
+            }
+            assert!(canvas.read_composite(&gpu).unwrap() == composite);
+        };
+        let bytes = canvas.texture_bytes();
+        canvas.set_resident_budget(LOW_MEMORY_BUDGET);
+        assert!(canvas.low_memory());
+        assert!(canvas.kept_view.texture().is_none());
+        assert_eq!(bytes, canvas.texture_bytes() + u64::from(w * h) * 4);
+        direct(&mut canvas, &mut doc);
+
+        // A larger budget can warm again. Exiting the mode retires the traced texture.
+        canvas.set_resident_budget(LOW_MEMORY_BUDGET + 1);
+        assert!(!canvas.low_memory());
+        assert!(settle(&mut canvas, &mut doc) == traced);
+        canvas.set_dim_others(0.0);
+        canvas.render(&gpu, &mut doc, None);
+        assert!(canvas.kept_view.texture().is_none());
+        let plain = settle(&mut canvas, &mut doc);
+        assert!(plain != traced);
+        canvas.set_resident_budget(LOW_MEMORY_BUDGET / 2);
+        assert!(canvas.low_memory());
+        assert!(canvas.kept_view.texture().is_some());
+        assert!(show(&mut canvas, &mut doc) == plain);
+        assert!(canvas.last_shown_cost().kept > 0);
+
+        // Trace entry without any target must also release the previous picture.
+        canvas.set_dim_others(0.7);
+        canvas.render(&gpu, &mut doc, None);
+        assert!(canvas.traced() && canvas.kept_view.texture().is_none());
+        direct(&mut canvas, &mut doc);
+        canvas.set_dim_others(0.0);
+        assert!(settle(&mut canvas, &mut doc) == plain);
+        assert!(!canvas.traced());
+        assert_eq!(gpu.errors(), 0);
     }
 
     /// The rounds of a hole and the hole cover each pixel of the target once, wherever it lies.
