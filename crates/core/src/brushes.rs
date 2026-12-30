@@ -450,7 +450,7 @@ pub(crate) fn studio_preview_admission_for_test(
     });
     let image = session.studio_preview(width, height);
     PREVIEW_OWNER_PROBE.with(|probe| *probe.borrow_mut() = None);
-    (admitted.get().expect("actual Studio request admission"), image)
+    (admitted.get().expect("actual Studio request admission"), image) // i18n: literal (test-only admission diagnostic)
 }
 
 /// Whether a sample stroke the GPU couldn't draw has been said in the log.
