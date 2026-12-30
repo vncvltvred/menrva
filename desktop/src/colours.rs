@@ -3022,8 +3022,9 @@ mod tests {
         let (old_session, new_session) = (CanvasSession::new(16, 16), CanvasSession::new(16, 16));
         let (mut old_drop, mut new_drop) = (ColourDrop::default(), ColourDrop::default());
         let (old_ctx, new_ctx) = (egui::Context::default(), egui::Context::default());
-        crate::look::install_fonts(&old_ctx);
-        crate::look::install_fonts(&new_ctx);
+        // Both contexts compare actual output at the same installed font state.
+        crate::look::install_fonts_now(&old_ctx);
+        crate::look::install_fonts_now(&new_ctx);
         old.set_rgb(&old_session, 0xC1358A);
         current.set_rgb(&new_session, 0xC1358A);
         let panel = Rect::from_min_size(pos2(100., 100.), vec2(PANEL_WIDTH, 180.));
@@ -3035,7 +3036,7 @@ mod tests {
                     time: f64,
                     events: Vec<Event>| {
             let mut ids = Vec::new();
-            let output = ctx.clone().run_ui(
+            let mut output = ctx.clone().run_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 830.))),
                     time: Some(time),
@@ -3097,16 +3098,27 @@ mod tests {
                     );
                 },
             );
-            (output, ids)
+            // This fixture observes actual painter commands; it has no screen painter.
+            // Take both real sets before another context or any assertion can panic.
+            let uploads = std::mem::take(&mut output.textures_delta.set);
+            let frees = std::mem::take(&mut output.textures_delta.free);
+            assert!(output.textures_delta.is_empty());
+            (output, uploads, frees, ids)
         };
         let key = |key, pressed| {
             vec![Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: Modifiers::NONE }]
         };
         let mut time = 0.;
+        let mut observed_upload = false;
         let mut frame = |old: &mut Colours, current: &mut Colours, events: Vec<Event>| {
             time += 1. / 60.;
-            let (a, ids_a) = draw(&old_ctx, old, &old_session, &mut old_drop, true, time, events.clone());
-            let (b, ids_b) = draw(&new_ctx, current, &new_session, &mut new_drop, false, time, events);
+            let (a, uploads_a, frees_a, ids_a) =
+                draw(&old_ctx, old, &old_session, &mut old_drop, true, time, events.clone());
+            let (b, uploads_b, frees_b, ids_b) =
+                draw(&new_ctx, current, &new_session, &mut new_drop, false, time, events);
+            observed_upload |= !uploads_a.is_empty();
+            assert!(uploads_a == uploads_b, "actual palette texture upload commands");
+            assert_eq!(frees_a, frees_b, "actual palette texture free commands");
             assert_eq!(ids_a, ids_b);
             assert_eq!(a.shapes, b.shapes, "actual active palette title, cell geometry and swatch focus art");
             assert_eq!(old.rgb(), current.rgb());
@@ -3142,6 +3154,7 @@ mod tests {
         current.palettes.choose_default(4);
         frame(&mut old, &mut current, vec![]);
         assert_eq!(current.palette_name(), rows[4].name);
+        assert!(observed_upload, "the egui painter emitted real texture uploads");
     }
 
     #[test]
