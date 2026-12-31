@@ -220,3 +220,56 @@ fn cs_wet_plots(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     carry[(1u - st.index) * CARRIED + i.y * n + i.x] = kept_paint(walk_kept(walk), vec4<f32>(0.0));
 }
+
+// Experimental alternate entry point, for paired differential tests only.
+// The ordinary cs_wet_plots entry point and its callers are unchanged.
+var<workgroup> plot_rotation: array<vec2<f32>, 64>;
+
+fn wet_walk_on_shared_rotation(walk: WetWalk, k: u32, t: vec2<f32>) -> WetWalk {
+    let w = wet_pass.stamps[k];
+    if (w.more.z > 0.5) {
+        return wet_walk_on(walk, k, t);
+    }
+    var on = walk;
+    // The first pickup is already in the mix's space, even when the carry came from a prior pass.
+    var under = walk.under_first;
+    if (k != 0u) {
+        let l = vec2<f32>(t.x * w.at.z, t.y * w.at.z * w.mixing.x);
+        let c = plot_rotation[k].x;
+        let s = plot_rotation[k].y;
+        let point = w.at.xy + vec2<f32>(l.x * c - l.y * s, l.x * s + l.y * c);
+        under = to_mix(layer_at(point));
+    }
+    on.carried = mix(under, on.carried, w.mixing.y);
+    on.carried = mix(on.carried, to_mix(w.paint), w.mixing.z);
+    on.out = mix(on.under_first, on.carried, w.mixing.w);
+    return on;
+}
+
+@compute @workgroup_size(8, 8)
+fn cs_wet_plots_shared_rotation(
+    @builtin(global_invocation_id) id: vec3<u32>,
+    @builtin(local_invocation_index) lid: u32,
+) {
+    // Every lane reaches the barrier, including padded lanes of a partial group.
+    // The host caps count at the 64 slots of wet_pass; guard the prefetch as well.
+    if (lid != 0u && lid < st.count) {
+        let w = wet_pass.stamps[lid];
+        if (!(w.more.z > 0.5)) {
+            plot_rotation[lid] = vec2<f32>(cos(w.at.w), sin(w.at.w));
+        }
+    }
+    workgroupBarrier();
+    let n = st.plot;
+    let i = part_at(id.xy);
+    if (!in_part(i, n)) {
+        return;
+    }
+    let t = plot_t(vec2<f32>(i), n);
+    var walk = wet_walk_start(t);
+    for (var k = 0u; k < st.count; k++) {
+        walk = wet_walk_on_shared_rotation(walk, k, t);
+        carry[2u * CARRIED + k * n * n + i.y * n + i.x] = kept_paint(from_mix(walk.out), vec4<f32>(0.0));
+    }
+    carry[(1u - st.index) * CARRIED + i.y * n + i.x] = kept_paint(walk_kept(walk), vec4<f32>(0.0));
+}

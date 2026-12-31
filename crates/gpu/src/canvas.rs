@@ -5014,6 +5014,7 @@ pub(crate) struct ComputePipelines {
     smudge_deposit_run: wgpu::ComputePipeline,
     smudge_synthesize: wgpu::ComputePipeline,
     smudge_wet_plots: wgpu::ComputePipeline,
+    wet_rotation_experiment: Option<bool>,
     wet_textures: Option<smudge::WetPipelines>,
     /// Smudge windows drawn back into their textures (see [`smudge::WindowBack`]).
     window_back: Option<smudge::WindowBack>,
@@ -20806,6 +20807,22 @@ impl Pipelines {
         cache: Option<wgpu::PipelineCache>,
         window_back: Option<Option<smudge::WindowBack>>,
     ) -> Pipelines {
+        // Qualification branch only; unset is the original implementation.
+        let rotation = match std::env::var("MENRVA_QUAL_SHARED_WET_ROTATION").as_deref() {
+            Ok("0") => Some(false),
+            Ok("1") => Some(true),
+            _ => None,
+        };
+        Self::new_with_rotation(device, abilities, cache, window_back, rotation)
+    }
+
+    fn new_with_rotation(
+        device: &wgpu::Device,
+        abilities: Abilities,
+        cache: Option<wgpu::PipelineCache>,
+        window_back: Option<Option<smudge::WindowBack>>,
+        rotation: Option<bool>,
+    ) -> Pipelines {
         let kept = cache.as_ref();
         let tex_entry = |binding| wgpu::BindGroupLayoutEntry {
             binding,
@@ -21268,7 +21285,8 @@ impl Pipelines {
             let smudge_deposit = smudge_pass("smudge deposit", "cs_deposit");
             let smudge_deposit_run = smudge_pass("smudge deposit run", "cs_deposit_run");
             let smudge_synthesize = smudge_pass("smudge synthesize", "cs_synthesize");
-            let smudge_wet_plots = smudge_pass("smudge wet plots", "cs_wet_plots");
+            let plots_entry = if rotation == Some(true) { "cs_wet_plots_shared_rotation" } else { "cs_wet_plots" };
+            let smudge_wet_plots = smudge_pass("smudge wet plots", plots_entry);
             // stamps laid by their stroke's rule: the stamp's uniform, the frame's stamps, the part's
             // tiles, the stroke as it stands and where the part goes
             let read_storage = |binding| wgpu::BindGroupLayoutEntry {
@@ -21483,7 +21501,8 @@ impl Pipelines {
                 smudge_deposit_run,
                 smudge_synthesize,
                 smudge_wet_plots,
-                wet_textures: smudge::WetPipelines::new(device, &brush_layout, &smudge_entries, kept),
+                wet_rotation_experiment: rotation,
+                wet_textures: smudge::WetPipelines::new(device, &brush_layout, &smudge_entries, kept, rotation == Some(true)),
                 window_back: window_back.unwrap_or_else(|| smudge::WindowBack::new(device, kept)),
             }
         });
@@ -21497,6 +21516,7 @@ impl Pipelines {
             }
             None => compute,
         };
+        assert!(rotation.is_none() || compute.is_some(), "rotation qualification cannot fall back to fragments");
 
         // in place of the compute passes or half floats where the GPU lacks either
         let half_floats = abilities.stroke_format != LAYER_FORMAT;
@@ -27005,6 +27025,128 @@ mod tests {
         for gpu in [&full, &fragments, &blank] {
             assert_eq!(gpu.errors(), 0);
         }
+    }
+
+    // Laboratory-only: the candidate shader adds an unselected entry point.
+    #[test]
+    fn shared_wet_rotation_matches_native_window_carry_and_pixels() {
+        use menrva_engine::geom::Vec2;
+        let gpu = Gpu::headless().expect("shared rotation differential requires an actual GPU");
+        assert!(gpu.computes(), "the differential requires compute, not fragments");
+        let make = |shared: bool| {
+            let pipelines = Pipelines::new_with_rotation(&gpu.device, Abilities::of(&gpu), None, None, Some(shared));
+            let compute = pipelines.compute.as_ref().expect("native smudge compute");
+            assert_eq!(compute.wet_rotation_experiment, Some(shared));
+            let pipelines = Arc::new(pipelines);
+            Gpu { canvas_pipelines: Arc::new(std::sync::OnceLock::from(pipelines)), ..gpu.clone() }
+        };
+        let reference = make(false);
+        let candidate = make(true);
+        let has_resident = |gpu: &Gpu| gpu.canvas_pipelines().compute.as_ref().is_some_and(|p| p.wet_textures.is_some());
+        let resident_available = has_resident(&reference);
+        assert_eq!(resident_available, has_resident(&candidate));
+        if !resident_available {
+            eprintln!("resident wet paint not admitted on this adapter; window differential only");
+        }
+        // The brush carry has COPY_SRC for its existing symmetry handovers. This
+        // takes an isolated readback before pen-up retires it, without modifying it.
+        let snapshot = |gpu: &Gpu, canvas: &Canvas, resident: bool, side: u32| -> (u32, Vec<u8>) {
+            assert_eq!(canvas.uses_wet_textures(), resident, "cannot fall back from requested test route");
+            let smudge = canvas.smudge.as_ref().expect("live wet stroke");
+            assert!(smudge.wet);
+            let held = smudge.carries.first().expect("carry for the first symmetry copy");
+            let passes = held.passes;
+            assert!(passes > 0, "no wet plot pass was executed");
+            assert_eq!(held.plot, side, "the requested plot width must actually run");
+            let carry = smudge.carry.as_ref().expect("compute carry");
+            let size = carry.size();
+            assert_eq!(size, (2 * u64::from(WET_PLOT_MOST * WET_PLOT_MOST) + WET_PLOTS_TEXELS) * 16);
+            let read = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("shared wet rotation carry differential"),
+                size,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            encoder.copy_buffer_to_buffer(carry, 0, &read, 0, size);
+            gpu.queue.submit([encoder.finish()]);
+            let (tx, rx) = std::sync::mpsc::channel();
+            read.slice(..).map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+            gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            rx.recv().unwrap().unwrap();
+            let mapped = read.slice(..).get_mapped_range().unwrap();
+            let bytes = mapped.to_vec();
+            drop(mapped);
+            read.unmap();
+            (passes, bytes)
+        };
+        let source = patches(150, 110);
+        let wet = StrokeStyle {
+            wet_pull: Some(0.6), load: 0.4, dilution: 0.3, hardness: 0.4,
+            preview: true,
+            ..StrokeStyle::new(StrokeTool::Paint, [0.2, 0.3, 0.8], 1.0)
+        };
+        let styles = [
+            wet,
+            StrokeStyle { luminance: true, rendering: Rendering::Capped, ..wet },
+            StrokeStyle { body: Some(0.8), grain: Some(0), grain_depth: 0.8, grain_scale: 32.0, ..wet },
+        ];
+        for (style, resident) in styles.into_iter().flat_map(|style| [
+            (style, false),
+            (StrokeStyle { wet_edges: 0.3, ..style }, true),
+        ]).filter(|(_, resident)| !*resident || resident_available) {
+            for side in [7.0f32, 128.0] {
+                let build = |gpu: &Gpu| {
+                    let mut doc = menrva_engine::document::Document::new(150, 110);
+                    let mut canvas = Canvas::new(gpu, &doc).unwrap();
+                    let id = doc.current();
+                    canvas.upload_layer(gpu, id, &source).unwrap();
+                    canvas.set_wet_textures(resident);
+                    canvas.begin_stroke(id, style);
+                    (doc, canvas, id)
+                };
+                let (mut a_doc, mut a, a_id) = build(&reference);
+                let (mut b_doc, mut b, b_id) = build(&candidate);
+                for frame in 0..3 {
+                    // First key contains 64 dabs; the next key's final dab flushes
+                    // it while leaving the stroke live for the carry readback.
+                    let stamps: Vec<_> = (0..65).map(|i| Stamp {
+                        time_ms: (2 * frame + (i == 64) as usize) as f64 * 4.17,
+                        distance: (65 * frame + i) as f32,
+                        angle: (i as f32 - 32.0) * 0.23,
+                        roundness: if i % 3 == 0 { 0.6 } else { 1.0 },
+                        transfer: 0.45,
+                        ..Stamp::round(
+                            Vec2::new(48.0 + i as f32 * 0.7, 52.0 + (i as f32 * 0.4).sin() * 9.0),
+                            if side == 7.0 { 3.0 } else { side * 0.5 },
+                            0.45,
+                        )
+                    }).collect();
+                    a.add_stamps(&stamps);
+                    b.add_stamps(&stamps);
+                    a.render(&reference, &mut a_doc, None);
+                    b.render(&candidate, &mut b_doc, None);
+                    assert!(!a.take_smudge_refused() && !b.take_smudge_refused());
+                    let (a_passes, a_bytes) = snapshot(&reference, &a, resident, side as u32);
+                    let (b_passes, b_bytes) = snapshot(&candidate, &b, resident, side as u32);
+                    assert!(a_bytes.iter().any(|&byte| byte != 0), "the plot actually wrote paint");
+                    assert_eq!(a_passes, b_passes);
+                    assert!(a_bytes == b_bytes, "carry/plots differ at side {side}, frame {frame}");
+                }
+                a.end_stroke();
+                b.end_stroke();
+                a.render(&reference, &mut a_doc, None);
+                b.render(&candidate, &mut b_doc, None);
+                assert!(!a.take_smudge_refused() && !b.take_smudge_refused());
+                let a_pixels = a.read_layer(&reference, a_id).unwrap();
+                let b_pixels = b.read_layer(&candidate, b_id).unwrap();
+                assert_ne!(a_pixels, source, "the reference actually painted");
+                assert!(a_pixels == b_pixels, "painted bytes differ at side {side}");
+                assert_eq!(a.compute_dispatches(), b.compute_dispatches());
+            }
+        }
+        assert_eq!(reference.errors(), 0);
+        assert_eq!(candidate.errors(), 0);
     }
 
     /// Wet paint and paint laid in place, a pass's stamps laid in runs at once (each pixel going

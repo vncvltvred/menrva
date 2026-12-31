@@ -130,6 +130,7 @@ impl WetPipelines {
         brush_layout: &wgpu::BindGroupLayout,
         window_entries: &[wgpu::BindGroupLayoutEntry],
         cache: Option<&wgpu::PipelineCache>,
+        shared_rotation: bool,
     ) -> Option<Self> {
         if !device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
             || device.limits().max_storage_textures_per_shader_stage < 4
@@ -197,6 +198,16 @@ impl WetPipelines {
             log::warn!("resident wet paint is unavailable: {error}");
             return None;
         }
+        let plots = if shared_rotation {
+            // Baseline resident admission succeeded. A failed experiment must not
+            // silently remove this route and run the window variant instead.
+            let invalid = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let candidate = pass("cs_wet_plots_shared_rotation");
+            assert!(pollster::block_on(invalid.pop()).is_none(), "experimental resident plots must validate");
+            candidate
+        } else {
+            plots
+        };
         Some(Self { layout, deposit, deposit_run, synthesize, plots })
     }
 }
@@ -1183,6 +1194,21 @@ impl Canvas {
                     Pipe::WetPlots => pipelines.map_or(&compute.smudge_wet_plots, |p| &p.plots),
                 });
                 pass.dispatch_workgroups(x, y, 1);
+                if let Some(shared) = compute.wet_rotation_experiment
+                    && matches!(pipe, Pipe::WetPlots) && x != 0 && y != 0
+                    && self.width == 1000 && self.height == 1100
+                {
+                    // Once per arm and actual route, only for the gate's pad size.
+                    static SEEN: [std::sync::atomic::AtomicBool; 4] =
+                        [const { std::sync::atomic::AtomicBool::new(false) }; 4];
+                    let resident = pipelines.is_some();
+                    let slot = (resident as usize) * 2 + shared as usize;
+                    if let Some(seen) = SEEN.get(slot)
+                        && !seen.swap(true, Ordering::Relaxed)
+                    {
+                        eprintln!("MENRVA_QUAL_WET_PLOTS shared={shared} resident={resident} canvas=1000x1100");
+                    }
+                }
                 self.dispatched.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
