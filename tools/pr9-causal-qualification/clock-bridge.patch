@@ -1,0 +1,20 @@
+diff --git a/crates/core/src/touch_gpu_tests.rs b/crates/core/src/touch_gpu_tests.rs
+index 68dfb25..0597421 100644
+--- a/crates/core/src/touch_gpu_tests.rs
++++ b/crates/core/src/touch_gpu_tests.rs
+@@ -845,6 +845,15 @@ fn a_transform_begun_as_the_frames_still_lay_a_stroke_waits_for_them() {
+             gpu.errors(),
+             gpu.is_lost()
+         );
++        // Both clocks refer to the exact original tool start/deadline. A
++        // missing chronology or fresh native probe is explicitly unknown.
++        let clock = _drain_window.and_then(|(start, deadline)| {
++            Some((
++                menrva_gpu::dry_rule_supersedence_clock_us(start)?,
++                menrva_gpu::dry_rule_supersedence_clock_us(deadline)?,
++            ))
++        });
++        eprintln!("DRY_RULE_SUPERSEDENCE_CLOCK canvas={canvas:?} actual_tool_start_deadline_us={clock:?}");
+     }
+     println!(
+         "a transform begun as the frames still lay a stroke ({laying}): waited {:.0} ms; {laid_after} stamps laid by \

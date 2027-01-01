@@ -1,0 +1,721 @@
+diff --git a/crates/core/Cargo.toml b/crates/core/Cargo.toml
+index eecb1a7..d7562fa 100644
+--- a/crates/core/Cargo.toml
++++ b/crates/core/Cargo.toml
+@@ -12,6 +12,7 @@ description = "Menrva’s shared painting session, connecting the engine and ren
+ dry-dual-resident = ["menrva-gpu/dry-dual-resident"]
+ dry-rule-pair-observer = ["menrva-gpu/dry-rule-pair-observer", "dry-dual-resident"]
+ dry-rule-pair-native = ["menrva-gpu/dry-rule-pair-native", "dry-rule-pair-observer"]
++dry-rule-supersedence-observer = ["menrva-gpu/dry-rule-supersedence-observer", "dry-rule-pair-native"]
+ 
+ [lib]
+ name = "menrva_core"
+diff --git a/crates/core/src/touch_gpu_tests.rs b/crates/core/src/touch_gpu_tests.rs
+index 31e39a8..22cb4ca 100644
+--- a/crates/core/src/touch_gpu_tests.rs
++++ b/crates/core/src/touch_gpu_tests.rs
+@@ -831,6 +831,20 @@ fn a_transform_begun_as_the_frames_still_lay_a_stroke_waits_for_them() {
+             gpu.is_lost()
+         );
+     }
++    #[cfg(feature = "dry-rule-supersedence-observer")]
++    if std::env::var_os("MENRVA_DRY_RULE_SUPERSEDENCE_CAPTURE").is_some_and(|v| v == "1") {
++        let (canvas, note) = s
++            .shared
++            .lock()
++            .canvas
++            .as_ref()
++            .map_or((None, None), |canvas| (Some(canvas.id()), canvas.dry_rule_supersedence_note(&gpu)));
++        eprintln!(
++            "DRY_RULE_SUPERSEDENCE canvas={canvas:?} gpu_errors={} gpu_lost={} note={note:?}",
++            gpu.errors(),
++            gpu.is_lost()
++        );
++    }
+     println!(
+         "a transform begun as the frames still lay a stroke ({laying}): waited {:.0} ms; {laid_after} stamps laid by \
+          renders that showed nothing",
+diff --git a/crates/gpu/Cargo.toml b/crates/gpu/Cargo.toml
+index 227192e..a3524be 100644
+--- a/crates/gpu/Cargo.toml
++++ b/crates/gpu/Cargo.toml
+@@ -17,6 +17,7 @@ piece-reasons = []
+ dry-dual-resident = []
+ dry-rule-pair-observer = ["dry-dual-resident"]
+ dry-rule-pair-native = ["dry-rule-pair-observer"]
++dry-rule-supersedence-observer = ["dry-rule-pair-native"]
+ 
+ [dependencies]
+ menrva-engine = { workspace = true }
+diff --git a/crates/gpu/src/canvas/dry_dual_resident.rs b/crates/gpu/src/canvas/dry_dual_resident.rs
+index 98ad6e5..dd7965f 100644
+--- a/crates/gpu/src/canvas/dry_dual_resident.rs
++++ b/crates/gpu/src/canvas/dry_dual_resident.rs
+@@ -73,7 +73,12 @@ impl Probe {
+             pair: (resident
+                 && (native_mode.is_some()
+                     || std::env::var_os("MENRVA_DRY_RULE_PAIR_OBSERVE").is_some_and(|v| v == "1")))
+-            .then(|| RulePairObserver { native: native_mode.map(DryRulePairNativeNote::new), ..Default::default() }),
++            .then(|| RulePairObserver {
++                native: native_mode.map(DryRulePairNativeNote::new),
++                #[cfg(feature = "dry-rule-supersedence-observer")]
++                supersedence: SuperObserver::from_env(),
++                ..Default::default()
++            }),
+         }
+     }
+ 
+@@ -140,6 +145,12 @@ pub(crate) enum CopyKind {
+ }
+ 
+ pub(crate) fn copy(kind: CopyKind, size: wgpu::Extent3d, format: wgpu::TextureFormat, aspect: wgpu::TextureAspect) {
++    #[cfg(feature = "dry-rule-supersedence-observer")]
++    let _ = SUPER_COPIES.try_with(|c| {
++        if let Some(n) = c.get() {
++            c.set(Some(n.saturating_add(1)));
++        }
++    });
+     let _ = COPIES.try_with(|cell| {
+         let Some(mut c) = cell.get() else { return };
+         let count = match kind {
+@@ -611,6 +622,8 @@ struct RulePairObserver {
+     renderer_faulted: bool,
+     #[cfg(feature = "dry-rule-pair-native")]
+     scope_native_pairs_before: u64,
++    #[cfg(feature = "dry-rule-supersedence-observer")]
++    supersedence: Option<SuperObserver>,
+ }
+ 
+ #[cfg(feature = "dry-rule-pair-observer")]
+@@ -622,6 +635,8 @@ pub(super) struct PairRule {
+     charged: u64,
+     dispatches: u64,
+     epoch: Option<u64>,
++    #[cfg(feature = "dry-rule-supersedence-observer")]
++    supersedence: Option<SuperRuleStart>,
+ }
+ 
+ #[cfg(feature = "dry-rule-pair-observer")]
+@@ -655,6 +670,11 @@ impl Canvas {
+                 pair.scope_native_pairs_before = pair.native.map_or(0, |n| n.pairs);
+             }
+             pair.note.owned_scopes = pair.note.owned_scopes.saturating_add(1);
++            #[cfg(feature = "dry-rule-supersedence-observer")]
++            if let Some(s) = pair.supersedence.as_mut() {
++                s.cut();
++                s.note.owned_scopes = s.note.owned_scopes.saturating_add(1);
++            }
+         }
+     }
+ 
+@@ -667,6 +687,11 @@ impl Canvas {
+             pair.note.eligible_scopes = pair.note.eligible_scopes.saturating_add(u64::from(pair.scope_pairs > 0));
+             pair.note.max_pairs_in_scope = pair.note.max_pairs_in_scope.max(pair.scope_pairs);
+             pair.note.returned_scopes = pair.note.returned_scopes.saturating_add(1);
++            #[cfg(feature = "dry-rule-supersedence-observer")]
++            if let Some(s) = pair.supersedence.as_mut() {
++                s.cut();
++                s.note.returned_scopes = s.note.returned_scopes.saturating_add(1);
++            }
+         }
+     }
+ 
+@@ -702,6 +727,7 @@ impl Canvas {
+         rect: IRect,
+         shape: bool,
+         next_nonjoining: bool,
++        #[cfg(feature = "dry-rule-supersedence-observer")] source: SuperRuleSource<'_>,
+     ) -> Option<PairRule> {
+         if !self.dry_pair().is_some_and(|p| p.owned) {
+             return None;
+@@ -732,6 +758,8 @@ impl Canvas {
+                 charged: self.rule_lists.taken,
+                 dispatches: self.dispatched.load(std::sync::atomic::Ordering::Relaxed),
+                 epoch: gpu.queue.owned_draw_epoch(gpu),
++                #[cfg(feature = "dry-rule-supersedence-observer")]
++                supersedence: self.dry_super_before_rule(gpu, source),
+             });
+         }
+         None
+@@ -787,6 +815,8 @@ impl Canvas {
+             n.rejected_mark_tip = n.rejected_mark_tip.saturating_add(1);
+             return None;
+         }
++        #[cfg(feature = "dry-rule-supersedence-observer")]
++        self.dry_super_arm(&rule);
+         Some(PairSynthesis {
+             before: self.dry_dual_probe.as_ref()?.note,
+             dispatches: rule.dispatches,
+@@ -834,6 +864,8 @@ impl Canvas {
+                 p.note.rejected_window = p.note.rejected_window.saturating_add(1);
+             }
+         }
++        #[cfg(feature = "dry-rule-supersedence-observer")]
++        self.dry_super_after(gpu, pair.rule.supersedence, one);
+     }
+ 
+     /// Unexpectedly unconsumed candidate invalidates the observer, not the
+@@ -1170,3 +1202,418 @@ impl Canvas {
+         valid
+     }
+ }
++
++// Observational only: preserve both old actual native dispatches. A bounded
++// predecessor is discarded at every real owner/piece boundary. Geometry !=
++// proof of safe elision across the old time/admission gates.
++#[cfg(feature = "dry-rule-supersedence-observer")]
++static SUPER_CLOCK: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
++
++#[cfg(feature = "dry-rule-supersedence-observer")]
++thread_local! { static SUPER_COPIES: Cell<Option<u64>> = const { Cell::new(None) }; }
++
++#[cfg(feature = "dry-rule-supersedence-observer")]
++pub(super) struct SuperCopyScope(bool);
++
++#[cfg(feature = "dry-rule-supersedence-observer")]
++impl Drop for SuperCopyScope {
++    fn drop(&mut self) {
++        if self.0 {
++            let _ = SUPER_COPIES.try_with(Cell::take);
++        }
++    }
++}
++
++/// Shared process monotonic anchor for a separate original core barrier trace.
++/// None if the actual fresh renderer probe was never armed.
++#[cfg(feature = "dry-rule-supersedence-observer")]
++#[doc(hidden)]
++pub fn dry_rule_supersedence_clock_us(at: std::time::Instant) -> Option<u64> {
++    u64::try_from(at.checked_duration_since(*SUPER_CLOCK.get()?)?.as_micros()).ok()
++}
++
++#[cfg(feature = "dry-rule-supersedence-observer")]
++#[derive(Clone, Debug, Default)]
++pub struct DryRuleSupersedenceNote {
++    pub owned_scopes: u64,
++    pub returned_scopes: u64,
++    pub render_pieces: u64,
++    pub actual_old_pairs: u64,
++    pub lower_attested: u64,
++    pub source_rejected: u64,
++    pub no_previous: u64,
++    pub nonconsecutive: u64,
++    pub cut_changed: u64,
++    pub identity_changed: u64,
++    pub exact_equal_inputs: u64,
++    pub equal_rect_only: u64,
++    pub contained_rect_only: u64,
++    pub noncontained: u64,
++    pub exact_equal_max_run: u64,
++    pub exact_equal_previous_area: u64,
++    pub containment_previous_area: u64,
++    pub exact_equal_clock_barrier: u64,
++    pub exact_equal_clock_free: u64,
++    pub invalid: u64,
++    pub capture_valid: bool,
++    /// Bounded actual recording instants of geometric opportunities only:
++    /// (process monotonic microseconds, class, prior actual area, next old
++    /// clock flags). 1 exact equal inputs, 2 equal rectangle only, 3 strict
++    /// containment only. No native-completion or product-elision claim.
++    pub geometric_events: Vec<(u64, u8, u64, u8)>,
++}
++
++#[cfg(feature = "dry-rule-supersedence-observer")]
++#[derive(Clone, PartialEq, Eq)]
++struct SuperMoment {
++    submissions: u64,
++    render_passes: u64,
++    stamps: u64,
++    waits: u64,
++    canvases: u64,
++    copies: Option<u64>,
++    pieces: u64,
++    list: usize,
++    charged: u64,
++    dispatches: u64,
++    epoch: Option<u64>,
++    thread: std::thread::ThreadId,
++}
++
++#[cfg(feature = "dry-rule-supersedence-observer")]
++pub(super) struct SuperRuleSource<'a> {
++    pub layer: LayerId,
++    pub style: StrokeStyle,
++    pub texture: &'a wgpu::Texture,
++    pub target: &'a wgpu::TextureView,
++    pub before: &'a wgpu::TextureView,
++    pub brush: &'a wgpu::BindGroup,
++}
++
++#[cfg(feature = "dry-rule-supersedence-observer")]
++#[derive(PartialEq)]
++struct SuperRuleIdentity {
++    layer: LayerId,
++    style: StrokeStyle,
++    texture: wgpu::Texture,
++    target: wgpu::TextureView,
++    before: wgpu::TextureView,
++    brush: wgpu::BindGroup,
++}
++
++#[cfg(feature = "dry-rule-supersedence-observer")]
++struct SuperRuleStart {
++    ordinal: u64,
++    clock: u8,
++    generation: u64,
++    source: SuperRuleIdentity,
++    source_qualified: bool,
++    moment: SuperMoment,
++}
++
++#[cfg(feature = "dry-rule-supersedence-observer")]
++pub(super) struct SuperWindow {
++    pub writes: IRect,
++    pub reach: IRect,
++    pub groups: [u32; 2],
++    pub listed: u32,
++    /// Exact bytes read through the old actual dynamic uniform slot.
++    pub uniform: Vec<u8>,
++    pub bind: wgpu::BindGroup,
++    pub brush: wgpu::BindGroup,
++}
++
++#[cfg(feature = "dry-rule-supersedence-observer")]
++struct SuperCompleted {
++    start: SuperRuleStart,
++    after: SuperMoment,
++    window: SuperWindow,
++    equal_run: u64,
++}
++
++#[cfg(feature = "dry-rule-supersedence-observer")]
++#[derive(Default)]
++struct SuperObserver {
++    note: DryRuleSupersedenceNote,
++    ordinal: u64,
++    clock: u8,
++    armed: bool,
++    window: Option<SuperWindow>,
++    window_receipts: u8,
++    previous: Option<SuperCompleted>,
++}
++
++#[cfg(feature = "dry-rule-supersedence-observer")]
++impl SuperObserver {
++    fn from_env() -> Option<Self> {
++        if !std::env::var_os("MENRVA_DRY_RULE_SUPERSEDENCE_CAPTURE").is_some_and(|v| v == "1") {
++            return None;
++        }
++        SUPER_CLOCK.get_or_init(std::time::Instant::now);
++        Some(Self::default())
++    }
++
++    fn cut(&mut self) {
++        if self.armed || self.window.is_some() || self.window_receipts != 0 {
++            self.note.invalid = self.note.invalid.saturating_add(1);
++        }
++        self.armed = false;
++        self.window = None;
++        self.window_receipts = 0;
++        self.previous = None;
++        self.ordinal = 0;
++        self.clock = 0;
++    }
++}
++
++#[cfg(feature = "dry-rule-supersedence-observer")]
++impl Canvas {
++    fn dry_super(&self) -> Option<&SuperObserver> {
++        self.dry_pair()?.supersedence.as_ref()
++    }
++
++    fn dry_super_mut(&mut self) -> Option<&mut SuperObserver> {
++        self.dry_pair_mut()?.supersedence.as_mut()
++    }
++
++    pub(super) fn dry_super_copy_scope(&mut self) -> SuperCopyScope {
++        let Some(s) = self.dry_super_mut() else { return SuperCopyScope(false) };
++        let own = SUPER_COPIES
++            .try_with(|c| {
++                if c.get().is_some() {
++                    false
++                } else {
++                    c.set(Some(0));
++                    true
++                }
++            })
++            .unwrap_or(false);
++        if !own {
++            s.note.invalid = s.note.invalid.saturating_add(1);
++        }
++        SuperCopyScope(own)
++    }
++
++    fn dry_super_moment(&self, gpu: &Gpu) -> SuperMoment {
++        let work = crate::work_here();
++        SuperMoment {
++            submissions: work.submissions,
++            render_passes: work.passes,
++            stamps: work.stamps,
++            waits: work.waits,
++            canvases: work.canvases,
++            copies: SUPER_COPIES.try_with(Cell::get).ok().flatten(),
++            pieces: self.pieces_sent,
++            list: self.rule_lists.next,
++            charged: self.rule_lists.taken,
++            dispatches: self.dispatched.load(std::sync::atomic::Ordering::Relaxed),
++            epoch: gpu.queue.owned_draw_epoch(gpu),
++            thread: std::thread::current().id(),
++        }
++    }
++
++    pub(super) fn dry_super_piece_begin(&mut self) {
++        if !self.dry_pair_owned_active() {
++            return;
++        }
++        if let Some(s) = self.dry_super_mut() {
++            s.cut();
++            s.note.render_pieces = s.note.render_pieces.saturating_add(1);
++        }
++    }
++
++    pub(super) fn dry_super_op(&mut self, clock: u8) {
++        if !self.dry_pair_owned_active() {
++            return;
++        }
++        if let Some(s) = self.dry_super_mut() {
++            s.ordinal = s.ordinal.saturating_add(1);
++            s.clock = clock;
++        }
++    }
++
++    fn dry_super_before_rule(&self, gpu: &Gpu, source: SuperRuleSource<'_>) -> Option<SuperRuleStart> {
++        let s = self.dry_super()?;
++        if !self.dry_pair_owned_active() || s.ordinal == 0 {
++            return None;
++        }
++        let tracked = self.smudge.as_ref()?.dry_dual_tracked.as_ref()?;
++        let source_qualified = source.layer == tracked.layer
++            && source.style == tracked.second.style
++            && source.texture == &tracked.second_texture
++            && source.target.texture() == source.texture
++            && self
++                .layers
++                .get(&tracked.layer)
++                .is_some_and(|layer| layer.texture == tracked.layer_texture && &layer.view == source.before);
++        Some(SuperRuleStart {
++            ordinal: s.ordinal,
++            clock: s.clock,
++            generation: self.dry_dual_probe.as_ref()?.note.eligible_strokes,
++            source: SuperRuleIdentity {
++                layer: source.layer,
++                style: source.style,
++                texture: source.texture.clone(),
++                target: source.target.clone(),
++                before: source.before.clone(),
++                brush: source.brush.clone(),
++            },
++            source_qualified,
++            moment: self.dry_super_moment(gpu),
++        })
++    }
++
++    fn dry_super_arm(&mut self, rule: &PairRule) {
++        if let Some(s) = self.dry_super_mut() {
++            if s.armed || s.window.is_some() || s.window_receipts != 0 {
++                s.note.invalid = s.note.invalid.saturating_add(1);
++                s.window = None;
++                s.window_receipts = 0;
++            }
++            s.armed = rule.supersedence.is_some();
++        }
++    }
++
++    pub(super) fn dry_super_window_armed(&self) -> bool {
++        self.dry_super().is_some_and(|s| s.armed)
++    }
++
++    pub(super) fn dry_super_window(&mut self, window: Option<SuperWindow>) {
++        if let Some(s) = self.dry_super_mut().filter(|s| s.armed) {
++            s.window_receipts = s.window_receipts.saturating_add(1);
++            s.window = window;
++        }
++    }
++
++    fn dry_super_after(&mut self, gpu: &Gpu, start: Option<SuperRuleStart>, one: bool) {
++        if self.dry_super().is_none() {
++            return;
++        }
++        let after = self.dry_super_moment(gpu);
++        let Some(s) = self.dry_super_mut() else { return };
++        let armed = std::mem::replace(&mut s.armed, false);
++        let window = s.window.take();
++        let receipts = std::mem::take(&mut s.window_receipts);
++        if !one {
++            // The underlying old pair did not qualify; never use it as a
++            // predecessor even if it happened to record some window work.
++            s.previous = None;
++            return;
++        }
++        s.note.actual_old_pairs = s.note.actual_old_pairs.saturating_add(1);
++        let (Some(start), Some(window), true, 1) = (start, window, armed, receipts) else {
++            s.note.invalid = s.note.invalid.saturating_add(1);
++            s.previous = None;
++            return;
++        };
++        s.note.lower_attested = s.note.lower_attested.saturating_add(1);
++        if start.moment.copies.is_none() || after.copies.is_none() {
++            s.note.invalid = s.note.invalid.saturating_add(1);
++            s.previous = None;
++            return;
++        }
++        if !start.source_qualified {
++            s.note.source_rejected = s.note.source_rejected.saturating_add(1);
++            s.previous = None;
++            return;
++        }
++        let mut equal_run = 1;
++        if let Some(prev) = s.previous.take() {
++            if prev.start.ordinal.checked_add(1) != Some(start.ordinal) {
++                s.note.nonconsecutive = s.note.nonconsecutive.saturating_add(1);
++            } else if prev.after != start.moment {
++                // Exact previous post-synth / current pre-rule counters.
++                // Actual helper/physical send, new dispatch/list/charge,
++                // epoch or local thread change is a separator.
++                s.note.cut_changed = s.note.cut_changed.saturating_add(1);
++            } else if prev.start.generation != start.generation
++                || prev.start.source != start.source
++                || prev.window.bind != window.bind
++                || prev.window.brush != window.brush
++            {
++                s.note.identity_changed = s.note.identity_changed.saturating_add(1);
++            } else {
++                let old = prev.window.writes;
++                let area = old.area();
++                let class = if old == window.writes {
++                    if prev.window.reach == window.reach
++                        && prev.window.groups == window.groups
++                        && prev.window.listed == window.listed
++                        && prev.window.uniform == window.uniform
++                    {
++                        s.note.exact_equal_inputs = s.note.exact_equal_inputs.saturating_add(1);
++                        s.note.exact_equal_previous_area = s.note.exact_equal_previous_area.saturating_add(area);
++                        if start.clock == 0 {
++                            s.note.exact_equal_clock_free = s.note.exact_equal_clock_free.saturating_add(1);
++                        } else {
++                            s.note.exact_equal_clock_barrier = s.note.exact_equal_clock_barrier.saturating_add(1);
++                        }
++                        equal_run = prev.equal_run.saturating_add(1);
++                        1
++                    } else {
++                        s.note.equal_rect_only = s.note.equal_rect_only.saturating_add(1);
++                        2
++                    }
++                } else if window.writes.intersect(old) == old {
++                    s.note.contained_rect_only = s.note.contained_rect_only.saturating_add(1);
++                    s.note.containment_previous_area = s.note.containment_previous_area.saturating_add(area);
++                    3
++                } else {
++                    s.note.noncontained = s.note.noncontained.saturating_add(1);
++                    0
++                };
++                if class != 0 {
++                    if let Some(us) = dry_rule_supersedence_clock_us(std::time::Instant::now())
++                        && s.note.geometric_events.len() < 4096
++                    {
++                        s.note.geometric_events.push((us, class, area, start.clock));
++                    } else {
++                        s.note.invalid = s.note.invalid.saturating_add(1);
++                    }
++                }
++            }
++        } else {
++            s.note.no_previous = s.note.no_previous.saturating_add(1);
++        }
++        s.note.exact_equal_max_run = s.note.exact_equal_max_run.max(equal_run);
++        s.previous = Some(SuperCompleted { start, after, window, equal_run });
++    }
++
++    /// Call after the existing native flush. Counts actual old recorded work,
++    /// never qualifies a different implementation, deadline, or GPU completion.
++    #[doc(hidden)]
++    pub fn dry_rule_supersedence_note(&self, gpu: &Gpu) -> Option<DryRuleSupersedenceNote> {
++        let s = self.dry_super()?;
++        let mut n = s.note.clone();
++        let total = n
++            .source_rejected
++            .saturating_add(n.no_previous)
++            .saturating_add(n.nonconsecutive)
++            .saturating_add(n.cut_changed)
++            .saturating_add(n.identity_changed)
++            .saturating_add(n.exact_equal_inputs)
++            .saturating_add(n.equal_rect_only)
++            .saturating_add(n.contained_rect_only)
++            .saturating_add(n.noncontained);
++        n.capture_valid = !s.armed
++            && s.window.is_none()
++            && s.window_receipts == 0
++            && s.previous.is_none()
++            && n.invalid == 0
++            && n.owned_scopes == n.returned_scopes
++            && n.owned_scopes > 0
++            && total == n.lower_attested
++            && n.lower_attested == n.actual_old_pairs
++            && n.exact_equal_clock_barrier.saturating_add(n.exact_equal_clock_free) == n.exact_equal_inputs
++            && n.geometric_events.len() as u64
++                == n.exact_equal_inputs.saturating_add(n.equal_rect_only).saturating_add(n.contained_rect_only)
++            && self.dry_rule_pair_note(gpu).is_some_and(|p| {
++                p.capture_valid
++                    && p.eligible == n.actual_old_pairs
++                    && p.owned_scopes == n.owned_scopes
++                    && p.returned_scopes == n.returned_scopes
++            })
++            && self.dry_rule_pair_native_note(gpu).is_some_and(|p| p.capture_valid);
++        Some(n)
++    }
++}
+diff --git a/crates/gpu/src/canvas/smudge.rs b/crates/gpu/src/canvas/smudge.rs
+index d876307..983b956 100644
+--- a/crates/gpu/src/canvas/smudge.rs
++++ b/crates/gpu/src/canvas/smudge.rs
+@@ -1147,6 +1147,12 @@ impl Canvas {
+         let dry_dispatch_before = dry_probe.map(|_| self.dispatched.load(Ordering::Relaxed));
+         #[cfg(feature = "dry-dual-resident")]
+         let mut dry_synthesis = 0u64;
++        #[cfg(feature = "dry-rule-supersedence-observer")]
++        let super_armed = self.dry_super_window_armed();
++        #[cfg(feature = "dry-rule-supersedence-observer")]
++        let mut super_dispatch = None;
++        #[cfg(feature = "dry-rule-supersedence-observer")]
++        let mut super_multiple = false;
+         // (the pixels its pieces are dispatched over, eight by eight, for the stroke's line in the
+         // log: see `counted.rs`)
+         let groups = pieces.iter().flat_map(|p| &p.dispatches).map(|&(_, _, [x, y])| u64::from(x) * u64::from(y));
+@@ -1494,6 +1500,10 @@ impl Canvas {
+                     current = Some(pipe);
+                 }
+                 pass.dispatch_workgroups(x, y, 1);
++                #[cfg(feature = "dry-rule-supersedence-observer")]
++                if super_armed && pipe == Pipe::Synthesize {
++                    super_multiple |= super_dispatch.replace((offset, piece.listed, [x, y])).is_some();
++                }
+                 #[cfg(feature = "dry-rule-pair-native")]
+                 if let Some(slot) = native.as_deref_mut() {
+                     slot.synth_dispatched(pipe);
+@@ -1547,6 +1557,37 @@ impl Canvas {
+                 dry_storage_bytes,
+                 dry_growth,
+             );
++            #[cfg(feature = "dry-rule-supersedence-observer")]
++            if super_armed {
++                // Actual lower window and actual bytes at the original real
++                // dynamic offset, AFTER both unchanged old record paths.
++                let window = super_dispatch.and_then(|(offset, listed, groups)| {
++                    if super_multiple
++                        || dispatches != 1
++                        || dry_synthesis != 1
++                        || !resident_textures
++                        || dry_growth
++                        || pieces.len() != 1
++                        || writes.is_empty()
++                        || groups.contains(&0)
++                    {
++                        return None;
++                    }
++                    let offset = usize::try_from(offset).ok()?;
++                    let end = offset.checked_add(usize::try_from(SMUDGE_UNIFORM_SIZE).ok()?)?;
++                    let uniform = params.data.get(offset..end)?.to_vec();
++                    Some(super::dry_dual_resident::SuperWindow {
++                        writes,
++                        reach,
++                        groups,
++                        listed,
++                        uniform,
++                        bind: bind.clone(),
++                        brush: brush.clone(),
++                    })
++                });
++                self.dry_super_window(window);
++            }
+         }
+         true
+     }
+diff --git a/crates/gpu/src/canvas.rs b/crates/gpu/src/canvas.rs
+index a139f0e..e264e44 100644
+--- a/crates/gpu/src/canvas.rs
++++ b/crates/gpu/src/canvas.rs
+@@ -60,6 +60,8 @@ pub use dry_dual_resident::DryRulePairNativeNote;
+ pub use dry_dual_resident::DryRulePairNote;
+ #[cfg(feature = "dry-dual-resident")]
+ pub use dry_dual_resident::{DryDualResidentNote, DryDualResidentSnapshot, DryDualResidentTile};
++#[cfg(feature = "dry-rule-supersedence-observer")]
++pub use dry_dual_resident::{DryRuleSupersedenceNote, dry_rule_supersedence_clock_us};
+ #[cfg(feature = "dry-rule-pair-native")]
+ use dry_dual_resident::{NativeRulePacket, NativeRuleSlot};
+ #[doc(hidden)]
+@@ -6145,6 +6147,8 @@ impl<T> OwnedCanvasDraw<T> {
+         self.attempt(|owners| {
+             #[cfg(feature = "dry-rule-pair-observer")]
+             owners.canvas.dry_pair_owned_begin();
++            #[cfg(feature = "dry-rule-supersedence-observer")]
++            let _super_copies = owners.canvas.dry_super_copy_scope();
+             owners.canvas.render(&owners.gpu, &mut owners.doc, Some(target));
+             #[cfg(feature = "dry-rule-pair-observer")]
+             owners.canvas.dry_pair_owned_done();
+@@ -12737,7 +12741,20 @@ impl Canvas {
+         let mut dry_pair_pending = None;
+         #[cfg(feature = "dry-rule-pair-native")]
+         let mut native_pair = NativeRuleSlot::new(target_shown.then(|| self.dry_pair_native_mode()).flatten());
++        #[cfg(feature = "dry-rule-supersedence-observer")]
++        self.dry_super_piece_begin();
+         while let Some(op) = ops.next() {
++            #[cfg(feature = "dry-rule-supersedence-observer")]
++            {
++                // Original potential next-op wall gates, BEFORE its real
++                // prior due synthesis and the original unchanged checks.
++                // No claimed clock-free opportunity if an old gate is live.
++                let stamp = matches!(&op, Op::Stamps { tip: false, .. } | Op::ReachSecond { .. });
++                let clock = u8::from(target_shown && recorded_stamps && stamp)
++                    | (u8::from(relay_until.is_some() && relaid && stamp) << 1)
++                    | (u8::from(relay_until.is_some() && self.relay_paced && recorded > 0 && stamp) << 2);
++                self.dry_super_op(clock);
++            }
+             #[cfg(feature = "dry-rule-pair-native")]
+             if native_pair.pending.is_some() {
+                 if !self.dry_pair_native_healthy(gpu) || native_pair.note.faults != 0 {
+@@ -13258,7 +13275,21 @@ impl Canvas {
+                                 && self.synthesis_due.is_empty()
+                                 && style.rendering == Rendering::Capped
+                                 && instances.iter().all(|i| i.tip.is_finite() && i.tip >= 0.0);
+-                            self.dry_pair_before_rule(gpu, reach, shape, next_nonjoining)
++                            self.dry_pair_before_rule(
++                                gpu,
++                                reach,
++                                shape,
++                                next_nonjoining,
++                                #[cfg(feature = "dry-rule-supersedence-observer")]
++                                dry_dual_resident::SuperRuleSource {
++                                    layer,
++                                    style,
++                                    texture: &texture,
++                                    target: &target,
++                                    before: &before,
++                                    brush: &brush,
++                                },
++                            )
+                         } else {
+                             None
+                         };
+diff --git a/crates/gpu/src/lib.rs b/crates/gpu/src/lib.rs
+index 09f964e..7cc6576 100644
+--- a/crates/gpu/src/lib.rs
++++ b/crates/gpu/src/lib.rs
+@@ -83,6 +83,8 @@ pub use canvas::{
+ };
+ #[cfg(feature = "dry-dual-resident")]
+ pub use canvas::{DryDualResidentNote, DryDualResidentSnapshot, DryDualResidentTile};
++#[cfg(feature = "dry-rule-supersedence-observer")]
++pub use canvas::{DryRuleSupersedenceNote, dry_rule_supersedence_clock_us};
+ pub use canvas::{PlaceFault, RuleFault, SecondWaited, WaitsFault, WindowFault, WindowStep, Windows};
+ pub use choice::{
+     GpuMemory, best_gpu, choose_gpu, gpu_memory, gpus_to_choose, know_gpu_memory, passed_over, prefer_gpu,

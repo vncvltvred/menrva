@@ -1,0 +1,745 @@
+diff --git a/crates/core/src/frame_loop.rs b/crates/core/src/frame_loop.rs
+index ed7d183..67ed47d 100644
+--- a/crates/core/src/frame_loop.rs
++++ b/crates/core/src/frame_loop.rs
+@@ -723,7 +723,27 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
+             }
+             #[cfg(test)]
+             let (input_began, work_before) = (Instant::now(), menrva_gpu::work_here());
++            #[cfg(test)]
++            crate::stroke_wait::drain_note(
++                shared,
++                "frame-before-input",
++                Some(st),
++                false,
++                Some(&scope.generation.0),
++                None,
++                format_args!(""),
++            );
+             shared.take_queued_input(st);
++            #[cfg(test)]
++            crate::stroke_wait::drain_note(
++                shared,
++                "frame-after-input",
++                Some(st),
++                false,
++                Some(&scope.generation.0),
++                None,
++                format_args!(""),
++            );
+             if shared.ordered_turn_interrupted() {
+                 shared.wake.notify_all();
+                 return Ended::PresentationUnconfirmed;
+@@ -761,6 +781,16 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
+                     shared.wake.notify_all();
+                     return Ended::Stopped;
+                 }
++                #[cfg(test)]
++                crate::stroke_wait::drain_note(
++                    shared,
++                    "frame-before-owner",
++                    Some(&guard),
++                    true,
++                    Some(&scope.generation.0),
++                    None,
++                    format_args!(""),
++                );
+                 match shared.with_owner_draw_turn(guard, target) {
+                     Ok((returned, status, interval)) => {
+                         guard = returned;
+@@ -769,6 +799,19 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
+                         #[cfg(test)]
+                         {
+                             first_held = Some(interval.left_at);
++                            crate::stroke_wait::drain_note(
++                                shared,
++                                "frame-owner-return",
++                                Some(&guard),
++                                true,
++                                Some(&scope.generation.0),
++                                Some(interval.left_at),
++                                format_args!(
++                                    "status={status:?} actual_unlocked_us={} actual_waited_us={}",
++                                    unlocked.as_micros(),
++                                    waited_unlocked.as_micros()
++                                ),
++                            );
+                         }
+                         match status {
+                             OwnedDrawState::Completed => {}
+@@ -803,6 +846,16 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
+                     }
+                     Err(returned) => {
+                         guard = returned;
++                        #[cfg(test)]
++                        crate::stroke_wait::drain_note(
++                            shared,
++                            "frame-owner-not-admitted",
++                            Some(&guard),
++                            true,
++                            Some(&scope.generation.0),
++                            None,
++                            format_args!(""),
++                        );
+                         // Held plugin/session state refused ownership before
+                         // any renderer action. The legacy draw remains valid.
+                         if guard.stop
+@@ -826,6 +879,16 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
+             }
+             let st = &mut *guard;
+             st.finish_frame(prepared);
++            #[cfg(test)]
++            crate::stroke_wait::drain_note(
++                shared,
++                "frame-finished",
++                Some(st),
++                false,
++                Some(&scope.generation.0),
++                None,
++                format_args!(""),
++            );
+             // A replacement loop cannot inherit this acquired image. The
+             // actual owner is already restored and native effects accounted
+             // for, so the next registered loop may request its own frame.
+@@ -918,6 +981,16 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
+             return Ended::Stopped;
+         }
+         crate::log_notes::frame_shown(inked);
++        #[cfg(test)]
++        crate::stroke_wait::drain_note(
++            shared,
++            "frame-presented",
++            None,
++            false,
++            Some(&scope.generation.0),
++            None,
++            format_args!(""),
++        );
+         // (and when it shows on the screen, as the refreshes tell it: see `stroke_lag.rs`)
+         let handed = Instant::now();
+         let shows_after = screen.shows_after();
+diff --git a/crates/core/src/lib.rs b/crates/core/src/lib.rs
+index c7558fa..ca0711e 100644
+--- a/crates/core/src/lib.rs
++++ b/crates/core/src/lib.rs
+@@ -6735,7 +6735,11 @@ impl CanvasSession {
+     /// physical stroke cannot begin while this State guard is held.
+     fn stroke_work_at_foreign_cut(&self, st: &State) -> bool {
+         use std::sync::atomic::Ordering;
+-        let Some(queued) = self.shared.queued.try_lock() else { return true };
++        let Some(queued) = self.shared.queued.try_lock() else {
++            #[cfg(test)]
++            stroke_wait::drain_cut(&self.shared, st, None, None, true);
++            return true;
++        };
+         let pending = self.shared.input_waiting()
+             || self.shared.ordered_turn_pending()
+             || self.shared.lift_waits()
+@@ -6746,12 +6750,20 @@ impl CanvasSession {
+             || queued.clone_at.is_some()
+             || !queued.steps.is_empty()
+             || (self.shared.stroke_open.load(Ordering::Acquire) && (st.stroke.is_some() || st.second.is_some()));
++        #[cfg(test)]
++        let observed = stroke_wait::drain_observes_cut(&self.shared)
++            .then(|| (queued.samples.len(), queued.steps.len(), queued.predicted.is_some(), queued.clone_at.is_some()));
+         drop(queued);
+-        pending
++        let waiting = pending
+             || st
+                 .canvas
+                 .as_deref()
+-                .is_some_and(|c| c.lays_over_frames() || c.catching_up() || c.relaying() || c.stroke_stamps_queued())
++                .is_some_and(|c| c.lays_over_frames() || c.catching_up() || c.relaying() || c.stroke_stamps_queued());
++        #[cfg(test)]
++        if let Some(observed) = observed {
++            stroke_wait::drain_cut(&self.shared, st, Some(observed), Some(pending), waiting);
++        }
++        waiting
+     }
+ 
+     /// Ask the current registered loop for work, including a queued end or
+@@ -6765,6 +6777,8 @@ impl CanvasSession {
+             st.needs_frame = true;
+             self.shared.holder.offer_frame(&self.shared.draw_loops, owner);
+             self.shared.wake.notify_all();
++            #[cfg(test)]
++            stroke_wait::drain_wake(&self.shared, st, owner);
+         }
+     }
+ 
+@@ -6780,6 +6794,10 @@ impl CanvasSession {
+     ) -> Option<parking_lot::MutexGuard<'s, State>> {
+         let until = start + FRAMES_LAY_MOST;
+         let at = std::panic::Location::caller();
++        #[cfg(test)]
++        let _drain_barrier = stroke_wait::drain_barrier(&self.shared, start, initial.is_some());
++        #[cfg(test)]
++        let mut drain_first = true;
+         let mut waiting = None::<std::time::Instant>;
+         loop {
+             let mut st = if let Some(st) = initial.take() {
+@@ -6802,6 +6820,16 @@ impl CanvasSession {
+                 let left = until.saturating_duration_since(std::time::Instant::now());
+                 if left.is_zero() {
+                     held::waited(at, since.elapsed(), &self.shared.holder);
++                    #[cfg(test)]
++                    stroke_wait::drain_note(
++                        &self.shared,
++                        "barrier-deadline-no-guard",
++                        None,
++                        false,
++                        None,
++                        Some(start),
++                        format_args!(""),
++                    );
+                     return None;
+                 }
+                 let Some(st) = self.shared.state.try_lock_for(left.min(std::time::Duration::from_millis(4))) else {
+@@ -6815,17 +6843,52 @@ impl CanvasSession {
+                 self.shared.holder.took(at);
+                 st
+             };
++            #[cfg(test)]
++            if drain_first {
++                drain_first = false;
++                stroke_wait::drain_note(
++                    &self.shared,
++                    "barrier-first-resident",
++                    Some(&st),
++                    true,
++                    None,
++                    Some(start),
++                    format_args!(""),
++                );
++            }
+             if st.owner_turn_faulted()
+                 || self.shared.ordered_turn_interrupted()
+                 || (st.stop && self.shared.draw_loops.foreign_owner().is_some())
+             {
+                 #[cfg(test)]
+-                stroke_wait::leave(&st, start, stroke_wait::Exit::Stop);
++                {
++                    stroke_wait::leave(&st, start, stroke_wait::Exit::Stop);
++                    stroke_wait::drain_note(
++                        &self.shared,
++                        "barrier-stop-fault",
++                        Some(&st),
++                        true,
++                        None,
++                        Some(start),
++                        format_args!(""),
++                    );
++                }
+                 return None;
+             }
+             if st.gpu.as_ref().is_some_and(menrva_gpu::Gpu::is_lost) {
+                 #[cfg(test)]
+-                stroke_wait::leave(&st, start, stroke_wait::Exit::NoUsableGpu);
++                {
++                    stroke_wait::leave(&st, start, stroke_wait::Exit::NoUsableGpu);
++                    stroke_wait::drain_note(
++                        &self.shared,
++                        "barrier-lost-gpu",
++                        Some(&st),
++                        true,
++                        None,
++                        Some(start),
++                        format_args!(""),
++                    );
++                }
+                 return None;
+             }
+             // A foreign generation was observed while State is resident.
+@@ -6839,10 +6902,30 @@ impl CanvasSession {
+                 // No foreign frame at the admission point; the resident
+                 // caller retains the desktop/offline reduction path.
+                 if self.shared.input_waiting() && !self.shared.try_take_queued_input(&mut st) {
++                    #[cfg(test)]
++                    stroke_wait::drain_note(
++                        &self.shared,
++                        "barrier-resident-reducer-refused",
++                        Some(&st),
++                        true,
++                        None,
++                        Some(start),
++                        format_args!(""),
++                    );
+                     return None;
+                 }
+                 st = self.shared.turns_done(st);
+                 if st.owner_turn_faulted() || self.shared.ordered_turn_interrupted() {
++                    #[cfg(test)]
++                    stroke_wait::drain_note(
++                        &self.shared,
++                        "barrier-resident-reducer-fault",
++                        Some(&st),
++                        true,
++                        None,
++                        Some(start),
++                        format_args!(""),
++                    );
+                     return None;
+                 }
+                 !self.foreign_stroke_work(&st)
+@@ -6858,6 +6941,15 @@ impl CanvasSession {
+                         stroke_wait::Exit::NoReportedWork
+                     };
+                     stroke_wait::leave(&st, start, reason);
++                    stroke_wait::drain_note(
++                        &self.shared,
++                        "barrier-admitted",
++                        Some(&st),
++                        true,
++                        None,
++                        Some(start),
++                        format_args!("foreign={foreign}"),
++                    );
+                 }
+                 return Some(st);
+             }
+@@ -6865,7 +6957,18 @@ impl CanvasSession {
+             let left = until.saturating_duration_since(std::time::Instant::now());
+             if left.is_zero() {
+                 #[cfg(test)]
+-                stroke_wait::leave(&st, start, stroke_wait::Exit::Deadline);
++                {
++                    stroke_wait::leave(&st, start, stroke_wait::Exit::Deadline);
++                    stroke_wait::drain_note(
++                        &self.shared,
++                        "barrier-deadline-resident",
++                        Some(&st),
++                        true,
++                        None,
++                        Some(start),
++                        format_args!("foreign={foreign}"),
++                    );
++                }
+                 return None;
+             }
+             parking_lot::MutexGuard::unlock_fair(st);
+diff --git a/crates/core/src/stroke_wait.rs b/crates/core/src/stroke_wait.rs
+index ef08543..4d32de9 100644
+--- a/crates/core/src/stroke_wait.rs
++++ b/crates/core/src/stroke_wait.rs
+@@ -159,3 +159,296 @@ impl Flush {
+         }
+     }
+ }
++
++// A separate diagnostic-only, bounded chronology of the real original
++// transform wait. No logs or extra State/producer locks during the wait.
++// Start at the exact actual tool start, not when a frame happens to return.
++// A frame already detached then may have no before row; its actual native
++// departure time on return can be earlier than zero. Never invent it.
++const DRAIN_MAX_ROWS: usize = 512;
++struct DrainBook {
++    session: usize,
++    start: Instant,
++    rows: Vec<String>,
++    generations: Vec<std::sync::Arc<std::thread::ThreadId>>,
++    omitted: usize,
++    repeated_cuts: u64,
++    wake_requests: u64,
++    last_cut: Option<(u64, Cut)>,
++    last_cut_at: Option<Instant>,
++    last_wake: Option<(u64, std::thread::ThreadId)>,
++}
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct Cut {
++    // Exact fields under the real producer try-lock, or None if busy.
++    queued_samples_steps_prediction_clone: Option<(usize, usize, bool, bool)>,
++    // The original predicate's exact result, None when try-lock refused.
++    pending: Option<bool>,
++    waiting: bool,
++    canvas: Option<u64>,
++    frames: u64,
++    // Instantaneous flags observed after the actual cut, NOT a claim
++    // that the original short-circuit evaluated every operand.
++    snapshot_flags: (bool, bool, bool, bool, bool, bool, bool),
++}
++static DRAIN_ACTIVE: AtomicUsize = AtomicUsize::new(0);
++static DRAIN_DROPPED: AtomicUsize = AtomicUsize::new(0);
++static DRAIN_NEXT_BARRIER: AtomicUsize = AtomicUsize::new(1);
++static DRAIN: parking_lot::Mutex<Option<DrainBook>> = parking_lot::const_mutex(None);
++std::thread_local! {
++    static DRAIN_BARRIER: Cell<Option<u64>> = const { Cell::new(None) };
++}
++
++fn session_key(shared: &crate::Shared) -> usize {
++    std::ptr::from_ref(shared) as usize
++}
++
++fn tracing_drain(shared: &crate::Shared) -> bool {
++    if option_env!("MENRVA_STROKE_DRAIN_TRACE") != Some("1") {
++        return false;
++    }
++    DRAIN_ACTIVE.load(Ordering::Acquire) == session_key(shared)
++}
++
++fn relative_us(at: Instant, start: Instant) -> i128 {
++    let as_i = |d: Duration| i128::try_from(d.as_micros()).unwrap_or(i128::MAX);
++    if let Some(d) = at.checked_duration_since(start) { as_i(d) } else { -as_i(start.saturating_duration_since(at)) }
++}
++
++fn append_drain(book: &mut DrainBook, row: String) {
++    if book.rows.len() < DRAIN_MAX_ROWS {
++        book.rows.push(row);
++    } else {
++        book.omitted = book.omitted.saturating_add(1);
++    }
++}
++
++// No production change and no test-body arming before the timed call. This
++// hook belongs at the original actual transform_begin_now start. A different
++// session cannot contribute rows; nested starts don't silently restart time.
++pub(super) fn drain_start(shared: &crate::Shared, start: Instant) {
++    if option_env!("MENRVA_STROKE_DRAIN_TRACE") != Some("1")
++        || std::env::var_os("MENRVA_STROKE_DRAIN_CAPTURE").is_none_or(|v| v != "1")
++    {
++        return;
++    }
++    let Some(mut book) = DRAIN.try_lock() else {
++        DRAIN_DROPPED.fetch_add(1, Ordering::Relaxed);
++        return;
++    };
++    if book.is_some() {
++        DRAIN_DROPPED.fetch_add(1, Ordering::Relaxed);
++        return;
++    }
++    let session = session_key(shared);
++    DRAIN_DROPPED.store(0, Ordering::Relaxed);
++    *book = Some(DrainBook {
++        session,
++        start,
++        rows: Vec::with_capacity(DRAIN_MAX_ROWS),
++        generations: Vec::new(),
++        omitted: 0,
++        repeated_cuts: 0,
++        wake_requests: 0,
++        last_cut: None,
++        last_cut_at: None,
++        last_wake: None,
++    });
++    DRAIN_ACTIVE.store(session, Ordering::Release);
++    drop(book);
++    drain_note(shared, "tool-begin", None, false, None, Some(start), format_args!(""));
++}
++
++pub(super) struct DrainBarrier(Option<u64>);
++impl Drop for DrainBarrier {
++    fn drop(&mut self) {
++        DRAIN_BARRIER.set(self.0);
++    }
++}
++pub(super) fn drain_barrier(shared: &crate::Shared, start: Instant, initial_guard: bool) -> Option<DrainBarrier> {
++    if !tracing_drain(shared) {
++        return None;
++    }
++    let id = DRAIN_NEXT_BARRIER.fetch_add(1, Ordering::Relaxed) as u64;
++    let old = DRAIN_BARRIER.replace(Some(id));
++    drain_note(shared, "barrier-entry", None, false, None, Some(start), format_args!("initial_guard={initial_guard}"));
++    Some(DrainBarrier(old))
++}
++
++pub(super) fn drain_observes_cut(shared: &crate::Shared) -> bool {
++    tracing_drain(shared) && DRAIN_BARRIER.get().is_some()
++}
++
++pub(super) fn drain_cut(
++    shared: &crate::Shared,
++    st: &State,
++    queued: Option<(usize, usize, bool, bool)>,
++    pending: Option<bool>,
++    waiting: bool,
++) {
++    if !drain_observes_cut(shared) {
++        return;
++    }
++    let Some(id) = DRAIN_BARRIER.get() else { return };
++    let at = Instant::now();
++    let snapshot_flags = (
++        shared.input_waiting(),
++        shared.ordered_turn_pending(),
++        shared.lift_waits(),
++        shared.touch_cpu_active(),
++        shared.set_later.load(Ordering::Acquire),
++        shared.stroke_open.load(Ordering::Acquire),
++        st.stroke.is_some() || st.second.is_some(),
++    );
++    let cut = Cut {
++        queued_samples_steps_prediction_clone: queued,
++        pending,
++        waiting,
++        canvas: st.canvas.as_ref().map(|c| c.id()),
++        frames: st.frames,
++        snapshot_flags,
++    };
++    let Some(mut book) = DRAIN.try_lock() else {
++        DRAIN_DROPPED.fetch_add(1, Ordering::Relaxed);
++        return;
++    };
++    let Some(book) = book.as_mut().filter(|b| b.session == session_key(shared)) else { return };
++    book.last_cut_at = Some(at);
++    if book.last_cut == Some((id, cut)) {
++        book.repeated_cuts = book.repeated_cuts.saturating_add(1);
++        return;
++    }
++    book.last_cut = Some((id, cut));
++    let us = relative_us(at, book.start);
++    append_drain(book, format!("us={us} kind=foreign-cut barrier={id} observed={cut:?}"));
++}
++
++// The actual request was published under resident State. Count repeated
++// wakes without a per-poll output row or duplicate clock/State admission.
++pub(super) fn drain_wake(shared: &crate::Shared, st: &State, owner: std::thread::ThreadId) {
++    if !drain_observes_cut(shared) {
++        return;
++    }
++    let Some(id) = DRAIN_BARRIER.get() else { return };
++    let Some(mut book) = DRAIN.try_lock() else {
++        DRAIN_DROPPED.fetch_add(1, Ordering::Relaxed);
++        return;
++    };
++    let Some(book) = book.as_mut().filter(|b| b.session == session_key(shared)) else { return };
++    book.wake_requests = book.wake_requests.saturating_add(1);
++    if book.last_wake == Some((id, owner)) {
++        return;
++    }
++    book.last_wake = Some((id, owner));
++    let us = relative_us(Instant::now(), book.start);
++    append_drain(book, format!("us={us} kind=actual-wake barrier={id} owner={owner:?} frames={}", st.frames));
++}
++
++// Call at the actual boundary with the guard the caller already holds, or
++// with None if the owner is detached or this is a presentation-only event.
++// No new raw or logical State lock, producer lock, poll, submit, or wait.
++pub(super) fn drain_note(
++    shared: &crate::Shared,
++    kind: &'static str,
++    state: Option<&State>,
++    detailed: bool,
++    generation: Option<&std::sync::Arc<std::thread::ThreadId>>,
++    related: Option<Instant>,
++    details: std::fmt::Arguments<'_>,
++) {
++    if !tracing_drain(shared) {
++        return;
++    }
++    let at = Instant::now();
++    let work = menrva_gpu::work_here();
++    let Some(mut book) = DRAIN.try_lock() else {
++        DRAIN_DROPPED.fetch_add(1, Ordering::Relaxed);
++        return;
++    };
++    let Some(book) = book.as_mut().filter(|b| b.session == session_key(shared)) else { return };
++    if book.rows.len() >= DRAIN_MAX_ROWS {
++        book.omitted = book.omitted.saturating_add(1);
++        return;
++    }
++    let generation = generation.map(|generation| {
++        if let Some(i) = book.generations.iter().position(|g| std::sync::Arc::ptr_eq(g, generation)) {
++            i + 1
++        } else {
++            // Retain only the real registration identity, not a surface,
++            // texture or live renderer. Never log a pointer value.
++            book.generations.push(generation.clone());
++            book.generations.len()
++        }
++    });
++    let state = state.map(|st| {
++        // Only existing O(1) getters. In particular do not enumerate or
++        // format the pending Op queue, including the scanning predicates
++        // lays_over_frames/stroke_stamps_queued. Their actual original cut
++        // result is recorded separately, not guessed from cumulative work.
++        let canvas = st.canvas.as_ref().map(|c| {
++            (
++                c.id(),
++                c.strokes_ended(),
++                (c.stamps_queued(), c.second_stamps_queued()), // cumulative, not pending
++                (c.work_laid(), c.rule_listed(), c.rule_passed(), c.smudge_windows(), c.laid_unshown()),
++                (c.catching_up(), c.relaying(), c.busy(), c.has_stroke()),
++            )
++        });
++        #[cfg(feature = "dry-rule-pair-native")]
++        let pair = detailed.then(|| {
++            st.canvas.as_ref().zip(st.gpu.as_ref()).and_then(|(c, gpu)| c.dry_rule_pair_native_note(gpu))
++        });
++        #[cfg(not(feature = "dry-rule-pair-native"))]
++        let pair: Option<u8> = None;
++        format!(
++            "frames={} revision={} strokes={} hidden={} holding={} needs={} stop={} faulted={} builders={:?} producer_flag_snapshot={:?} canvas_id_ended_cumulative_stamps_work_lists_pixels_windows_unshown_flags={canvas:?} pending_op_inventory=not_sampled detail_sample={detailed} observed_pair_note={pair:?}",
++            st.frames, st.revision, st.strokes, st.hidden, st.holding_frames, st.needs_frame, st.stop,
++            st.owner_turn_faulted(), (st.stroke.is_some(), st.second.is_some()),
++            (shared.input_waiting(), shared.ordered_turn_pending(), shared.lift_waits(),
++                shared.touch_cpu_active(), shared.set_later.load(Ordering::Acquire),
++                shared.stroke_open.load(Ordering::Acquire))
++        )
++    });
++    let us = relative_us(at, book.start);
++    let related_us = related.map(|at| relative_us(at, book.start));
++    let row = format!(
++        "us={us} kind={kind} thread={:?} barrier={:?} generation={generation:?} related_us={related_us:?} owner_in_flight_now={} work_cumulative={:?} details={details} resident_snapshot={state:?}",
++        std::thread::current().id(),
++        DRAIN_BARRIER.get(),
++        shared.owner_in_flight(),
++        (work.submissions, work.passes, work.stamps)
++    );
++    append_drain(book, row);
++}
++
++// Exactly after the original test's existing settled/drop/flush. Not an
++// extra flush or a performance result. A missing/dropped row is explicitly
++// incomplete evidence; exact pending Op inventory is deliberately unsampled. The returned monotonic window can
++// be joined to a separately reviewed native observer via its clock anchor.
++pub(super) fn drain_report(shared: &crate::Shared) -> Option<(Instant, Instant)> {
++    if !tracing_drain(shared) {
++        return None;
++    }
++    DRAIN_ACTIVE.store(0, Ordering::Release);
++    let book = DRAIN.lock().take()?;
++    if book.session != session_key(shared) {
++        return None;
++    }
++    let dropped = DRAIN_DROPPED.load(Ordering::Relaxed);
++    let deadline = book.start + crate::FRAMES_LAY_MOST;
++    eprintln!(
++        "STROKE_DRAIN_V2_COMPLETE deadline_us={} rows={} omitted={} lock_dropped={dropped} repeated_cuts={} wake_requests={} last_cut_at_us={:?} last_cut={:?} complete_rows={} pending_op_inventory=not_sampled not_timing_qualification=true",
++        crate::FRAMES_LAY_MOST.as_micros(),
++        book.rows.len(),
++        book.omitted,
++        book.repeated_cuts,
++        book.wake_requests,
++        book.last_cut_at.map(|at| relative_us(at, book.start)),
++        book.last_cut,
++        dropped == 0 && book.omitted == 0
++    );
++    for row in &book.rows {
++        eprintln!("STROKE_DRAIN_V2 {row}");
++    }
++    Some((book.start, deadline))
++}
+diff --git a/crates/core/src/touch_gpu_tests.rs b/crates/core/src/touch_gpu_tests.rs
+index 31e39a8..3f39a7e 100644
+--- a/crates/core/src/touch_gpu_tests.rs
++++ b/crates/core/src/touch_gpu_tests.rs
+@@ -798,6 +798,7 @@ fn a_transform_begun_as_the_frames_still_lay_a_stroke_waits_for_them() {
+     drop(running);
+     let gpu = s.shared.lock().gpu.clone().unwrap();
+     gpu.flush();
++    let _drain_window = crate::stroke_wait::drain_report(&s.shared);
+     #[cfg(feature = "dry-dual-resident")]
+     if let Some(requested) = std::env::var_os("MENRVA_DRY_DUAL_RESIDENT_CAPTURE") {
+         let (actual_windows, note) = s
+diff --git a/crates/core/src/transform.rs b/crates/core/src/transform.rs
+index a6359cf..5f19727 100644
+--- a/crates/core/src/transform.rs
++++ b/crates/core/src/transform.rs
+@@ -708,6 +708,16 @@ impl CanvasSession {
+             return None;
+         }
+         let begun = self.transform_begin_now();
++        #[cfg(test)]
++        crate::stroke_wait::drain_note(
++            &self.shared,
++            "tool-begin-result",
++            None,
++            false,
++            None,
++            None,
++            format_args!("some={}", begun.is_some()),
++        );
+         if begun.is_none()
+             && let Some(st) = self.shared.try_lock()
+             && !st.owner_turn_faulted()
+@@ -733,6 +743,8 @@ impl CanvasSession {
+         }
+         let start = std::time::Instant::now();
+         #[cfg(test)]
++        crate::stroke_wait::drain_start(&self.shared, start);
++        #[cfg(test)]
+         let _trace = crate::stroke_wait::scope(1);
+         let mut guard = self.lock_after_stroke_frames(start, None)?;
+         // The ordinary raster path has no text/fill to keep. Do not take
+@@ -748,10 +760,32 @@ impl CanvasSession {
+         }
+         guard.finish_stroke();
+         #[cfg(test)]
+-        crate::stroke_wait::finished(&guard);
++        {
++            crate::stroke_wait::finished(&guard);
++            crate::stroke_wait::drain_note(
++                &self.shared,
++                "tool-finished",
++                Some(&guard),
++                true,
++                None,
++                Some(start),
++                format_args!(""),
++            );
++        }
+         guard.settle_but_beside();
+         #[cfg(test)]
+-        crate::stroke_wait::settled(&guard);
++        {
++            crate::stroke_wait::settled(&guard);
++            crate::stroke_wait::drain_note(
++                &self.shared,
++                "tool-settled",
++                Some(&guard),
++                true,
++                None,
++                Some(start),
++                format_args!(""),
++            );
++        }
+         let intent = Self::stroke_tool_intent(&guard);
+         // Finishing may enqueue a tapered end, shape or adjustment work
+         // after the first admission. Give the same real owner that work
+@@ -806,6 +840,16 @@ impl CanvasSession {
+         #[cfg(test)]
+         crate::stroke_wait::direct(st, 1);
+         st.flush();
++        #[cfg(test)]
++        crate::stroke_wait::drain_note(
++            &self.shared,
++            "tool-real-flush-returned",
++            Some(st),
++            true,
++            None,
++            Some(start),
++            format_args!(""),
++        );
+         if let Some((layer, ..)) = st.transform_items {
+             let laid = st.laid_current(layer);
+             if let Some(items) = st.transform_items.as_mut() {
+@@ -1093,8 +1137,29 @@ impl CanvasSession {
+         }
+         #[cfg(test)]
+         let _trace = crate::stroke_wait::scope(3);
+-        let mut guard = self.lock_after_stroke_frames(std::time::Instant::now(), None)?;
++        let start = std::time::Instant::now();
++        #[cfg(test)]
++        crate::stroke_wait::drain_note(
++            &self.shared,
++            "tool-end-entry",
++            None,
++            false,
++            None,
++            Some(start),
++            format_args!("commit={commit}"),
++        );
++        let mut guard = self.lock_after_stroke_frames(start, None)?;
+         let st = &mut *guard;
++        #[cfg(test)]
++        crate::stroke_wait::drain_note(
++            &self.shared,
++            "tool-end-admitted",
++            Some(st),
++            false,
++            None,
++            Some(start),
++            format_args!("open={}", st.transform.is_some()),
++        );
+         if st.transform.is_some() {
+             let (shown, all) = crate::log_notes::layers_shown(&st.doc);
+             crate::trail::note(crate::trail::Act::TransformEnded, [i64::from(commit), shown as i64, all as i64]);
